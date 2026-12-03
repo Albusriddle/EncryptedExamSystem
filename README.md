@@ -8,7 +8,7 @@
 > 已经明确接受、且**没有**修复的风险见 [风险接受记录](docs/风险接受记录.md)。
 > **不要把它宣传成「防作弊系统」**：本系统失效的正是作弊面（同场题干可解），不是机密性。
 >
-> 当前版本：**1.10.3**（已发布；`VERSION` / `Cargo.toml` / `admin/pyproject.toml` 三处一致；锁文件与各文档
+> 当前版本：**1.11.0**（已发布；`VERSION` / `Cargo.toml` / `admin/pyproject.toml` 三处一致；锁文件与各文档
 > 「适用版本」标记由 `scripts/bump-version.sh` 派生）。
 
 | 组件 | 技术形态 | 职责 |
@@ -144,6 +144,7 @@
 - 学生用学号（启用 PIN 时再输 PIN）登录；答案每 600 ms 防抖保存一次，**每次保存即加密落盘**；教师机崩溃 / 断电后重登可恢复未交卷答案，刷新页面自动回到原卷；
 - **监考页**（v1.8.0 起）：浏览器打开启动横幅里的 `/monitor?t=…`，可看全场状态，并做 **强制收卷 / 批量收卷 / 终止 / 解除**四个写操作；
 - 监考令牌独立于学生会话，存在 `<答题卡目录>/monitor.token`，不落 cookie；写操作全部记入 `events.jsonl`；
+- **考试内容防护**（v1.11 起）：Windows 学生端窗口**捕获排除**（截屏/录屏变黑，打包页可关，需 Win10 2004+）；学生端与网页均为**学号+场次+实时时间水印**；网页题干防复制、`Ctrl+P` 防打印；**切屏记录**（桌面写 `focus-<学号>-<场次>.jsonl`，网页上报后显示在监考页「切屏」列）。定位是**威慑与追溯**，不是安全边界；
 - 与网页模式相关的风险 **R-05 / R-06** 已记入 [风险接受记录](docs/风险接受记录.md)，属**已接受、未修复**，不是「已修复」。
 
 ### 1.8 收卷、判分、审计
@@ -317,15 +318,15 @@ worker/              Cloudflare Worker 时间服务（只有空的 `worker/src`�
 
 ---
 
-## 8. 测试与验证基线（v1.10.3）
+## 8. 测试与验证基线（v1.11.0）
 
 | 项 | 基线 |
 |---|---|
-| Rust | Windows：**419 passed**（v1.10.3 本机实测）；Linux 以 CI `rust` job 与 `admin-package` 输出为准 |
-| Python | Windows：**552 passed + 9 skipped**（PySide6 offscreen；跳过项为 Linux 专属/权限语义用例） |
+| Rust | Windows：**444 passed**（v1.11.0 本机实测）；Linux 以 CI `rust` job 与 `admin-package` 输出为准 |
+| Python | Windows：**564 passed + 9 skipped**（PySide6 offscreen；跳过项为 Linux 专属/权限语义用例） |
 | 密钥嵌入端到端 | `scripts/verify-embed.sh` 17 项 |
 | 发布预检 | `scripts/preflight-release.sh` 19 项（非 `--full`；含网页冒烟与监考页冒烟） |
-| 前端纯函数测试 | `node scripts/test-frontend.mjs` 19 项（进 CI `web-smoke`） |
+| 前端纯函数测试 | `node scripts/test-frontend.mjs` 26 项（进 CI `web-smoke`） |
 | CI | 9 个 job：`rust` / `python` / `linux-appimage` / `release-preflight` / `admin-package` / `e2e` / `secret-scan` / `tools-scripts` / `web-smoke` |
 
 > 数字会随提交变化，**以 CI 与脚本输出为准**。发布预检的项数看脚本最后一行
@@ -375,6 +376,7 @@ ExamAdmin-<版本>/
 | 浏览器本地草稿（IndexedDB） | 未做：服务端是唯一权威副本，现在只靠 `keepalive` 补「关页前最后 0–600 ms」；断网期间未同步的那几题会丢 |
 | 静态资源 keep-alive | 未做：每个资源单独建连（一次页面加载约 6–7 次 TLS 握手）。局域网 TLS 1.3 只需 1 RTT，收益与「改连接模型」的风险不匹配；第三方 vendored 资源（`codemirror` / `clike` / `python`）已允许缓存 1 小时 |
 | 地址通告依赖本机探测 | 默认取「默认路由网卡」地址；隔离网 / 无默认路由 / 虚拟网卡（Tailscale、VMware、WSL）优先时会探测失败或给出不可达地址——**必须**用「学生访问地址」或 `--advertise-host` 指定，见手册 7.8 |
+| 考试内容防护不是安全边界 | 截图防护只对 **Windows 10 2004+ 桌面学生端**生效且可被教师关闭；**手机拍照不可防**；Linux 桌面无可靠防截屏；网页端截屏不可防、防复制/防打印可被 DevTools 绕过；切屏只记录不判罚。详见 [安全边界](docs/安全边界与威胁模型.md) 第 16 节 |
 | 外部证书精确到期日 | 未做：`rustls` 不暴露 `notAfter`，自检只报「是否过期」；要打印日期得引 X.509 解析依赖，不划算 |
 | 逐题难度上下限过滤 | 刻意不做：难度区间只约束**平均值**，给教师留「难易搭配」空间 |
 | P0 的 per-student / Header 签名 | **v9 未实现**；当前容器最高 v8 |
