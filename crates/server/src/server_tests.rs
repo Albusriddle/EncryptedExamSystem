@@ -101,6 +101,7 @@ impl Fixture {
             rejected_conns: std::sync::atomic::AtomicUsize::new(0),
             gate: Gate::new(4),
             event_log: Mutex::new(()),
+            receipt_log: Mutex::new(()),
             write_locks: Mutex::new(HashMap::new()),
             tmp_seq: std::sync::atomic::AtomicU64::new(0),
             // 真实默认是 60；这里收窄到 20，让「第 21 次 429」的用例短一点。
@@ -155,6 +156,7 @@ impl Fixture {
             rejected_conns: std::sync::atomic::AtomicUsize::new(0),
             gate: Gate::new(4),
             event_log: Mutex::new(()),
+            receipt_log: Mutex::new(()),
             write_locks: Mutex::new(HashMap::new()),
             tmp_seq: std::sync::atomic::AtomicU64::new(0),
             login_rate_limit: old.login_rate_limit,
@@ -3880,4 +3882,134 @@ fn stats_reports_zero_switches_for_silent_clients() {
         .find(|row| row["id"].as_u64() == Some(STUDENT))
         .expect("名单里应有该学生");
     assert_eq!(row["switches"].as_u64(), Some(0), "没上报应是 0");
+}
+
+// ---------------------------------------------------------------- 答题卡收据（B2）
+
+/// 读 `<answers-dir>/receipts.jsonl`（每行一个 JSON）。
+fn receipts(f: &Fixture) -> Vec<Value> {
+    let path = f.app.answers_dir.join(crate::receipt::RECEIPT_FILE);
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return Vec::new();
+    };
+    text.lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| serde_json::from_str(line).expect("收据每行都应是 JSON"))
+        .collect()
+}
+
+/// 学生交卷必须在答题卡目录写一条收据：文件哈希与链都能对上。
+#[test]
+fn submit_writes_receipt_with_hash_chain() {
+    let f = Fixture::new("receipt-submit");
+    let token = f.login_ok(STUDENT);
+    let resp = f.submit(&token);
+    assert_status(&resp, 200, "交卷应成功");
+    let name = body_json(&resp)["file"]
+        .as_str()
+        .expect("响应里应有 file")
+        .to_string();
+
+    let lines = receipts(&f);
+    assert_eq!(lines.len(), 1, "交卷应写 1 条收据，实际 {lines:?}");
+    let line = &lines[0];
+    assert_eq!(line["v"], json!(1));
+    assert_eq!(line["student"], json!(STUDENT));
+    assert_eq!(line["session"], json!(SESSION_ID));
+    assert_eq!(line["file"], json!(name));
+    let at = line["at"].as_u64().expect("at");
+    assert!(at > 0, "收据要带服务端时间");
+
+    // sha256 必须与磁盘上的答题卡一致。
+    let bytes = std::fs::read(f.app.answers_dir.join(&name)).expect("答题卡应落盘");
+    let expected_sha = crate::receipt::sha256_hex(&bytes);
+    assert_eq!(line["sha256"], json!(expected_sha));
+
+    // 首条 prev 为空，hash 按固定字段序可重算。
+    assert_eq!(line["prev"], json!(""));
+    let expected_hash =
+        crate::receipt::chain_hash("", &name, &expected_sha, at, STUDENT, SESSION_ID);
+    assert_eq!(
+        line["hash"],
+        json!(expected_hash),
+        "收据 hash 必须能按固定字段序重算"
+    );
+}
+
+/// 重复交卷（幂等）不能重复写收据。
+#[test]
+fn duplicate_submit_does_not_duplicate_receipt() {
+    let f = Fixture::new("receipt-dup");
+    let token = f.login_ok(STUDENT);
+    assert_status(&f.submit(&token), 200, "首次交卷");
+    assert_status(&f.submit(&token), 200, "重复交卷应幂等");
+    assert_eq!(receipts(&f).len(), 1, "重复交卷不得写第二条收据");
+}
+
+/// 自动收卷（sweep）也走同一条封存路径，必须同样留下收据。
+#[test]
+fn auto_sweep_writes_receipt() {
+    let mut f = Fixture::new("receipt-sweep");
+    let _token = f.login_ok(STUDENT);
+    f.expire_session();
+    sweep_tick(&f.app);
+
+    let lines = receipts(&f);
+    assert_eq!(lines.len(), 1, "自动收卷应写 1 条收据，实际 {lines:?}");
+    let name = lines[0]["file"].as_str().expect("file").to_string();
+    let bytes = std::fs::read(f.app.answers_dir.join(&name)).expect("答题卡应落盘");
+    assert_eq!(
+        lines[0]["sha256"],
+        json!(crate::receipt::sha256_hex(&bytes)),
+        "收据里的哈希必须与磁盘文件一致"
+    );
+}
+
+/// 监考强制收卷同样要写收据（复用 seal_and_export，路径不能漏）。
+#[test]
+fn monitor_collect_writes_receipt() {
+    let fx = Fixture::new("receipt-monitor");
+    let _token = fx.login_ok(STUDENT);
+    let resp = fx.monitor_post("/api/monitor/collect", json!({"student_id": STUDENT}));
+    assert_status(&resp, 200, "监考收卷应成功");
+    let lines = receipts(&fx);
+    assert_eq!(lines.len(), 1, "监考收卷应写 1 条收据，实际 {lines:?}");
+    assert_eq!(lines[0]["student"], json!(STUDENT));
+}
+
+/// 「卡坏了重新导出」会写出同名但内容不同的卡：必须追加第二条收据，
+/// 且 `prev` 指向前一条 `hash`（链是连续的，不是各自独立）。
+#[test]
+fn re_export_after_damaged_sheet_links_chain() {
+    let f = Fixture::new("receipt-rechain");
+    let token = f.login_ok(STUDENT);
+    let first = f.submit(&token);
+    let name = body_json(&first)["file"]
+        .as_str()
+        .expect("file")
+        .to_string();
+
+    // 模拟「状态说已交卷，但卡坏了/丢了」：删掉文件再交卷，服务端会重写一份。
+    std::fs::remove_file(f.app.answers_dir.join(&name)).expect("删掉答题卡");
+    let second = f.submit(&token);
+    assert_status(&second, 200, "重新导出应成功");
+    assert_eq!(body_json(&second)["file"], json!(name), "同名重写");
+
+    let lines = receipts(&f);
+    assert_eq!(lines.len(), 2, "重写一张卡应追加第二条收据，实际 {lines:?}");
+    let first_hash = lines[0]["hash"].as_str().expect("hash");
+    assert_eq!(
+        lines[1]["prev"],
+        json!(first_hash),
+        "第二条收据的 prev 必须指向前一条 hash"
+    );
+    let at = lines[1]["at"].as_u64().expect("at");
+    let sha = lines[1]["sha256"].as_str().expect("sha256");
+    assert_eq!(
+        lines[1]["hash"],
+        json!(crate::receipt::chain_hash(
+            first_hash, &name, sha, at, STUDENT, SESSION_ID
+        )),
+        "链式哈希必须覆盖 prev"
+    );
 }

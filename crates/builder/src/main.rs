@@ -77,8 +77,10 @@ enum Cmd {
         /// **不要**把 K_manifest 写进包（默认会写）。
         ///
         /// 默认写入时，学生双击 exe 即可解锁，无需任何参数。
-        /// 加上本开关后，学生必须自行提供 EXAM_MASTER / --master-file——GUI 无法使用，
-        /// 仅用于调试或特殊的分发方式。
+        /// 加上本开关后，学生端需要教师开考时下发的 K_manifest（`--kmanifest-file`、
+        /// 环境变量 `EXAM_KMANIFEST`，或与程序同目录的 `kmanifest.txt`）；用 `--emit-keyfile`
+        /// 导出该文件即可（内容是 K_manifest，**不是 master**）。适合「开考时才下发密钥」
+        /// 的高风险离线场景；不传密钥时学生端会报错并提示。
         #[arg(long)]
         no_embed_key: bool,
     },
@@ -122,6 +124,22 @@ enum Cmd {
     Verify {
         #[arg(long)]
         package: PathBuf,
+        #[arg(long)]
+        master_file: Option<PathBuf>,
+    },
+    /// 校验网页模式答题卡收据（哈希链 + 文件哈希 + 可选绑定校验）
+    ///
+    /// 只证明「服务端封存之后没被改」，不证明「这份卡是学生本人填的」（R-02）。
+    VerifyReceipts {
+        /// 答题卡目录（server 的 `--answers-dir`）
+        #[arg(long)]
+        answers_dir: PathBuf,
+        /// 输出机器可读 JSON（供管理端/脚本调用）
+        #[arg(long)]
+        json: bool,
+        /// 学生端包：提供时对每张卡做「与包内原卷绑定」校验（需要 master）
+        #[arg(long)]
+        package: Option<PathBuf>,
         #[arg(long)]
         master_file: Option<PathBuf>,
     },
@@ -572,6 +590,15 @@ fn main() -> Result<()> {
             let key = resolve_master(master_file)?;
             verify(package, &key)?;
         }
+        Cmd::VerifyReceipts {
+            answers_dir,
+            json,
+            package,
+            master_file,
+        } => {
+            let code = verify_receipts(&answers_dir, json, package.as_deref(), master_file)?;
+            std::process::exit(code);
+        }
     }
     Ok(())
 }
@@ -979,8 +1006,9 @@ fn build(req: BuildRequest) -> Result<()> {
         println!("  ✔ 已内嵌密钥：学生双击 exe 输入学号即可，无需任何参数或密钥文件。");
     } else {
         println!(
-            "  ⚠ 未内嵌密钥（--no-embed-key）：学生必须自行提供 EXAM_MASTER / --master-file。\n\
-             这意味着图形界面无法使用，请确认这是你想要的分发方式。"
+            "  ⚠ 未内嵌密钥（--no-embed-key）：学生端需要教师下发的 K_manifest。\n\
+             用 --emit-keyfile 导出 kmanifest.txt，开考时放到学生端同目录（或 --kmanifest-file /\n\
+             EXAM_KMANIFEST）。这能阻止「开考前拿到包的人」直接解题，但开考后学生可读到该文件。"
         );
     }
     println!("  学生信封: {total_students} 个（每个学生一个，包内不含学号明文）");
@@ -1153,6 +1181,318 @@ fn verify(package: PathBuf, master_hex: &str) -> Result<()> {
     println!("   包里不含学号明文，信封内容无法在不猜中学号的情况下解开。");
     println!("   总信封数 {total_env} 个（= 各场考生数之和）。");
     Ok(())
+}
+
+// ---------------------------------------------------------------- 答题卡收据校验
+//
+// 服务端（网页模式）在每次新写出 `.eea` 时向 `<answers-dir>/receipts.jsonl` 追加一条
+// 链式收据。这里离线校验它：链是否连续、文件哈希是否一致、目录里有没有未收录/缺失。
+//
+// **边界**：只证明「服务端封存之后没被改」，不证明「这份卡是学生本人填的」（R-02）；
+// 服务端被完全控制时链可整条重造。
+
+/// 一条收据需要的最小字段（与 `crates/server/src/receipt.rs` 的写入格式一一对应）。
+struct ReceiptAudit {
+    receipts: usize,
+    /// 同一文件被重新封存时，旧行只是历史（校验以最后一条为权威）。
+    superseded: usize,
+    verified: usize,
+    missing: Vec<String>,
+    unlisted: Vec<String>,
+    failures: Vec<String>,
+    /// `Some(true/false)` = 给了 `--package` 且绑定全部通过/失败；`None` = 未要求。
+    binding_ok: Option<bool>,
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    hex::encode(hasher.finalize())
+}
+
+/// 链式哈希：**必须与服务端 `receipt::chain_hash` 逐字对应**（字段顺序与分隔符固定）。
+fn receipt_chain_hash(
+    prev: &str,
+    file: &str,
+    sha256: &str,
+    at: u64,
+    student: u64,
+    session: u32,
+) -> String {
+    sha256_hex(format!("{prev}|{file}|{sha256}|{at}|{student}|{session}").as_bytes())
+}
+
+fn audit_receipts(
+    answers_dir: &std::path::Path,
+    package: Option<&std::path::Path>,
+    master_file: Option<PathBuf>,
+) -> Result<ReceiptAudit> {
+    use std::collections::{HashMap, HashSet};
+
+    let meta = std::fs::metadata(answers_dir)
+        .with_context(|| format!("读取答题卡目录 {}", answers_dir.display()))?;
+    anyhow::ensure!(meta.is_dir(), "{} 不是目录", answers_dir.display());
+
+    let mut audit = ReceiptAudit {
+        receipts: 0,
+        superseded: 0,
+        verified: 0,
+        missing: Vec::new(),
+        unlisted: Vec::new(),
+        failures: Vec::new(),
+        binding_ok: None,
+    };
+
+    let receipt_path = answers_dir.join("receipts.jsonl");
+    let mut values: Vec<serde_json::Value> = Vec::new();
+    if receipt_path.is_file() {
+        let text = std::fs::read_to_string(&receipt_path)
+            .with_context(|| format!("读取 {}", receipt_path.display()))?;
+        for (idx, line) in text.lines().enumerate() {
+            let line = line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            match serde_json::from_str::<serde_json::Value>(line) {
+                Ok(value) => values.push(value),
+                Err(e) => {
+                    audit
+                        .failures
+                        .push(format!("收据第 {} 行不是合法 JSON：{e}", idx + 1));
+                    // 坏行之后链无法继续校验；保留已解析的行，继续做文件级检查。
+                    break;
+                }
+            }
+        }
+    } else if answers_dir
+        .read_dir()
+        .map(|mut it| {
+            it.any(|e| {
+                e.map(|x| x.file_name().to_string_lossy().ends_with(".eea"))
+                    .unwrap_or(false)
+            })
+        })
+        .unwrap_or(false)
+    {
+        audit
+            .failures
+            .push("目录里有答题卡，但缺少 receipts.jsonl（无法证明这些卡是服务端封存的）".into());
+    }
+
+    // ---- 链校验 ----
+    let mut prev = String::new();
+    let mut chain_broken = false;
+    // 权威行 = 每个文件的最后一条收据（索引）。
+    let mut last_index: HashMap<String, usize> = HashMap::new();
+    for (idx, value) in values.iter().enumerate() {
+        let file = value.get("file").and_then(|v| v.as_str()).unwrap_or("");
+        let sha256 = value.get("sha256").and_then(|v| v.as_str()).unwrap_or("");
+        let hash = value.get("hash").and_then(|v| v.as_str()).unwrap_or("");
+        let prev_field = value.get("prev").and_then(|v| v.as_str()).unwrap_or("");
+        let v = value.get("v").and_then(|v| v.as_u64()).unwrap_or(0);
+        let at = value.get("at").and_then(|v| v.as_u64()).unwrap_or(u64::MAX);
+        let student = value
+            .get("student")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(u64::MAX);
+        let session = value
+            .get("session")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(u64::MAX) as u32;
+        if v != 1
+            || at == u64::MAX
+            || student == u64::MAX
+            || session == u32::MAX
+            || file.is_empty()
+            || sha256.len() != 64
+            || hash.len() != 64
+        {
+            audit
+                .failures
+                .push(format!("收据第 {} 条字段缺失或格式不对", idx + 1));
+            chain_broken = true;
+            continue;
+        }
+        if prev_field != prev {
+            audit.failures.push(format!(
+                "收据第 {} 条 prev 与上一条 hash 不连续（链断）",
+                idx + 1
+            ));
+            chain_broken = true;
+        }
+        let expect = receipt_chain_hash(prev_field, file, sha256, at, student, session);
+        if expect != hash {
+            audit.failures.push(format!(
+                "收据第 {} 条 hash 与内容重算不一致（链断/被改）",
+                idx + 1
+            ));
+            chain_broken = true;
+        }
+        prev = hash.to_string();
+        audit.receipts += 1;
+        last_index.insert(file.to_string(), idx);
+    }
+    if chain_broken {
+        // 失败已逐条记录；继续做文件级检查，让报告尽量完整。
+    }
+
+    // 被后续收据覆盖的旧行（同一文件重新封存）。
+    let mut seen = HashSet::new();
+    for (idx, value) in values.iter().enumerate() {
+        let file = value.get("file").and_then(|v| v.as_str()).unwrap_or("");
+        if last_index.get(file).copied() != Some(idx) {
+            audit.superseded += 1;
+        } else {
+            seen.insert(file.to_string());
+        }
+    }
+
+    // ---- 文件级校验（只校验每个文件的最后一条收据）----
+    let mut binding_failed = false;
+    let (k_manifest, master) = match package {
+        Some(pkg) => {
+            let _ = pkg;
+            let master_hex = resolve_master(master_file)?;
+            let master = crypto::master_from_hex(&master_hex).context("解析主密钥")?;
+            (Some(container::manifest_key(&master)), Some(master))
+        }
+        None => (None, None),
+    };
+    let mut files_to_check: Vec<(String, String)> = Vec::new();
+    for (idx, value) in values.iter().enumerate() {
+        let file = value.get("file").and_then(|v| v.as_str()).unwrap_or("");
+        if last_index.get(file).copied() != Some(idx) {
+            continue;
+        }
+        let sha256 = value.get("sha256").and_then(|v| v.as_str()).unwrap_or("");
+        files_to_check.push((file.to_string(), sha256.to_string()));
+    }
+    for (file, sha256) in &files_to_check {
+        if file.contains('/') || file.contains('\\') || file == "." || file == ".." {
+            audit.failures.push(format!("收据里的文件名不合法：{file}"));
+            continue;
+        }
+        let path = answers_dir.join(file);
+        let bytes = match std::fs::read(&path) {
+            Ok(b) => b,
+            Err(_) => {
+                audit.missing.push(file.clone());
+                continue;
+            }
+        };
+        let actual = sha256_hex(&bytes);
+        if actual != *sha256 {
+            audit
+                .failures
+                .push(format!("{file} 的 sha256 与收据不一致（文件被改过）"));
+            continue;
+        }
+        audit.verified += 1;
+
+        if let (Some(pkg), Some(km), Some(master)) = (package, k_manifest.as_ref(), master.as_ref())
+        {
+            match common::answer_sheet::open(km, &bytes) {
+                Ok(sheet) => match check_binding(pkg, &sheet, km, master) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        binding_failed = true;
+                        audit
+                            .failures
+                            .push(format!("{file} 与包内原卷绑定不一致（指纹/题目对不上）"));
+                    }
+                    Err(e) => {
+                        binding_failed = true;
+                        audit.failures.push(format!("{file} 无法完成绑定校验：{e}"));
+                    }
+                },
+                Err(e) => {
+                    binding_failed = true;
+                    audit.failures.push(format!("{file} 解密失败：{e}"));
+                }
+            }
+        }
+    }
+    if package.is_some() {
+        audit.binding_ok = Some(!binding_failed);
+    }
+
+    // ---- 目录里未收录的 .eea ----
+    for entry in std::fs::read_dir(answers_dir)? {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.ends_with(".eea") && !seen.contains(&name) {
+            audit.unlisted.push(name);
+        }
+    }
+    audit.unlisted.sort();
+    audit.missing.sort();
+
+    Ok(audit)
+}
+
+/// `--json` 输出结构（单独抽出来便于测试字段稳定性；字段增删算对外契约变更）。
+fn receipt_report_json(
+    audit: &ReceiptAudit,
+    answers_dir: &std::path::Path,
+    ok: bool,
+) -> serde_json::Value {
+    serde_json::json!({
+        "ok": ok,
+        "answers_dir": answers_dir.display().to_string(),
+        "receipts": audit.receipts,
+        "superseded": audit.superseded,
+        "verified": audit.verified,
+        "missing": audit.missing,
+        "unlisted": audit.unlisted,
+        "failures": audit.failures,
+        "binding": audit.binding_ok,
+    })
+}
+
+fn verify_receipts(
+    answers_dir: &std::path::Path,
+    as_json: bool,
+    package: Option<&std::path::Path>,
+    master_file: Option<PathBuf>,
+) -> Result<i32> {
+    let audit = audit_receipts(answers_dir, package, master_file)?;
+    let ok = audit.failures.is_empty()
+        && audit.missing.is_empty()
+        && audit.unlisted.is_empty()
+        && audit.binding_ok != Some(false);
+    if as_json {
+        println!("{}", receipt_report_json(&audit, answers_dir, ok));
+    } else {
+        println!("答题卡收据校验：{}", answers_dir.display());
+        println!(
+            "  收据 {} 条（历史/被新收据覆盖 {} 条），文件哈希通过 {} 张",
+            audit.receipts, audit.superseded, audit.verified
+        );
+        if !audit.missing.is_empty() {
+            println!("  ✗ 清单里有、目录里缺失：{}", audit.missing.join(", "));
+        }
+        if !audit.unlisted.is_empty() {
+            println!("  ✗ 目录里有、清单未收录：{}", audit.unlisted.join(", "));
+        }
+        match audit.binding_ok {
+            Some(true) => println!("  绑定校验：✓ 与包内原卷一致"),
+            Some(false) => println!("  绑定校验：✗ 有答题卡对不上包内原卷"),
+            None => println!("  绑定校验：－（未提供 --package）"),
+        }
+        for failure in &audit.failures {
+            println!("  ✗ {failure}");
+        }
+        println!(
+            "结论：{}",
+            if ok {
+                "✓ 通过（收据链完整、文件与清单一致）"
+            } else {
+                "✗ 失败（见上面 ✗ 项；收据只证明封存后未被改，不证明作者身份）"
+            }
+        );
+    }
+    Ok(if ok { 0 } else { 2 })
 }
 
 #[cfg(test)]
@@ -1669,6 +2009,252 @@ mod tests {
         write_atomic(&file, &seal(&k_manifest, &sheet).unwrap(), true).unwrap();
         let code = verify_answer_sheet(&file, true, None, Some(master_keyfile(&dir))).unwrap();
         assert_eq!(code, 5, "不给包时必须拒绝，不能把未校验绑定当通过");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    // ---------------------------------------------------------------- 收据校验（B2）
+
+    /// 按服务端 `receipt.rs` 的公式写一条合法收据链，返回每行 hash。
+    fn write_receipt_chain(
+        dir: &std::path::Path,
+        entries: &[(String, Vec<u8>, u64, u32, u64)],
+    ) -> Vec<String> {
+        let mut prev = String::new();
+        let mut hashes = Vec::new();
+        let mut text = String::new();
+        for (file, bytes, student, session, at) in entries {
+            let sha = sha256_hex(bytes);
+            let hash = receipt_chain_hash(&prev, file, &sha, *at, *student, *session);
+            text.push_str(
+                &serde_json::json!({
+                    "v": 1,
+                    "student": student,
+                    "session": session,
+                    "file": file,
+                    "sha256": sha,
+                    "at": at,
+                    "prev": prev,
+                    "hash": hash,
+                })
+                .to_string(),
+            );
+            text.push('\n');
+            hashes.push(hash.clone());
+            prev = hash;
+        }
+        std::fs::write(dir.join("receipts.jsonl"), text).unwrap();
+        hashes
+    }
+
+    fn write_sheet(dir: &std::path::Path, name: &str, bytes: &[u8]) {
+        std::fs::write(dir.join(name), bytes).unwrap();
+    }
+
+    #[test]
+    fn verify_receipts_accepts_valid_chain() {
+        let dir = tmpdir("receipt-ok");
+        let a = b"sheet-a".to_vec();
+        let b = b"sheet-b".to_vec();
+        write_sheet(&dir, "answers-2021001-1-aaaaaaaa.eea", &a);
+        write_sheet(&dir, "answers-2021002-1-bbbbbbbb.eea", &b);
+        write_receipt_chain(
+            &dir,
+            &[
+                ("answers-2021001-1-aaaaaaaa.eea".into(), a, 2021001, 1, 100),
+                ("answers-2021002-1-bbbbbbbb.eea".into(), b, 2021002, 1, 200),
+            ],
+        );
+
+        let audit = audit_receipts(&dir, None, None).unwrap();
+        assert!(audit.failures.is_empty(), "{:?}", audit.failures);
+        assert!(audit.missing.is_empty());
+        assert!(audit.unlisted.is_empty());
+        assert_eq!(audit.receipts, 2);
+        assert_eq!(audit.verified, 2);
+        assert_eq!(audit.superseded, 0);
+        assert_eq!(
+            verify_receipts(&dir, false, None, None).unwrap(),
+            0,
+            "完整链 + 文件一致 → 通过"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn verify_receipts_detects_file_tamper() {
+        let dir = tmpdir("receipt-tamper");
+        let good = b"sheet-a".to_vec();
+        write_sheet(&dir, "answers-1-1-aaaaaaaa.eea", &good);
+        write_receipt_chain(&dir, &[("answers-1-1-aaaaaaaa.eea".into(), good, 1, 1, 10)]);
+        // 收卷之后有人改了文件
+        write_sheet(&dir, "answers-1-1-aaaaaaaa.eea", b"TAMPERED");
+
+        let audit = audit_receipts(&dir, None, None).unwrap();
+        assert!(
+            audit.failures.iter().any(|f| f.contains("sha256")),
+            "必须报哈希不符：{:?}",
+            audit.failures
+        );
+        assert_eq!(verify_receipts(&dir, true, None, None).unwrap(), 2);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn verify_receipts_detects_missing_sheet() {
+        let dir = tmpdir("receipt-missing");
+        let bytes = b"sheet-a".to_vec();
+        write_receipt_chain(
+            &dir,
+            &[("answers-1-1-aaaaaaaa.eea".into(), bytes, 1, 1, 10)],
+        );
+        // 不写文件：清单有、目录没有
+        let audit = audit_receipts(&dir, None, None).unwrap();
+        assert_eq!(audit.missing, vec!["answers-1-1-aaaaaaaa.eea".to_string()]);
+        assert_eq!(verify_receipts(&dir, true, None, None).unwrap(), 2);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn verify_receipts_detects_broken_chain() {
+        let dir = tmpdir("receipt-broken");
+        let a = b"a".to_vec();
+        let b = b"b".to_vec();
+        write_sheet(&dir, "answers-1-1-aaaaaaaa.eea", &a);
+        write_sheet(&dir, "answers-2-1-bbbbbbbb.eea", &b);
+        write_receipt_chain(
+            &dir,
+            &[
+                ("answers-1-1-aaaaaaaa.eea".into(), a, 1, 1, 10),
+                ("answers-2-1-bbbbbbbb.eea".into(), b, 2, 1, 20),
+            ],
+        );
+        // 改掉第二条的 hash：链断
+        let path = dir.join("receipts.jsonl");
+        let text = std::fs::read_to_string(&path).unwrap();
+        let mut lines: Vec<serde_json::Value> = text
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let fake = "0".repeat(64);
+        lines[1]["hash"] = serde_json::json!(fake);
+        let text = lines
+            .iter()
+            .map(|v| v.to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::write(&path, text + "\n").unwrap();
+
+        let audit = audit_receipts(&dir, None, None).unwrap();
+        assert!(
+            audit.failures.iter().any(|f| f.contains("hash")),
+            "必须报链断：{:?}",
+            audit.failures
+        );
+        assert_eq!(verify_receipts(&dir, true, None, None).unwrap(), 2);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn verify_receipts_lists_unlisted_sheets_as_failure() {
+        let dir = tmpdir("receipt-unlisted");
+        let a = b"a".to_vec();
+        write_sheet(&dir, "answers-1-1-aaaaaaaa.eea", &a);
+        write_receipt_chain(&dir, &[("answers-1-1-aaaaaaaa.eea".into(), a, 1, 1, 10)]);
+        // 目录里多出一张没人封存过的卡（伪造/拷贝进来的）
+        write_sheet(&dir, "answers-9-9-ffffffff.eea", b"forged");
+
+        let audit = audit_receipts(&dir, None, None).unwrap();
+        assert_eq!(audit.unlisted, vec!["answers-9-9-ffffffff.eea".to_string()]);
+        assert_eq!(verify_receipts(&dir, false, None, None).unwrap(), 2);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn verify_receipts_treats_superseded_lines_as_history() {
+        let dir = tmpdir("receipt-superseded");
+        let old = b"old".to_vec();
+        let new = b"new".to_vec();
+        // 同一张卡先写过 old（卡坏了），后又重写成 new；磁盘上现在是 new。
+        write_sheet(&dir, "answers-1-1-aaaaaaaa.eea", &new);
+        write_receipt_chain(
+            &dir,
+            &[
+                ("answers-1-1-aaaaaaaa.eea".into(), old, 1, 1, 10),
+                ("answers-1-1-aaaaaaaa.eea".into(), new, 1, 1, 20),
+            ],
+        );
+
+        let audit = audit_receipts(&dir, None, None).unwrap();
+        assert!(audit.failures.is_empty(), "{:?}", audit.failures);
+        assert_eq!(audit.receipts, 2);
+        assert_eq!(audit.superseded, 1, "旧行只是历史，不算失败");
+        assert_eq!(audit.verified, 1, "只有最后一条收据是权威");
+        assert_eq!(verify_receipts(&dir, true, None, None).unwrap(), 0);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn verify_receipts_binding_mismatch_is_failure() {
+        let dir = tmpdir("receipt-binding");
+        let (pkg_a, k_a) = make_package(&dir, &master_hex(), "a.exe");
+        // 同 master、换 salt：key 能解开，但试卷指纹对不上
+        let sub = dir.join("b");
+        std::fs::create_dir_all(&sub).unwrap();
+        let (pkg_b, _k_b) = make_package_with_salt(
+            &sub,
+            &master_hex(),
+            "b.exe",
+            "ffeeddccbbaa99887766554433221100",
+        );
+
+        let sheet = make_sheet(&pkg_a, &k_a);
+        let bytes = common::answer_sheet::seal(&k_a, &sheet).unwrap();
+        let name = "answers-2021001-1-d2c621f5.eea".to_string();
+        write_sheet(&dir, &name, &bytes);
+        write_receipt_chain(&dir, &[(name, bytes, 2021001, 1, 10)]);
+
+        let audit = audit_receipts(&dir, Some(&pkg_b), Some(master_keyfile(&dir))).unwrap();
+        assert_eq!(audit.binding_ok, Some(false), "{:?}", audit.failures);
+        assert!(
+            audit.failures.iter().any(|f| f.contains("绑定")),
+            "{:?}",
+            audit.failures
+        );
+        assert_eq!(
+            verify_receipts(&dir, true, Some(&pkg_b), Some(master_keyfile(&dir))).unwrap(),
+            2
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn receipt_json_shape_is_stable() {
+        let dir = tmpdir("receipt-json");
+        let audit = ReceiptAudit {
+            receipts: 1,
+            superseded: 0,
+            verified: 1,
+            missing: vec![],
+            unlisted: vec![],
+            failures: vec![],
+            binding_ok: None,
+        };
+        let value = receipt_report_json(&audit, &dir, true);
+        for key in [
+            "ok",
+            "answers_dir",
+            "receipts",
+            "superseded",
+            "verified",
+            "missing",
+            "unlisted",
+            "failures",
+            "binding",
+        ] {
+            assert!(value.get(key).is_some(), "JSON 缺字段 {key}：{value}");
+        }
+        assert_eq!(value["ok"], serde_json::json!(true));
+        assert_eq!(value["binding"], serde_json::Value::Null);
         std::fs::remove_dir_all(&dir).ok();
     }
 }

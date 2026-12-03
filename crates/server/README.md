@@ -1,6 +1,6 @@
 # exam-server（网页考试）
 
-- 适用版本：**v1.11.1**
+- 适用版本：**v1.12.0**
 - 定位：**可选**的网页作答服务端。教师在**隔离局域网 + 现场监考**下启动它，学生用浏览器打开 `https://<教师机 IP>:8443/`，输入学号（可选 PIN）后作答；教师另开一个浏览器看监考页。
 
 > 它不是「在线考试平台」：没有账号体系、没有云端、不做作弊防控。安全边界见[安全边界与威胁模型](../../docs/安全边界与威胁模型.md)，已接受的风险（R-05 / R-06）见[风险接受记录](../../docs/风险接受记录.md)。
@@ -203,6 +203,35 @@ X-EES-CSRF: 1
 - `*.json.<seq>.tmp` 是写盘中间产物，启动时直接清掉；
 - 最终答题卡只在**交卷 / 监考收卷 / 自动收卷**时用 `answer_sheet::seal` 写出；`.eea` 与离线端同格式，可由 `exam-builder verify-answer-sheet` 校验；
 - 交卷与保存共用同一把 `(学号, 场次)` 写锁，避免「卡写了一半、状态已记已交卷」。
+
+### 4.2 答题卡收据（哈希链）
+
+网页模式里 `.eea` 由服务端封存，学生拿不到密钥；但**收卷之后**若有人替换/篡改答题卡目录里的文件，单看文件本身没有痕迹。服务端在每次**真正新写出**一张卡时追加一行收据：
+
+```
+<answers-dir>/receipts.jsonl
+{"v":1,"student":<u64>,"session":<u32>,"file":"answers-….eea","sha256":"<64hex>",
+ "at":<unix>,"prev":"<上一条 hash，首条为空>","hash":"<64hex>"}
+```
+
+- `hash = sha256_hex(prev "|" file "|" sha256 "|" at "|" student "|" session)`（字段顺序与 `|` 分隔固定；改顺序等于让历史收据全部失效）；
+- 三条封存路径（学生交卷 / 自动收卷 / 监考强制收卷）都会写；幂等重复交卷不重复写；同一张卡被「卡坏了重新导出」时会追加新行，校验以**该文件的最后一条**为准（更早的行标记为历史/被覆盖，不算失败）；
+- 收据与 `events.jsonl` 同口径：追加时串行、整行一次写出、文件权限收紧（失败只告警）；写收据失败**不阻断封存**（考试优先），事后可用下面的命令发现缺失。
+
+教师离线校验（需要 release 版 `exam-builder`）：
+
+```bash
+# 只校验链 + 文件哈希 + 未收录/缺失
+exam-builder verify-receipts --answers-dir web-answers
+
+# 同时校验「每张卡与包内原卷绑定」（需要 master：EXAM_MASTER 或 --master-file）
+exam-builder verify-receipts --answers-dir web-answers \
+  --package StudentClient.exe --master-file master.txt --json
+```
+
+- 通过：退出码 `0`，输出「✓ 通过」；失败（链断 / 文件被改 / 缺文件 / 目录里有未收录的卡 / 绑定不一致）：退出码 `2`，逐条列出 ✗ 项；
+- `--json` 输出 `{"ok","answers_dir","receipts","superseded","verified","missing","unlisted","failures","binding"}`；
+- **边界（与 R-02 一起读）**：只证明「服务端封存之后没被改」，**不证明「这份卡是学生本人填的」**；服务端被完全控制时链可以整条重造——收据不是防服务端的。
 
 ## 5. 监考页
 

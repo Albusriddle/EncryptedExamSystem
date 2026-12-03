@@ -50,6 +50,7 @@ fn max_body_for(path: &str) -> usize {
 
 mod clock;
 mod monitor;
+mod receipt;
 mod secure_fs;
 mod tls;
 
@@ -227,6 +228,10 @@ struct App {
     /// `write` 若被拆成两次（`writeln!` 就是先写正文再写换行），两行会在字节层面
     /// 交错成无法解析的乱码——v1.4.5 的 12 人并发演练实测到：12 条交卷只解析出 2 条。
     event_log: Mutex<()>,
+    /// `receipts.jsonl` 的追加锁（与事件日志同一理由：多线程 append 会交错）。
+    ///
+    /// 只锁「读链尾 + 追加」这一小段；封存/写盘的耗时部分在锁外。
+    receipt_log: Mutex<()>,
     /// 按学生分桶的状态写锁。
     ///
     /// 同一学生的「保存」与「交卷」必须串行，否则保存的「未交卷」快照可能后落地、
@@ -721,6 +726,7 @@ fn main() -> Result<()> {
         rejected_conns: std::sync::atomic::AtomicUsize::new(0),
         gate: Gate::new(4),
         event_log: Mutex::new(()),
+        receipt_log: Mutex::new(()),
         write_locks: Mutex::new(HashMap::new()),
         tmp_seq: std::sync::atomic::AtomicU64::new(0),
         state: Mutex::new(State {
@@ -2262,6 +2268,12 @@ fn seal_and_export(
     // 而且必须 fsync——交卷瞬间断电若留下半截卡，而状态记着已交卷，学生就再也交不了。
     write_file_durable(&app.answers_dir.join(&name), &bytes)
         .map_err(|e| format!("写入答题卡失败：{e}"))?;
+    // 卡已经 durable 落盘是事实——收据就在这一刻记：即使随后状态写盘失败、调用方回滚
+    // 「已交卷」再重试，重写出来的内容哈希相同，收据会按「同文件同哈希」去重。
+    // 写收据失败不阻断封存（考试优先），但会打告警，事后可用 verify-receipts 发现。
+    if let Err(e) = receipt::record_for_sheet(app, student_id, session_id, &name, &bytes, now) {
+        eprintln!("⚠ 答题卡收据写入失败（不影响封存；请事后核对 receipts.jsonl）：{e}");
+    }
     app.persist_state(
         None,
         student_id,
