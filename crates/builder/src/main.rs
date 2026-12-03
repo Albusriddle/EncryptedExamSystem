@@ -1049,10 +1049,23 @@ const STUB_CAPTURE_GUARD_MARKER: &str = "EES-CAPABILITY:capture-guard-v1";
 enum StubKind {
     /// 本项目 v1.11+ client：带截屏防护能力标记。
     CurrentClient,
+    /// AppImage 打包的学生端：内容在 squashfs 里被压缩，**静态扫描读不到能力标记**。
+    /// 不能当旧版拒绝（会打断 Linux 发布流水线），也不能当已验证通过——
+    /// 只能提示老师确认版本（AppImage 由本仓库 `scripts/build-linux.sh` 从当前源码构建）。
+    UnverifiedAppImage,
     /// 本项目旧版 client（< v1.11）：有密钥状态标记、缺能力标记。
     LegacyClient,
     /// 完全陌生的 exe：没有任何本项目标记。
     Foreign,
+}
+
+/// AppImage type-2 的魔数在 ELF e_ident 偏移 8 处：`AI\x02`。
+///
+/// 为什么先认 AppImage 再认 `EXAMKEY` 标记：AppImage 里的 client 二进制被 squashfs
+/// 压缩，`EXAMKEY:PLAIN` 可能出现在外层 runtime 的字符串里、能力标记却读不到——
+/// 这正是 CI 上 `stub-template-x86_64.AppImage` 被误判成旧版并拒绝打包的原因。
+fn is_appimage(bytes: &[u8]) -> bool {
+    bytes.get(8..11) == Some(b"AI\x02".as_slice())
 }
 
 /// 判定 stub 属于哪一类（只做能力声明检测，不真正运行 stub）。
@@ -1062,6 +1075,10 @@ enum StubKind {
 fn classify_stub(stub: &[u8]) -> StubKind {
     if contains_bytes(stub, STUB_CAPTURE_GUARD_MARKER.as_bytes()) {
         return StubKind::CurrentClient;
+    }
+    // AppImage 的内容被压缩：标记扫描必然失败，不能据此判成旧版。
+    if is_appimage(stub) {
+        return StubKind::UnverifiedAppImage;
     }
     // 有密钥状态标记 = 本项目的 client 产物（旧版），不是随便一个 exe。
     if contains_bytes(stub, b"EXAMKEY:PLAIN") || contains_bytes(stub, b"EXAMKEY:EMBEDDED") {
@@ -1074,6 +1091,13 @@ fn classify_stub(stub: &[u8]) -> StubKind {
 fn stub_warning(kind: StubKind, stub_path: &std::path::Path) -> Option<String> {
     match kind {
         StubKind::CurrentClient | StubKind::LegacyClient => None,
+        StubKind::UnverifiedAppImage => Some(
+            "⚠ 警告：stub 是 AppImage（内容被压缩），无法静态确认它是否支持截屏防护。\n\
+             如果它是用本仓库 v1.11+ 的 scripts/build-linux.sh 构建的，则支持；\n\
+             若是旧 AppImage，包里的防护策略会被忽略（学生端照常可截屏）。\n\
+             请确认学生端版本，或改用 v1.11+ 的 stub-template。"
+                .to_string(),
+        ),
         StubKind::Foreign => Some(format!(
             "⚠ 警告：stub 里没有密钥状态标记（{}）。\n\
              这可能不是本项目的 client 构建产物，或版本过旧。",
@@ -1264,6 +1288,24 @@ mod tests {
         );
         assert_eq!(classify_stub(b"NOT_A_CLIENT"), StubKind::Foreign);
         assert_eq!(classify_stub(b""), StubKind::Foreign);
+
+        // AppImage（squashfs 压缩）：外层能扫到 EXAMKEY、但扫不到能力标记。
+        // 必须判成「无法静态确认」而不是旧版拒绝——否则 Linux AppImage 打包会被拦死
+        // （CI `linux-appimage` job 正是这么红的）。
+        let mut appimage = vec![0u8; 32];
+        appimage[..4].copy_from_slice(b"\x7fELF");
+        appimage[8..11].copy_from_slice(b"AI\x02");
+        appimage.extend_from_slice(b"EXAMKEY:EMBEDDED");
+        assert_eq!(classify_stub(&appimage), StubKind::UnverifiedAppImage);
+        let warning = stub_warning(
+            StubKind::UnverifiedAppImage,
+            std::path::Path::new("stub.AppImage"),
+        )
+        .expect("AppImage 必须提示");
+        assert!(
+            warning.contains("AppImage") && warning.contains("无法静态确认"),
+            "AppImage 警告要说清原因：{warning}"
+        );
 
         // 旧 client 不提示（它确实是本项目的）；陌生 exe 必须给出「没有密钥状态标记」。
         let path = std::path::Path::new("stub.exe");
