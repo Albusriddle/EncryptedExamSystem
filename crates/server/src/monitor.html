@@ -67,12 +67,13 @@
           <th scope="col" class="col-answered">已答</th>
           <th scope="col" class="col-seen">最后保存</th>
           <th scope="col" class="col-login">登录时间</th>
-          <th scope="col" class="col-switch" title="学生切走页面/切换标签页的累计次数（只统计，不阻断）">切屏</th>
+          <th scope="col" class="col-switch" title="只记录窗口失焦（切换标签页/窗口），不自动判罚。看手机、第二显示器不会触发，且可被技术手段抑制">切屏</th>
           <th scope="col" class="col-ops">操作</th>
         </tr>
       </thead>
       <tbody id="rows"></tbody>
     </table>
+    <p id="switchHint" class="muted">切屏列只记录窗口失焦，不自动判罚；看手机/第二显示器不触发，且可能被技术手段抑制，只作考务参考。</p>
     <p id="empty" class="empty muted hidden">还没有学生状态数据。</p>
   </section>
 </main>

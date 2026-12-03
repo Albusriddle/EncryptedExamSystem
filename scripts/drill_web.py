@@ -290,7 +290,9 @@ def login_and_answer(port: int, student: int) -> dict:
             result["errors"].append("登录响应没有 ees_token cookie")
             return result
 
-        status, paper, _, dt = http_json(port, "GET", "/api/paper", token=token)
+        status, paper, _, dt = http_json(
+            port, "GET", "/api/paper", token=token, csrf=True
+        )
         result["latencies"]["paper"] = dt
         if status != 200:
             result["errors"].append(f"取卷 {status}: {paper}")
@@ -355,7 +357,9 @@ def recheck_after_restart(port: int, previous: list[dict]) -> tuple[list[str], d
             continue
         token = token_from_cookie(cookie)
         tokens[sid] = token
-        status, paper, _, _ = http_json(port, "GET", "/api/paper", token=token)
+        status, paper, _, _ = http_json(
+            port, "GET", "/api/paper", token=token, csrf=True
+        )
         if status != 200:
             failures.append(f"{sid}: 重启后取卷失败 {status} {paper}")
             continue

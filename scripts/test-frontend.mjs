@@ -247,11 +247,12 @@ check('CSP 合规：无内联事件/内联样式/eval', () => {
 
 // ---------------------------------------------------------------- 内容防护（v1.11.0）
 
-check('monitor.js switchesText：未登录/0 次显示破折号，有次数带单位', () => {
+check('monitor.js switchesText：未登录「—」，已登录 0 次「0」，有次数带单位', () => {
   eq(monitor.switchesText({ state: 'not_logged_in', switches: 0 }), '—');
-  eq(monitor.switchesText({ state: 'answering', switches: 0 }), '—');
+  eq(monitor.switchesText({ state: 'answering', switches: 0 }), '0');
+  eq(monitor.switchesText({ state: 'submitted', switches: 0 }), '0');
   eq(monitor.switchesText({ state: 'answering', switches: 3 }), '3 次');
-  eq(monitor.switchesText({ state: 'answering' }), '—', '字段缺失按 0 处理');
+  eq(monitor.switchesText({ state: 'answering' }), '0', '字段缺失按 0 处理');
 });
 
 check('monitor.html 有切屏列且 monitor.js 会渲染它', () => {
@@ -314,6 +315,57 @@ check('防复制判定不拦作答框、拦题干（真实源码执行）', () =
   const stem = { closest: () => null };
   eq(isAnswerField(stem), false, '题干应拦截');
   eq(isAnswerField(null), false);
+});
+
+// ---------------------------------------------------------------- 接线有效性（v1.11.1）
+//
+// 为什么单列一组：v1.11 的自测只断言「app.js 里出现过 blockTextCopy 这个函数名」，
+// 把真正注册事件的 `document.addEventListener('copy', blockTextCopy)` 两行删掉，
+// 26 条断言仍全绿——测试等于没接上线。这里改成**精确匹配接线语句**：
+// 函数定义还在、但注册被删掉时，这些断言必须变红。
+
+check('app.js 接线：copy / cut / contextmenu 三条事件注册必须存在', () => {
+  // 精确到「事件名 + 同一个 handler 标识」：只留函数定义不算。
+  has(APP_JS, "document.addEventListener('copy', blockTextCopy)", 'copy 接线');
+  has(APP_JS, "document.addEventListener('cut', blockTextCopy)", 'cut 接线');
+  has(APP_JS, "document.addEventListener('contextmenu'", 'contextmenu 接线');
+  has(APP_JS, 'isAnswerField', '右键放行作答框');
+});
+
+check('app.js 接线：水印在登录/取卷成功后真正启动', () => {
+  // setupWatermark 定义存在还不够，必须在 apply() 里被调用（登录/刷新取卷后挂水印）。
+  has(APP_JS, 'setupWatermark(me, mySession)', 'apply() 里必须调用 setupWatermark');
+  has(APP_JS, 'setInterval(paint, 1000)', '水印每秒刷新');
+});
+
+check('app.js 接线：切屏上报的注册与上报调用必须存在', () => {
+  has(APP_JS, "document.addEventListener('visibilitychange'", 'visibilitychange 接线');
+  has(APP_JS, "window.addEventListener('blur'", 'blur 接线');
+  has(APP_JS, "window.addEventListener('focus'", 'focus 接线');
+  has(APP_JS, "reportPageEvent('blur')", 'blur 时必须调用上报函数');
+  has(APP_JS, "reportPageEvent(document.visibilityState === 'hidden' ? 'hidden' : 'visible')", '切页上报');
+  has(APP_JS, 'keepalive: true', '切页时最后一次上报');
+});
+
+// ---------------------------------------------------------------- 学生告知（v1.11.1）
+
+check('登录页学生告知：水印 + 记录离开页面 + 不自动判罚', () => {
+  has(INDEX_HTML, '学号水印', '登录页缺「水印」告知');
+  has(INDEX_HTML, '记录离开页面次数', '登录页缺「记录」告知');
+  has(INDEX_HTML, '不自动判罚', '登录页缺「不自动判罚」告知');
+  has(INDEX_HTML, '仅用于考务核对', '登录页缺用途说明');
+});
+
+check('监考页切屏语义：只记录窗口失焦、不自动判罚', () => {
+  has(MON_HTML, '只记录窗口失焦', '监考页缺「只记录窗口失焦」说明');
+  has(MON_HTML, '不自动判罚', '监考页缺「不自动判罚」说明');
+  has(MON_HTML, 'switchHint', '说明应常驻表格下方');
+  has(MON_CODE, 'switchesText(st)', '行渲染必须用 switchesText');
+});
+
+check('学生页顶栏「离开页面 N 次」文案仍存在', () => {
+  has(APP_JS, '离开页面 ${n} 次', '顶栏文案');
+  has(APP_JS, 'showSwitchCount', '顶栏计数函数');
 });
 
 // ---------------------------------------------------------------- 汇总

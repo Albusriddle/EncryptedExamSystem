@@ -118,7 +118,8 @@ PY
 curl -sS -c "$WORK/c.txt" -H 'Content-Type: application/json' -H 'X-EES-CSRF: 1' \
   -d '{"student_id":2021001}' "$BASE/api/login" -o "$WORK/login.json"
 # 题号不能写死：抽题是按 (学号,场次,salt) 确定的，硬编码 qid 换个题库就 400。
-curl -sS -b "$WORK/c.txt" "$BASE/api/paper" -o "$WORK/paper.json"
+# /api/paper 自 v1.11.1 起也要求 CSRF 头（否则地址栏直开就能看到整卷 JSON）。
+curl -sS -b "$WORK/c.txt" -H 'X-EES-CSRF: 1' "$BASE/api/paper" -o "$WORK/paper.json"
 QID=$("$PY" - "$WORK/paper.json" <<'PYQ'
 import json, sys
 d = json.load(open(sys.argv[1], encoding="utf-8"))

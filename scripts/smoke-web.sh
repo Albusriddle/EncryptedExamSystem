@@ -123,6 +123,28 @@ $C -c "$WORK/c.txt" -d '{"student_id":2021001,"pin":null}' \
   || { cat "$WORK/server.log"; echo "登录请求本身失败（curl 非零退出，服务端日志见上）"; exit 1; }
 grep -q '"ok":true' "$WORK/login.json" \
   || { cat "$WORK/server.log"; echo "登录失败：$(cat "$WORK/login.json")"; exit 1; }
+# 切屏上报（v1.11.1 起学生事件接口要求 cookie + X-EES-CSRF）：登录后上报一次 blur，
+# 服务端按学生累计，响应里 switches 必须 ≥ 1。
+$C -b "$WORK/c.txt" -X POST -d '{"kind":"blur"}' "$BASE_URL/api/monitor/event" \
+  -o "$WORK/event.json" \
+  || { cat "$WORK/server.log"; echo "切屏上报请求本身失败（curl 非零退出）"; exit 1; }
+"$PY" - "$WORK/event.json" <<'PYE' || { echo "切屏上报响应异常：$(cat "$WORK/event.json")"; exit 1; }
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+assert d.get("ok") is True, d
+assert d.get("switches", 0) >= 1, d
+PYE
+# 带监考令牌读 stats：同一学生在监考页的「切屏」列必须 ≥ 1（e2e 打通学生上报→监考展示）。
+TOKEN=$(tr -d '\r\n' < "$WORK/answers/monitor.token")
+curl -sS -k -H "X-Monitor-Token: $TOKEN" "$BASE_URL/api/monitor/stats" \
+  -o "$WORK/stats.json" \
+  || { cat "$WORK/server.log"; echo "读取监考统计失败"; exit 1; }
+"$PY" - "$WORK/stats.json" <<'PYS' || { echo "监考统计里该生切屏数异常：$(cat "$WORK/stats.json")"; exit 1; }
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+row = next(r for r in d["students"] if r["id"] == 2021001)
+assert row["switches"] >= 1, row
+PYS
 $C -b "$WORK/c.txt" "$BASE_URL/api/paper" -o "$WORK/paper.json" \
   || { cat "$WORK/server.log"; echo "取卷请求本身失败（curl 非零退出）"; exit 1; }
 QID=$($PY -c "import json,sys;d=json.load(open('$WORK/paper.json',encoding='utf-8'));print(d['paper']['sections'][0]['items'][0]['id'])")

@@ -52,11 +52,13 @@
     blocked: '已终止',
   };
 
-  // 切屏次数文案：未登录与 0 次都显示「—」，避免整张表都是 0 看不出重点。
+  // 切屏次数文案：**已登录的学生 0 次显示「0」**（监考要能区分「没切过」与「没登录」），
+  // 未登录仍是「—」。为什么改：显示「—」时 0 次与未登录看起来一样，监考无法确认
+  // 上报链路是否真的在工作（v1.11.1 起统一为 0）。
   function switchesText(st) {
     if (!st || st.state === 'not_logged_in') return '—';
     const n = typeof st.switches === 'number' ? st.switches : 0;
-    return n > 0 ? n + ' 次' : '—';
+    return n > 0 ? n + ' 次' : '0';
   }
 
   function stateText(state) {
