@@ -42,7 +42,7 @@
   </section>
 
   <section id="exam" class="hidden">
-    <div class="bar"><strong id="title">考试</strong><span id="clock" class="muted"></span><span id="saveState" class="muted"></span><button id="submitBtn" class="secondary ml-auto">交卷</button><button id="logoutBtn" class="plain">退出</button></div>
+    <div class="bar"><strong id="title">考试</strong><span id="clock" class="muted"></span><span id="saveState" class="muted"></span><span id="switchCount" class="muted"></span><button id="submitBtn" class="secondary ml-auto">交卷</button><button id="logoutBtn" class="plain">退出</button></div>
     <div id="note" class="note hidden"></div>
     <div id="questions"></div>
   </section>
@@ -54,6 +54,15 @@
   </section>
 </div>
 <div id="toast" class="toast"></div>
+<!-- 考生水印：登录后由 app.js 平铺「学号 · 场次 · 实时时间」。
+     pointer-events:none 不拦点击；只是威慑与事后追溯（手机拍照/外传截图都带学号）。 -->
+<div id="wm" class="wm hidden" aria-hidden="true"></div>
+<!-- 打印拦截：正文在 @media print 里整体隐藏，只留这张提示；浏览器打印预览里看到的就是它。 -->
+<div id="printNotice" class="print-only">
+  <h1>本页为在线答卷，不支持打印</h1>
+  <p>请在屏幕上作答；如需留存，请联系监考。</p>
+  <p id="printWm" class="print-wm"></p>
+</div>
 
 <script src="/assets/app.js"></script>
 </body>

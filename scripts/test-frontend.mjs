@@ -245,6 +245,77 @@ check('CSP 合规：无内联事件/内联样式/eval', () => {
   }
 });
 
+// ---------------------------------------------------------------- 内容防护（v1.11.0）
+
+check('monitor.js switchesText：未登录/0 次显示破折号，有次数带单位', () => {
+  eq(monitor.switchesText({ state: 'not_logged_in', switches: 0 }), '—');
+  eq(monitor.switchesText({ state: 'answering', switches: 0 }), '—');
+  eq(monitor.switchesText({ state: 'answering', switches: 3 }), '3 次');
+  eq(monitor.switchesText({ state: 'answering' }), '—', '字段缺失按 0 处理');
+});
+
+check('monitor.html 有切屏列且 monitor.js 会渲染它', () => {
+  has(MON_HTML, 'col-switch', '表头缺切屏列');
+  has(MON_HTML, '>切屏<', '表头文案');
+  has(MON_CODE, 'switchesText', '行渲染应使用 switchesText');
+});
+
+// app.js 是普通脚本（顶层直接接 DOM），node 下不能 require；用正则把纯函数源码取出来
+// 在隔离作用域里执行——测的仍是**仓库里的真实实现**，不是抄一份。
+function extractFunction(src, name) {
+  const re = new RegExp('function ' + name + '\\([^)]*\\) \\{[\\s\\S]*?\\n\\}');
+  const m = src.match(re);
+  if (!m) throw new Error('在 app.js 里找不到函数 ' + name);
+  // eslint-disable-next-line no-new-func
+  return new Function(m[0] + '; return ' + name + ';')();
+}
+
+check('水印文本：学号 · 场次 · 实时时间（HH:MM:SS）', () => {
+  const watermarkText = extractFunction(APP_JS, 'watermarkText');
+  const at = new Date(2026, 11, 3, 9, 5, 7);
+  eq(watermarkText(2021001, 2, at), '学号 2021001 · 场次 #2 · 09:05:07');
+  const at2 = new Date(2026, 11, 3, 23, 59, 0);
+  eq(watermarkText(1, 1, at2), '学号 1 · 场次 #1 · 23:59:00');
+});
+
+check('index.html 有水印容器与打印提示页', () => {
+  has(INDEX_HTML, 'id="wm"', '水印容器');
+  has(INDEX_HTML, 'aria-hidden="true"', '水印不应被读屏朗读');
+  has(INDEX_HTML, 'id="printNotice"', '打印提示页');
+  has(INDEX_HTML, '不支持打印', '打印提示文案');
+  has(INDEX_HTML, 'id="switchCount"', '切屏次数提示位');
+});
+
+check('app.css：题干不可选、作答框放行、打印隐藏正文', () => {
+  has(APP_CSS, 'user-select: none', '题干应禁止选中');
+  has(APP_CSS, 'user-select: text', '作答框应恢复选中');
+  has(APP_CSS, '@media print', '应有打印样式');
+  has(APP_CSS, 'body > *:not(.print-only)', '打印时隐藏正文');
+});
+
+check('app.js：水印/防复制/防打印/切屏上报接线', () => {
+  has(APP_JS, 'watermarkText', '水印纯函数');
+  has(APP_JS, 'setupWatermark', '水印挂载');
+  has(APP_JS, '禁止复制题目', '复制拦截提示');
+  has(APP_JS, 'blockTextCopy', 'copy/cut 拦截');
+  has(APP_JS, 'contextmenu', '右键菜单拦截');
+  has(APP_JS, "key === 'p'", 'Ctrl+P 拦截');
+  has(APP_JS, "/api/monitor/event", '切屏上报端点');
+  has(APP_JS, 'reportPageEvent', '切屏上报函数');
+  has(APP_JS, 'keepalive', '切页时最后一次上报');
+  // 防复制不能误伤作答：必须存在「输入框放行」判定。
+  has(APP_JS, 'isAnswerField', '作答框放行判定');
+});
+
+check('防复制判定不拦作答框、拦题干（真实源码执行）', () => {
+  const isAnswerField = extractFunction(APP_JS, 'isAnswerField');
+  const field = { closest: (sel) => (/input|textarea/.test(sel) ? field : null) };
+  eq(isAnswerField(field), true, '作答框应放行');
+  const stem = { closest: () => null };
+  eq(isAnswerField(stem), false, '题干应拦截');
+  eq(isAnswerField(null), false);
+});
+
 // ---------------------------------------------------------------- 汇总
 
 const total = passed + failures.length;

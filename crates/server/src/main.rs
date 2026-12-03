@@ -306,6 +306,12 @@ struct Student {
     logged_in_at: u64,
     /// 封存时刻（0 = 未封存或重启后未知）。只用于监考页显示，不参与判定。
     submitted_at: u64,
+    /// 切屏/离开页面次数：只统计 `blur`/`hidden` 事件（网页端上报，监考页展示）。
+    /// 不参与任何判定，纯粹给监考参考；重置发生在重新登录（新建 Student）时。
+    switches: u32,
+    /// 最近一次切屏计数时刻：1 秒节流用（页面的 blur/focus 会成对抖动，
+    /// 一次切屏可能连发两条事件，不节流会让监考页数字虚高）。
+    last_switch_at: u64,
 }
 
 struct Request {
@@ -1544,6 +1550,9 @@ fn route(app: &App, req: &Request) -> Response {
         ("POST", "/api/submit") => submit(app, req),
         ("POST", "/api/logout") => logout(app, req),
         ("GET", "/api/time") => time_info(app, req),
+        // 网页端切屏/离开页面上报：**学生会话**鉴权（不是监考令牌）。
+        // 路径放在 /api/monitor/* 下是因为数据最终展示在监考页，但它是学生端接口。
+        ("POST", "/api/monitor/event") => web_event(app, req),
         // ---- 监考页（令牌在 monitor 模块统一校验）----
         ("GET", "/monitor") => monitor::page(app),
         ("GET", "/assets/monitor.css") => {
@@ -1652,11 +1661,18 @@ fn login(app: &App, req: &Request) -> Response {
                 .entry(student_id)
                 .or_insert(student.logged_in_at);
             student.logged_in_at = first;
+            let session_id = student.session_id;
             if let Some(old) = state.tokens_by_student.insert(student_id, token.clone()) {
                 state.students.remove(&old);
             }
             state.students.insert(token.clone(), student);
-            Response::json(200, json!({"ok": true})).with_cookie(session_cookie(app, &token))
+            // student_id / session_id 是给页面水印（学号 · 场次 · 实时时间）用的；
+            // 旧页面忽略多出来的字段，不影响兼容。
+            Response::json(
+                200,
+                json!({"ok": true, "student_id": student_id, "session_id": session_id}),
+            )
+            .with_cookie(session_cookie(app, &token))
         }
         Err(msg) => Response::error(401, msg),
     }
@@ -1778,6 +1794,8 @@ impl App {
                 // 重登时会沿用第一次的值，不刷新。
                 logged_in_at: now,
                 submitted_at: 0,
+                switches: 0,
+                last_switch_at: 0,
             };
             return Ok((token, student));
         }
@@ -2529,12 +2547,65 @@ fn time_info(app: &App, req: &Request) -> Response {
             // 前端每 15 s 轮询一次：让它能发现「服务端已经自动收卷了」，从而切到
             // 「已交卷」页，而不是继续在灰掉的输入框里打字、每次保存都吃 409。
             "submitted": st.submitted,
+            // 页面水印与「离开页面 N 次」提示都要用：旧页面忽略，不影响兼容。
+            "student_id": st.student_id,
+            "session_id": st.session_id,
+            "switches": st.switches,
             // 诊断用：前端不展示，但老师/排障时能用 curl 确认「服务端时间是校准过的」。
             "time_mode": app.time_mode.as_str(),
             "clock_offset_secs": app.clock.offset_secs(),
         }),
     )
     .with_cookie(session_cookie(app, &token))
+}
+
+/// 切屏事件节流：同一学生 1 秒内只计一次。
+///
+/// 浏览器里一次切屏常常连发 `blur` + `visibilitychange(hidden)` 两条事件，
+/// 不节流会把「切了一次屏」记成 2 次，监考页的数字就不可信了。
+const SWITCH_EVENT_THROTTLE_SECS: u64 = 1;
+/// 单生上限：页面被脚本刷事件时计数器不许无限增长（也避免数字失去参考意义）。
+const SWITCH_EVENT_MAX: u32 = 1000;
+
+/// `POST /api/monitor/event {"kind":"blur"|"focus"|"hidden"|"visible"}`
+///
+/// 网页端「切屏检测上报」：**只记录次数，不阻止任何操作**。
+/// 设计取舍：
+/// - 鉴权用学生会话 cookie（这是学生自己的行为数据），不用监考令牌；
+/// - 只接受四个固定值：拼错/伪造的值直接 400，避免把未知事件当切屏让数字虚高；
+/// - **不记录任何题目/答案内容**，也不记录时间序列（只记累计次数），隐私面最小；
+/// - 桌面端离线运行没有服务器可上报，那边是写本地审计日志（见 client）。
+fn web_event(app: &App, req: &Request) -> Response {
+    if !csrf_ok(req) {
+        return Response::error(403, "缺少 CSRF 头");
+    }
+    let Some(token) = cookie_token(req) else {
+        return Response::error(401, "未登录");
+    };
+    let body: Value = match serde_json::from_slice(&req.body) {
+        Ok(v) => v,
+        Err(_) => return Response::error(400, "请求不是合法 JSON"),
+    };
+    let Some(kind) = body.get("kind").and_then(Value::as_str) else {
+        return Response::error(400, "缺少 kind");
+    };
+    if !matches!(kind, "blur" | "focus" | "hidden" | "visible") {
+        return Response::error(400, "未知事件类型");
+    }
+    let now = app.now();
+    let mut state = app.lock_state();
+    let Some(student) = state.students.get_mut(&token) else {
+        return Response::error(401, "登录已失效");
+    };
+    // 只有「离开页面」计数；回来（focus/visible）只用于前端确认上报链路正常。
+    if matches!(kind, "blur" | "hidden")
+        && now.saturating_sub(student.last_switch_at) >= SWITCH_EVENT_THROTTLE_SECS
+        && student.switches < SWITCH_EVENT_MAX
+    {
+        student.switches += 1;
+        student.last_switch_at = now;
+    }
+    Response::json(200, json!({"ok": true, "switches": student.switches}))
 }
 
 /// 场次窗口是否开着：`[start, end)`，与客户端 `decide_session` 同口径。

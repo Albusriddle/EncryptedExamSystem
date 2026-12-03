@@ -15,6 +15,7 @@ let editors = new Map(); // qid -> CodeMirror 实例
 let choices = new Map();
 let reloginNeeded = false;
 let me = null;            // 本次登录的学号（「已交卷」页要显示它）
+let mySession = 0;        // 本次登录的场次（页面水印用）
 
 const $ = (id) => document.getElementById(id);
 function toast(text) { const t = $('toast'); t.textContent = text; t.classList.add('show'); setTimeout(() => t.classList.remove('show'), 2000); }
@@ -123,6 +124,8 @@ async function login() {
 function apply(data) {
   $('login').classList.add('hidden');
   me = data.student_id;
+  mySession = data.session_id || 0;
+  setupWatermark(me, mySession);
   submitted = !!data.submitted;
   endUnix = data.end_unix || 0;
   serverOffset = (data.server_time || serverNow()) - Math.floor(Date.now()/1000);
@@ -494,6 +497,8 @@ async function pollServer() {
   try {
     const t = await api('/api/time');
     pollFails = 0;
+    // 服务端有本轮累计切屏次数（含换设备/刷新前的历史），比本地计数更权威。
+    if (typeof t.switches === 'number') showSwitchCount(t.switches);
     serverOffset = (t.server_time || serverNow()) - Math.floor(Date.now()/1000);
     if (t.end_unix) endUnix = t.end_unix;
     // 服务端字段缺失时保持现状（不要因为 undefined 就误判）。
@@ -631,6 +636,128 @@ function clearResubmit() {
   resubmitAt = 0;
   resubmitDelay = 2000;
 }
+
+// ---------------------------------------------------------------- 内容防护（水印/复制/打印）
+//
+// 先说不做什么：网页端**挡不住**操作系统截图、录屏、DevTools 与「查看网页源代码」。
+// 这里的三件事是「提高随手外传的成本 + 让外传内容可追溯到人」：
+//   1. 水印：学号 + 场次 + 实时时间，平铺 45°，手机拍照/截图都带着它；
+//   2. 防复制：题干区不可选中，copy/cut/右键被拦（作答框放行——复制自己的答案不算泄露）；
+//   3. 防打印：打印预览只剩一张说明页，Ctrl+P/Ctrl+S 直接提示不支持。
+
+const WM_CELLS = 18;
+let wmSpans = null;
+let wmTimer = null;
+
+/// 水印文本（纯函数，单测/排查都用它）；时间是**本机**时钟，只用于追溯不看门禁。
+function watermarkText(studentId, sessionId, date) {
+  const p2 = (n) => String(n).padStart(2, '0');
+  const t = `${p2(date.getHours())}:${p2(date.getMinutes())}:${p2(date.getSeconds())}`;
+  return `学号 ${studentId} · 场次 #${sessionId} · ${t}`;
+}
+
+function setupWatermark(studentId, sessionId) {
+  const box = $('wm');
+  if (!box || !studentId) return;
+  box.classList.remove('hidden');
+  if (!wmSpans || wmSpans.length !== WM_CELLS) {
+    // 只建一次节点，之后每秒改 textContent：重建节点会让读屏/选中状态抖动。
+    while (box.firstChild) box.removeChild(box.firstChild);
+    wmSpans = [];
+    for (let i = 0; i < WM_CELLS; i += 1) {
+      const span = document.createElement('span');
+      box.appendChild(span);
+      wmSpans.push(span);
+    }
+  }
+  const paint = () => {
+    const text = watermarkText(studentId, sessionId || 0, new Date());
+    for (const span of wmSpans) span.textContent = text;
+    const printWm = $('printWm');
+    if (printWm) printWm.textContent = text;
+  };
+  paint();
+  if (!wmTimer) wmTimer = setInterval(paint, 1000);
+}
+
+/// 判断事件/选区是否落在「作答输入」里。作答框必须放行：学生要复制粘贴自己的代码/答案，
+// 拦掉会直接破坏答题体验（而且那不是泄露题目）。
+function isAnswerField(el) {
+  if (!el || !el.closest) return false;
+  return !!el.closest('input, textarea, .CodeMirror');
+}
+
+function selectionInAnswerField() {
+  try {
+    const sel = window.getSelection();
+    if (!sel || sel.rangeCount === 0) return false;
+    const node = sel.anchorNode;
+    if (!node) return false;
+    return isAnswerField(node.nodeType === 1 ? node : node.parentElement);
+  } catch (_) {
+    return false;
+  }
+}
+
+function blockTextCopy(ev) {
+  if (isAnswerField(ev.target) || selectionInAnswerField()) return;
+  ev.preventDefault();
+  toast('考试期间禁止复制题目');
+}
+
+document.addEventListener('copy', blockTextCopy);
+document.addEventListener('cut', blockTextCopy);
+// 右键菜单是复制题目的另一条常见路径；作答框里保留（学生需要粘贴）。
+document.addEventListener('contextmenu', (ev) => {
+  if (isAnswerField(ev.target)) return;
+  ev.preventDefault();
+});
+
+// Ctrl+P / Ctrl+S：浏览器快捷键无法被"禁止"，但可以在按下时给出明确提示，并让打印页无内容。
+document.addEventListener('keydown', (ev) => {
+  const key = String(ev.key || '').toLowerCase();
+  if ((ev.ctrlKey || ev.metaKey) && (key === 'p' || key === 's')) {
+    ev.preventDefault();
+    ev.stopPropagation();
+    toast('考试期间不支持打印或保存页面');
+  }
+});
+window.addEventListener('beforeprint', () => toast('本页为在线答卷，不支持打印'));
+
+// ---------------------------------------------------------------- 切屏上报
+// 只统计「离开页面」，不记录任何题目/答案内容；桌面端离线运行没有服务器可上报，
+// 那边写本地审计日志（见客户端 focus-*.jsonl）。1 秒节流由服务端与这里各挡一次。
+let lastEventSentAt = 0;
+function showSwitchCount(n) {
+  const el = $('switchCount');
+  if (!el) return;
+  // 客观陈述，不吓人：只在真的切过之后才显示。
+  el.textContent = n > 0 ? `离开页面 ${n} 次` : '';
+}
+function reportPageEvent(kind) {
+  if (!me || submitted) return;
+  const now = Date.now();
+  if (now - lastEventSentAt < 1000) return;
+  lastEventSentAt = now;
+  fetch('/api/monitor/event', {
+    method: 'POST',
+    credentials: 'same-origin',
+    headers: { 'Content-Type': 'application/json', 'X-EES-CSRF': '1' },
+    body: JSON.stringify({ kind }),
+    // keepalive：切走/关页时最后一次上报也能发出去（体积极小）。
+    keepalive: true,
+  })
+    .then((res) => (res.ok ? res.json() : null))
+    .then((data) => {
+      if (data && typeof data.switches === 'number') showSwitchCount(data.switches);
+    })
+    .catch(() => { /* 上报失败不影响作答；服务端有累计值，刷新后会对齐 */ });
+}
+document.addEventListener('visibilitychange', () => {
+  reportPageEvent(document.visibilityState === 'hidden' ? 'hidden' : 'visible');
+});
+window.addEventListener('blur', () => reportPageEvent('blur'));
+window.addEventListener('focus', () => reportPageEvent('focus'));
 
 // 刷新/断线重连：带着会话 cookie 直接恢复，不必重新输学号。
 async function boot() {

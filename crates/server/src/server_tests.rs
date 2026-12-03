@@ -268,6 +268,8 @@ impl Fixture {
                 last_seen: now,
                 logged_in_at: now,
                 submitted_at: 0,
+                switches: 0,
+                last_switch_at: 0,
             },
         );
         state
@@ -313,6 +315,15 @@ impl Fixture {
         req.headers
             .insert("x-monitor-token".into(), self.app.monitor_token.clone());
         self.route(&req)
+    }
+
+    /// 带学生会话的网页事件上报（`POST /api/monitor/event`）。
+    fn web_event(&self, token: &str, kind: &str) -> Response {
+        self.route(
+            &post_json("/api/monitor/event", json!({"kind": kind}), peer(1))
+                .csrf()
+                .token(token),
+        )
     }
 
     fn monitor_stats(&self) -> Value {
@@ -3426,4 +3437,179 @@ fn advertise_host_override_is_validated() {
             "非法值必须被拒绝：{bad:?}"
         );
     }
+}
+
+// ---------------------------------------------------------------- 网页端切屏上报 / 水印字段
+
+/// 未登录、或 cookie 对应的会话已失效时，事件接口必须是 401（不能匿名刷计数）。
+#[test]
+fn web_event_requires_a_live_session() {
+    let fx = Fixture::new("web-event-needs-session");
+    // 完全不带 cookie。
+    let anonymous =
+        fx.route(&post_json("/api/monitor/event", json!({"kind": "blur"}), peer(1)).csrf());
+    assert_status(&anonymous, 401, "未登录不能上报切屏");
+
+    // 带一个不存在的 token。
+    let bad = fx.route(
+        &post_json("/api/monitor/event", json!({"kind": "blur"}), peer(1))
+            .csrf()
+            .token("deadbeef"),
+    );
+    assert_status(&bad, 401, "失效会话不能上报切屏");
+}
+
+/// 缺 CSRF 头必须 403：否则任意网页都能替学生刷切屏次数（把监考页数字搞乱）。
+#[test]
+fn web_event_requires_csrf_header() {
+    let fx = Fixture::new("web-event-needs-csrf");
+    let token = fx.login_ok(STUDENT);
+    let resp =
+        fx.route(&post_json("/api/monitor/event", json!({"kind": "blur"}), peer(1)).token(&token));
+    assert_status(&resp, 403, "缺 CSRF 头应拒绝");
+}
+
+/// kind 只接受前端约定的四个值：拼错的值若被静默接受，切屏统计会变成「谁都能刷」。
+#[test]
+fn web_event_rejects_unknown_kind() {
+    let fx = Fixture::new("web-event-bad-kind");
+    let token = fx.login_ok(STUDENT);
+    for bad in ["screenshot", "copy", "", "BLUR"] {
+        let resp = fx.web_event(&token, bad);
+        assert_status(&resp, 400, "未知事件类型应 400");
+    }
+    // 缺 kind 字段。
+    let missing = fx.route(
+        &post_json("/api/monitor/event", json!({}), peer(1))
+            .csrf()
+            .token(&token),
+    );
+    assert_status(&missing, 400, "缺 kind 应 400");
+}
+
+/// 只有「离开页面」（blur/hidden）计数；focus/visible 不增加；返回值与 stats 一致。
+#[test]
+fn web_event_counts_switches_into_stats() {
+    let fx = Fixture::new("web-event-counts");
+    let token = fx.login_ok(STUDENT);
+
+    let first = fx.web_event(&token, "blur");
+    assert_status(&first, 200, "首次上报应成功");
+    assert_eq!(
+        json_body(&first)["switches"].as_u64(),
+        Some(1),
+        "blur 应把切屏数加到 1"
+    );
+
+    // 同一秒内的 focus 不计数，但接口照常 200（前端用它确认链路正常）。
+    let focus = fx.web_event(&token, "focus");
+    assert_status(&focus, 200, "focus 应被接受");
+    assert_eq!(json_body(&focus)["switches"].as_u64(), Some(1));
+
+    // 清掉节流时间戳，模拟「过了一秒」再切一次。
+    {
+        let mut state = fx.app.state.lock().unwrap();
+        let st = state.students.get_mut(&token).expect("会话应有效");
+        st.last_switch_at = 0;
+    }
+    let second = fx.web_event(&token, "hidden");
+    assert_eq!(
+        json_body(&second)["switches"].as_u64(),
+        Some(2),
+        "hidden 也算一次切屏"
+    );
+
+    let stats = json_body(&fx.monitor_get("/api/monitor/stats"));
+    let row = stats["students"]
+        .as_array()
+        .expect("students")
+        .iter()
+        .find(|row| row["id"].as_u64() == Some(STUDENT))
+        .expect("名单里应有该学生");
+    assert_eq!(row["switches"].as_u64(), Some(2), "stats 行应带切屏次数");
+    assert_eq!(
+        stats["counts"]["switches"].as_u64(),
+        Some(2),
+        "counts 应有切屏汇总"
+    );
+}
+
+/// 1 秒节流：同一秒内的第二次切屏不增加（blur + visibilitychange 会成对触发）。
+#[test]
+fn web_event_throttles_within_one_second() {
+    let fx = Fixture::new("web-event-throttle");
+    let token = fx.login_ok(STUDENT);
+    assert_status(&fx.web_event(&token, "blur"), 200, "第一次成功");
+    // 同一个秒内再来一次：服务端应保持 1。
+    let again = fx.web_event(&token, "hidden");
+    assert_eq!(
+        json_body(&again)["switches"].as_u64(),
+        Some(1),
+        "1 秒内第二次不应累加"
+    );
+}
+
+/// 单生上限：恶意/异常的连续上报不能把计数刷到天文数字。
+#[test]
+fn web_event_is_capped_per_student() {
+    let fx = Fixture::new("web-event-cap");
+    let token = fx.login_ok(STUDENT);
+    {
+        let mut state = fx.app.state.lock().unwrap();
+        let st = state.students.get_mut(&token).expect("会话应有效");
+        st.switches = SWITCH_EVENT_MAX;
+        st.last_switch_at = 0;
+    }
+    let resp = fx.web_event(&token, "blur");
+    assert_status(&resp, 200, "到上限也应正常返回");
+    assert_eq!(
+        json_body(&resp)["switches"].as_u64(),
+        Some(u64::from(SWITCH_EVENT_MAX)),
+        "不应超过上限"
+    );
+}
+
+/// 登录与 `/api/time` 要给页面水印提供 student_id / session_id（旧页面忽略无影响）。
+#[test]
+fn login_and_time_expose_watermark_fields() {
+    let fx = Fixture::new("watermark-fields");
+    let login = json_body(&fx.login(STUDENT));
+    assert_eq!(
+        login["student_id"].as_u64(),
+        Some(STUDENT),
+        "登录响应缺学号"
+    );
+    assert!(
+        login["session_id"].as_u64().is_some_and(|sid| sid > 0),
+        "登录响应缺场次：{login}"
+    );
+
+    let token = token_from_cookie(&fx.login(STUDENT));
+    let time =
+        json_body(&fx.route(&request("GET", "/api/time", peer(1), Vec::new()).token(&token)));
+    assert_eq!(
+        time["student_id"].as_u64(),
+        Some(STUDENT),
+        "/api/time 缺学号"
+    );
+    assert_eq!(
+        time["switches"].as_u64(),
+        Some(0),
+        "/api/time 应报告切屏次数（初始 0）"
+    );
+}
+
+/// 旧页面不上报任何事件时，stats 里的切屏字段也要存在且为 0（前端按数字渲染）。
+#[test]
+fn stats_reports_zero_switches_for_silent_clients() {
+    let fx = Fixture::new("web-event-silent-client");
+    let _token = fx.login_ok(STUDENT);
+    let stats = json_body(&fx.monitor_get("/api/monitor/stats"));
+    let row = stats["students"]
+        .as_array()
+        .expect("students")
+        .iter()
+        .find(|row| row["id"].as_u64() == Some(STUDENT))
+        .expect("名单里应有该学生");
+    assert_eq!(row["switches"].as_u64(), Some(0), "没上报应是 0");
 }

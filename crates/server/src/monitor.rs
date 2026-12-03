@@ -343,6 +343,8 @@ pub(crate) fn snapshot(app: &App) -> Value {
     let mut sealing = 0usize;
     let mut logged_in = 0usize;
     let mut not_logged_in = 0usize;
+    // 切屏总次数：只做汇总展示，不参与判定。
+    let mut switches = 0u32;
     let mut rows: Vec<Value> = Vec::with_capacity(ids.len());
 
     for id in &ids {
@@ -361,6 +363,8 @@ pub(crate) fn snapshot(app: &App) -> Value {
                 "submitted_at": Value::Null,
                 "exported": Value::Null,
                 "blocked_reason": blocked_reason,
+                // 从未登录的人不可能有切屏事件；给 0 而不是 null，前端一律按数字渲染。
+                "switches": 0,
             }));
             continue;
         };
@@ -379,6 +383,7 @@ pub(crate) fn snapshot(app: &App) -> Value {
         if age <= ONLINE_WINDOW_SECS {
             online += 1;
         }
+        switches = switches.saturating_add(student.switches);
         let total = student
             .paper
             .sections
@@ -417,6 +422,8 @@ pub(crate) fn snapshot(app: &App) -> Value {
             "submitted_at": if student.submitted_at == 0 { Value::Null } else { json!(student.submitted_at) },
             "exported": student.exported,
             "blocked_reason": blocked_reason,
+            // 切屏次数（网页端上报，只记次数不记内容）：监考页单独一列。
+            "switches": student.switches,
         }));
     }
 
@@ -455,6 +462,8 @@ pub(crate) fn snapshot(app: &App) -> Value {
             // 原来用 `roster - logged_in` 在「没给名单」或「有学生不在名单里」时会对不上。
             "not_logged_in": not_logged_in,
             "blocked": blocked,
+            // 全场切屏总次数：顶部计数与「有没有人频繁切屏」一眼可见。
+            "switches": switches,
         },
         "students": rows,
     })

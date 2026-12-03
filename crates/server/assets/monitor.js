@@ -52,6 +52,13 @@
     blocked: '已终止',
   };
 
+  // 切屏次数文案：未登录与 0 次都显示「—」，避免整张表都是 0 看不出重点。
+  function switchesText(st) {
+    if (!st || st.state === 'not_logged_in') return '—';
+    const n = typeof st.switches === 'number' ? st.switches : 0;
+    return n > 0 ? n + ' 次' : '—';
+  }
+
   function stateText(state) {
     return STATE_TEXT[state] || state || '未知';
   }
@@ -450,11 +457,15 @@
     tr.appendChild(seen);
     const login = document.createElement('td');
     tr.appendChild(login);
+    // 切屏次数：网页端上报的「离开页面」累计值（桌面端离线，无此数据）。
+    const sw = document.createElement('td');
+    sw.className = 'col-switch';
+    tr.appendChild(sw);
 
     const opsCell = document.createElement('td');
     tr.appendChild(opsCell);
 
-    const row = { tr, badge, stateCell, answered, seen, login, opsCell, opsKey: null };
+    const row = { tr, badge, stateCell, answered, seen, login, sw, opsCell, opsKey: null };
     updateRow(row, st, allowed);
     return row;
   }
@@ -468,6 +479,7 @@
     row.answered.textContent = notLogged ? '—' : st.answered + '/' + st.total;
     row.seen.textContent = notLogged ? '—' : fmtAgo(st.last_seen);
     row.login.textContent = notLogged ? '—' : fmtClock(st.logged_in_at);
+    row.sw.textContent = switchesText(st);
     // 操作列只在「会影响按钮可用性」的东西变化时重建：否则每 15 s 重建一批按钮，
     // 会把正在按 Tab 切换焦点的老师打断。
     const opsKey = st.state + '|' + (allowed ? 1 : 0) + '|' + (busy ? 1 : 0);
@@ -806,6 +818,7 @@
       batchBtnText,
       remainText,
       countItems,
+      switchesText,
       netErrText,
       writesAllowed,
       opsAvailability,

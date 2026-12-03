@@ -190,11 +190,17 @@ thead th { background: #f0f2f5; font-weight: 600; font-size: 13px; }
 .col-answered { width: 84px; }
 .col-seen { width: 132px; }
 .col-login { width: 110px; }
+.col-switch {
+  width: 90px;
+  text-align: right;
+  white-space: nowrap;
+}
 .col-ops { width: 210px; }
 
 /* 手机/平板：计数区 7 列在 375 宽下每格约 45px，标签会逐字折行；
    表格保持横向滚动，但把「操作」列吸附在右侧，老师不用滚到最右才能点收卷/终止。 */
 @media (max-width: 720px) {
+  .col-switch { width: 72px; font-size: 12px; }
   .counts { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .counts .num { font-size: 19px; }
   table { min-width: 680px; }
