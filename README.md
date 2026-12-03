@@ -7,8 +7,9 @@
 > 学生解出本场题干（见 R-01）。防什么、不防什么见 [安全边界与威胁模型](docs/安全边界与威胁模型.md)；
 > 已经明确接受、且**没有**修复的风险见 [风险接受记录](docs/风险接受记录.md)。
 > **不要把它宣传成「防作弊系统」**：本系统失效的正是作弊面（同场题干可解），不是机密性。
+> 需要**题干保密 / 防伪造答题卡 / 可举证提交**时请用**网页模式**（学生不拿考试包，服务端封存答题卡并写收据）；坚持离线模式则按 R-01～R-04 接受相应边界。
 >
-> 当前版本：**1.11.1**（已发布；`VERSION` / `Cargo.toml` / `admin/pyproject.toml` 三处一致；锁文件与各文档
+> 当前版本：**1.12.0**（已发布；`VERSION` / `Cargo.toml` / `admin/pyproject.toml` 三处一致；锁文件与各文档
 > 「适用版本」标记由 `scripts/bump-version.sh` 派生）。
 
 | 组件 | 技术形态 | 职责 |
@@ -126,6 +127,7 @@
   - **按大题（section）**：`sections[]`，每个大题固定题库；大题下还可再分「部分（part）」；
 - 同一学生不得同时出现在重叠场次（Rust `check_student_overlap` + Python `_check_student_overlap`）；
 - 打包：每个场次 → 名单内每生一个信封；可选每生 6 位 PIN；可选签名时间令牌；可选「仅教师可查看原卷」（默认勾选 = 学生无回看，取消勾选才允许学生回看）。
+- **离线包分发控制**（v1.12.0 起）：可用 `--no-embed-key` 打包（包内不含 `K_manifest`），开考时由监考投放 `kmanifest.txt`（`--kmanifest-file` / `EXAM_KMANIFEST` / 同目录自动发现），只防「开考前提前拿到包」；配合「不提前发包」的分发流程，见教师手册 6.6 / 6.7。
 
 ### 1.6 时间门禁
 
@@ -153,6 +155,7 @@
 - 教师端批量校验，**必须选择学生端包**（否则无法证明答题卡绑定了本包原卷）；
 - 缺考名单（已交卷 / 未交卷 / 缺考 / 校验失败 / 名单外）、**五份成绩 CSV + `说明.txt`** （明细 / 汇总 / 未判分 / 全量 / 考生成绩表；`说明.txt` 为 `utf-8-sig`）；
 - 审计菜单：签发答题卡收据（Ed25519）、验证收据、备份 / 恢复收据私钥、考后查看原卷；
+- **网页模式服务端答题卡收据**（v1.12.0 起）：服务端封存每张 `.eea` 时写 `<答题卡目录>/receipts.jsonl`（哈希链）；`exam-builder verify-receipts` 可离线校验「封存后未改 / 目录与清单一致 / 与包内原卷绑定」，退出码 0/2。
 - 哈希链审计日志 `audit-YYYYMM.jsonl`（blake2s-128），改一行即断链。
 
 ---
@@ -318,11 +321,11 @@ worker/              Cloudflare Worker 时间服务（只有空的 `worker/src`�
 
 ---
 
-## 8. 测试与验证基线（v1.11.1）
+## 8. 测试与验证基线（v1.12.0）
 
 | 项 | 基线 |
 |---|---|
-| Rust | Windows：**461 passed**（v1.11.1 本机实测；common 163 / builder 15 / client 132 / server 151）；Linux 以 CI 输出为准 |
+| Rust | Windows：**496 passed**（v1.12.0 本机实测；common 163 / builder 23 / client 154 / server 156）；Linux 以 CI 输出为准 |
 | Python | Windows：**567 passed + 9 skipped**（PySide6 offscreen；跳过项为 Linux 专属/权限语义用例） |
 | 密钥嵌入端到端 | `scripts/verify-embed.sh` 17 项 |
 | 发布预检 | `scripts/preflight-release.sh` 19 项（非 `--full`；含网页冒烟与监考页冒烟） |
