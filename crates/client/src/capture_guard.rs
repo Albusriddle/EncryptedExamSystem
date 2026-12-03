@@ -16,6 +16,18 @@
 
 use std::path::PathBuf;
 
+/// **供 exam-builder 检测 stub 能力用的标记字符串**（v1.11.1 起）。
+///
+/// 为什么需要它：旧 `stub-template.exe`（< v1.11）根本不认识包里的
+/// `capture_guard` 字段——老师勾了「禁止截屏」，学生端却静默忽略，现场看起来
+/// 「开了防护」其实没有。builder 打包时扫描 stub 里的这个标记：没有标记就拒绝
+/// 在「禁止截屏」开启时打包，而不是产出一个假防护的包。
+///
+/// ⚠ 必须被 `main()` 用 `black_box` 触碰一次，否则 release 的 LTO 会把这个未被
+/// 读取的常量整个删掉，builder 就会把所有新 stub 误判成旧版（与 `keys.rs` 的
+/// 密钥状态标记是同一类坑）。
+pub const STUB_CAPABILITY_MARKER: &str = "EES-CAPABILITY:capture-guard-v1";
+
 /// 窗口从捕获中排除（Win10 2004+）：本机正常显示，截图/录屏里是黑块。
 ///
 /// 非 Windows 构建里这两个常量与 `apply_with` 只在测试里用；加 `allow(dead_code)`

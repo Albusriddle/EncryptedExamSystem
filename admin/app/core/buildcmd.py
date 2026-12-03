@@ -83,3 +83,15 @@ def build_env(master_hex: str, base: dict[str, str] | None = None) -> dict[str, 
     env = dict(os.environ if base is None else base)
     env[MASTER_ENV] = master_hex
     return env
+
+
+def guard_status_text(capture_guard: bool) -> str:
+    """打包成功框 / 日志里的一行防护状态。
+
+    为什么由管理端自己算、而不是解析 builder 的中文输出：状态来源是本工程的
+    `state.capture_guard`（打的就是它），解析日志文案会随措辞调整而静默失效。
+    builder 输出里也有一行，两条互相印证。
+    """
+    if capture_guard:
+        return "截屏防护：已启用（需 v1.11+ 学生端）"
+    return "截屏防护：已关闭（学生可截屏/录屏）"

@@ -861,6 +861,28 @@ fn build(req: BuildRequest) -> Result<()> {
     };
 
     manifest.time.validate().map_err(anyhow::Error::msg)?;
+    let capture_guard_on = effective_capture_guard(manifest.capture_guard, capture_guard);
+    let stub =
+        std::fs::read(&stub_path).with_context(|| format!("读取 stub {}", stub_path.display()))?;
+    let stub_kind = classify_stub(&stub);
+    // 旧 stub（本项目 client 产物、但没有 v1.11 能力标记）不认识包里的
+    // `capture_guard` 字段：勾了「禁止截屏」也静默不生效，老师会拿到一个
+    // 「看起来开了、实际没开」的包。这里在打包期就拒绝，并且错误里给出两条
+    // 可操作出路（换 stub / 显式关闭）。
+    //
+    // **只拦「本项目旧 client」**：完全陌生的 exe 保持原来的「警告并继续」语义
+    // （`scripts/verify-embed.sh` 有既有用例依赖它），否则等于回归了仓库验收脚本。
+    if capture_guard_on && stub_kind == StubKind::LegacyClient {
+        anyhow::bail!(
+            "学生端 stub 不支持截屏防护（需 v1.11+），拒绝在「禁止截屏」开启时打包：{}\n\
+             这个 stub 是本项目的旧版学生端（< v1.11）：包里写入了防护策略，但它会忽略，\
+             现场表现为「勾了禁止截屏、学生照样能截屏/录屏」。\n\
+             解决办法：\n\
+             ① 换用 v1.11 及以上学生端作为 stub（发布包里的 stub-template.exe）；\n\
+             ② 若确实需要关闭防护（例如远程录屏巡考），显式加 --no-capture-guard 重新打包。",
+            stub_path.display()
+        );
+    }
     let payload = container::build_payload_with_options(
         &master,
         &banks,
@@ -871,25 +893,14 @@ fn build(req: BuildRequest) -> Result<()> {
         pins.as_ref(),
         Some(&manifest.time),
         manifest.student_review,
-        effective_capture_guard(manifest.capture_guard, capture_guard),
+        capture_guard_on,
     )
     .context("构建 payload")?;
-    let stub =
-        std::fs::read(&stub_path).with_context(|| format!("读取 stub {}", stub_path.display()))?;
 
-    // 检测 stub 是不是本项目的 client 产物。
-    //
-    // 注意：v3 起密钥默认写在**包**（payload 的密钥区）里，不再依赖
-    // stub 是否编译期内嵌。所以这里只做"是不是我们的 client"的识别，
-    // 不再据此警告"学生需要 EXAM_MASTER"——那取决于 embed_key 开关。
-    let stub_plain =
-        contains_bytes(&stub, b"EXAMKEY:PLAIN") || contains_bytes(&stub, b"EXAMKEY:EMBEDDED");
-    if !stub_plain {
-        println!(
-            "⚠ 警告：stub 里没有密钥状态标记（{}）。\n\
-             这可能不是本项目的 client 构建产物，或版本过旧。",
-            stub_path.display()
-        );
+    // stub 身份提示：完全陌生的 exe 只警告（不拦），与 v1.11.0 的既有行为一致
+    // ——`verify-embed.sh` 的「非本项目 exe 被正确识别」用例盯的就是这行文案。
+    if let Some(warning) = stub_warning(stub_kind, &stub_path) {
+        println!("{warning}");
     }
 
     let sfx = container::append_payload_to_exe(&stub, &payload)?;
@@ -977,6 +988,13 @@ fn build(req: BuildRequest) -> Result<()> {
         "  KDF: Argon2id(m={}, t={}, p={})",
         manifest.kdf.m_cost, manifest.kdf.t_cost, manifest.kdf.p_cost
     );
+    // 防护状态显式打印：管理端成功框/日志也要给老师一句「现在到底是开着还是关着」，
+    // 避免「勾了但没生效」与「关了但以为开着」两种现场事故。
+    if capture_guard_on {
+        println!("  截屏防护：已启用（需 v1.11+ 学生端；Windows 上截图/录屏里窗口变黑）");
+    } else {
+        println!("  截屏防护：已关闭（学生可截屏/录屏）");
+    }
 
     // 密钥状态在 payload 组装时已打印，这里只补一句分发提示。
     if embed_key {
@@ -1012,6 +1030,56 @@ fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
         return false;
     }
     haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+/// 学生端 stub 里声明「支持 v1.11 截屏防护」的能力标记。
+///
+/// 与 `crates/client/src/capture_guard.rs::STUB_CAPABILITY_MARKER` 必须逐字一致
+/// （client 用 `black_box` 保证它被链接进二进制，见那里的注释）。
+const STUB_CAPTURE_GUARD_MARKER: &str = "EES-CAPABILITY:capture-guard-v1";
+
+/// stub 能力分类。
+///
+/// 分「本项目新/旧 client」与「完全陌生 exe」是有原因的：
+/// - 本项目 client 带 `EXAMKEY:PLAIN|EMBEDDED` 标记，能证明它是本项目的产物；
+///   其中缺 v1.11 能力标记的就是**旧版**，开启截屏防护时必须拒绝打包（否则静默失效）；
+/// - 完全陌生的 exe 保持 v1.11.0 的「⚠ 警告并继续」语义，不能一刀切拒绝——
+///   `scripts/verify-embed.sh` 有既有验收用例依赖「陌生 exe 能打出包并给出警告」。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StubKind {
+    /// 本项目 v1.11+ client：带截屏防护能力标记。
+    CurrentClient,
+    /// 本项目旧版 client（< v1.11）：有密钥状态标记、缺能力标记。
+    LegacyClient,
+    /// 完全陌生的 exe：没有任何本项目标记。
+    Foreign,
+}
+
+/// 判定 stub 属于哪一类（只做能力声明检测，不真正运行 stub）。
+///
+/// 为什么不跑 `stub --version`：打包机可能不是 Windows、无法执行 stub；
+/// 且版本号无法证明该二进制真的实现了 capture_guard（fork/裁剪构建可能同版本号但缺功能）。
+fn classify_stub(stub: &[u8]) -> StubKind {
+    if contains_bytes(stub, STUB_CAPTURE_GUARD_MARKER.as_bytes()) {
+        return StubKind::CurrentClient;
+    }
+    // 有密钥状态标记 = 本项目的 client 产物（旧版），不是随便一个 exe。
+    if contains_bytes(stub, b"EXAMKEY:PLAIN") || contains_bytes(stub, b"EXAMKEY:EMBEDDED") {
+        return StubKind::LegacyClient;
+    }
+    StubKind::Foreign
+}
+
+/// 打包时给老师的 stub 身份提示（`None` = 本项目 client，无需提示）。
+fn stub_warning(kind: StubKind, stub_path: &std::path::Path) -> Option<String> {
+    match kind {
+        StubKind::CurrentClient | StubKind::LegacyClient => None,
+        StubKind::Foreign => Some(format!(
+            "⚠ 警告：stub 里没有密钥状态标记（{}）。\n\
+             这可能不是本项目的 client 构建产物，或版本过旧。",
+            stub_path.display()
+        )),
+    }
 }
 
 fn verify(package: PathBuf, master_hex: &str) -> Result<()> {
@@ -1179,6 +1247,143 @@ mod tests {
         );
     }
 
+    /// stub 分类：本项目新 client / 本项目旧 client / 完全陌生 exe 三条路径必须分清。
+    ///
+    /// 为什么「陌生 exe」不能被当成旧 client 拦掉：v1.11.0 的 builder 对陌生 stub
+    /// 只警告并继续，`scripts/verify-embed.sh` 有一条既有验收用例依赖它。
+    #[test]
+    fn stub_classification() {
+        assert_eq!(classify_stub(VALID_STUB_BYTES), StubKind::CurrentClient);
+        assert_eq!(
+            classify_stub(b"MZ EXAMKEY:EMBEDDED dummy stub"),
+            StubKind::LegacyClient
+        );
+        assert_eq!(
+            classify_stub(b"MZ EXAMKEY:PLAIN dummy stub"),
+            StubKind::LegacyClient
+        );
+        assert_eq!(classify_stub(b"NOT_A_CLIENT"), StubKind::Foreign);
+        assert_eq!(classify_stub(b""), StubKind::Foreign);
+
+        // 旧 client 不提示（它确实是本项目的）；陌生 exe 必须给出「没有密钥状态标记」。
+        let path = std::path::Path::new("stub.exe");
+        assert!(stub_warning(StubKind::CurrentClient, path).is_none());
+        assert!(stub_warning(StubKind::LegacyClient, path).is_none());
+        let warning = stub_warning(StubKind::Foreign, path).expect("陌生 exe 必须警告");
+        assert!(
+            warning.contains("没有密钥状态标记"),
+            "警告文案是与验收脚本的契约：{warning}"
+        );
+    }
+
+    /// 完全陌生的 exe + 默认防护开启：保持 v1.11.0 的行为——**成功 + 警告**。
+    #[test]
+    fn foreign_stub_is_allowed_with_warning() {
+        let dir = tmpdir("foreign-stub");
+        let (pkg, k) = try_make_package_with_stub(
+            &dir,
+            &master_hex(),
+            "foreign.exe",
+            "00112233445566778899aabbccddeeff",
+            None,
+            None,
+            b"NOT_A_CLIENT",
+        )
+        .expect("陌生 exe 必须只警告、不拒绝（verify-embed.sh 的既有用例）");
+        let bytes = std::fs::read(&pkg).unwrap();
+        let payload = container::extract_payload(&bytes).unwrap();
+        assert!(
+            container::parse_header(payload, &k)
+                .unwrap()
+                .0
+                .capture_guard,
+            "陌生 stub 的包仍按策略写入 capture_guard=true"
+        );
+    }
+
+    /// 本项目 client（带能力标记）+ 默认防护开启：成功且 header 为 true。
+    #[test]
+    fn current_client_stub_builds_with_capture_guard_on() {
+        let dir = tmpdir("current-stub");
+        let (pkg, k) = try_make_package_with_stub(
+            &dir,
+            &master_hex(),
+            "current.exe",
+            "00112233445566778899aabbccddeeff",
+            None,
+            None,
+            VALID_STUB_BYTES,
+        )
+        .expect("v1.11+ client 应可打包");
+        let bytes = std::fs::read(&pkg).unwrap();
+        let payload = container::extract_payload(&bytes).unwrap();
+        assert!(
+            container::parse_header(payload, &k)
+                .unwrap()
+                .0
+                .capture_guard,
+            "配套 client 的包应写入 capture_guard=true"
+        );
+    }
+
+    /// 旧 stub（本项目 client，< v1.11，无能力标记）在「禁止截屏」开启时必须拒绝打包。
+    ///
+    /// 为什么必须拒绝：旧客户端不认识包里的 `capture_guard`，会静默忽略——老师
+    /// 勾了「禁止截屏」，现场学生照样能截屏，而且界面上看不出任何异常。
+    #[test]
+    fn old_stub_rejected_when_capture_guard_on() {
+        let dir = tmpdir("old-stub-rejected");
+        let err = try_make_package_with_stub(
+            &dir,
+            &master_hex(),
+            "old.exe",
+            "00112233445566778899aabbccddeeff",
+            None,
+            None,
+            b"MZ EXAMKEY:EMBEDDED dummy stub",
+        )
+        .expect_err("旧 stub 在防护开启时不得打包成功");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("不支持截屏防护"),
+            "错误要说清是能力缺失：{msg}"
+        );
+        assert!(
+            msg.contains("--no-capture-guard"),
+            "错误必须给出可操作出路（换 stub 或显式关闭）：{msg}"
+        );
+        assert!(
+            !dir.join("old.exe").exists(),
+            "被拒绝时不能留下半个包：{}",
+            dir.join("old.exe").display()
+        );
+    }
+
+    /// 旧 stub + 显式关闭防护：允许打包，但 header 里必须是 false（不假装开启）。
+    #[test]
+    fn old_stub_allowed_when_capture_guard_off() {
+        let dir = tmpdir("old-stub-guard-off");
+        let (pkg, k) = try_make_package_with_stub(
+            &dir,
+            &master_hex(),
+            "off.exe",
+            "00112233445566778899aabbccddeeff",
+            None,
+            Some(false),
+            b"MZ EXAMKEY:EMBEDDED dummy stub",
+        )
+        .expect("显式关闭防护后旧 stub 应可打包");
+        let bytes = std::fs::read(&pkg).unwrap();
+        let payload = container::extract_payload(&bytes).unwrap();
+        assert!(
+            !container::parse_header(payload, &k)
+                .unwrap()
+                .0
+                .capture_guard,
+            "旧 stub + --no-capture-guard：包策略必须是关闭，不能假装开启"
+        );
+    }
+
     fn tmpdir(name: &str) -> PathBuf {
         let dir = std::path::Path::new("target")
             .join("verify-tests")
@@ -1238,6 +1443,39 @@ mod tests {
         manifest_guard: Option<bool>,
         flag: Option<bool>,
     ) -> (PathBuf, [u8; 32]) {
+        try_make_package_with_stub(
+            dir,
+            master,
+            out_name,
+            salt,
+            manifest_guard,
+            flag,
+            VALID_STUB_BYTES,
+        )
+        .unwrap()
+    }
+
+    /// v1.11+ 学生端 stub 的最小替身：带密钥状态标记与截屏防护能力标记。
+    ///
+    /// 测试不真的读 `target/release/exam-client`（打包机/CI 上不一定构建过），
+    /// 只验证 builder 的能力声明检测；真实二进制由 `tests/admin_manifest_build.rs`
+    /// 通过 `CARGO_BIN_EXE_exam-builder` 走 CLI 验证。
+    const VALID_STUB_BYTES: &[u8] =
+        b"MZ EXAMKEY:EMBEDDED EES-CAPABILITY:capture-guard-v1 dummy stub";
+
+    /// 同 `make_package_with_policy`，但可指定 stub 字节、并把错误抛给调用方。
+    ///
+    /// 拆出可失败版本是为了测「旧 stub 被拒」：那条用例必须拿到 `Err`，
+    /// 而不是在 fixture 里 `unwrap` 成 panic。
+    fn try_make_package_with_stub(
+        dir: &std::path::Path,
+        master: &str,
+        out_name: &str,
+        salt: &str,
+        manifest_guard: Option<bool>,
+        flag: Option<bool>,
+        stub_bytes: &[u8],
+    ) -> Result<(PathBuf, [u8; 32])> {
         let banks = dir.join("banks");
         std::fs::create_dir_all(&banks).unwrap();
         std::fs::write(
@@ -1266,7 +1504,7 @@ mod tests {
         .unwrap();
 
         let stub = dir.join("stub.exe");
-        std::fs::write(&stub, b"MZ EXAMKEY:EMBEDDED dummy stub").unwrap();
+        std::fs::write(&stub, stub_bytes).unwrap();
 
         let out = dir.join(out_name);
         build(BuildRequest {
@@ -1282,12 +1520,11 @@ mod tests {
             pin_login: false,
             emit_pins: None,
             capture_guard: flag,
-        })
-        .unwrap();
+        })?;
 
         let master_key = crypto::master_from_hex(master).unwrap();
         let k_manifest = container::manifest_key(&master_key);
-        (out, k_manifest)
+        Ok((out, k_manifest))
     }
 
     /// 用包内数据重新生成学生的试卷，造一张答题卡。

@@ -43,7 +43,12 @@ from PySide6.QtWidgets import (
 )
 
 from app.core.banks_io import write_temp_banks
-from app.core.buildcmd import build_command, build_env, safe_pin_dir
+from app.core.buildcmd import (
+    build_command,
+    build_env,
+    guard_status_text,
+    safe_pin_dir,
+)
 from app.core.paths import executable_name, package_file_filter, settings_path
 from app.core.state import ProjectState
 from app.core.subproc import no_window_kwargs
@@ -1392,6 +1397,10 @@ class BuildTab(QWidget):
 
         out = Path(info)
         self._append(f"✔ 成功：{out}")
+        # 防护状态必须显式写在成功框与日志里：老师要能一眼回答「这个包到底能不能截屏」。
+        # 来源是 state.capture_guard（就是写进 manifest 的那个值），不解析日志文案。
+        guard_line = guard_status_text(bool(self.state.capture_guard))
+        self._append(f"  {guard_line}")
         self.built.emit(str(out))
         try:
             size = out.stat().st_size
@@ -1425,6 +1434,7 @@ class BuildTab(QWidget):
         box.setIcon(QMessageBox.Icon.Information)
         box.setText(
             f"已生成：\n{out}\n\n"
+            f"{guard_line}\n\n"
             "✔ 密钥已内嵌在包内，学生双击即可使用（无需任何参数）。\n\n"
             "⚠ 请点上方【复制主密钥】保存到密码管理器——\n"
             "  它是重新打包本场考试的唯一凭据。\n\n"

@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -223,5 +224,123 @@ def test_capture_guard_checkbox_uses_compact_widget(qapp, state_with_banks) -> N
     tab = tab_build.BuildTab(state_with_banks)
     try:
         assert isinstance(tab.chk_capture_guard, CompactCheckBox)
+    finally:
+        tab.deleteLater()
+
+
+# ---------------------------------------------------------------- 打包成功后的防护状态
+
+
+def test_guard_status_text_is_actionable() -> None:
+    """状态文案必须让老师一眼看出「能不能截屏」，而不是只写「开启/关闭」。"""
+    from app.core.buildcmd import guard_status_text
+
+    on = guard_status_text(True)
+    off = guard_status_text(False)
+    assert "已启用" in on
+    assert "v1.11" in on, f"开启时要说清需要 v1.11+ 学生端：{on}"
+    assert "已关闭" in off
+    assert "截屏" in off, f"关闭时要说清学生可以截屏：{off}"
+
+
+class _FakeMessageBox:
+    """替身：捕获成功框正文，避免 offscreen 下 exec 阻塞。"""
+
+    box = None
+    Icon = QMessageBox.Icon
+    ButtonRole = QMessageBox.ButtonRole
+
+    def __new__(cls, *args, **kwargs):  # noqa: ANN002, ANN003 - 模仿 Qt 构造
+        obj = object.__new__(cls)
+        obj.text = ""
+        obj.title = ""
+        _FakeMessageBox.box = obj
+        return obj
+
+    def setWindowTitle(self, title: str) -> None:  # noqa: N802 - 模仿 Qt 命名
+        self.title = title
+
+    def setIcon(self, _icon) -> None:  # noqa: ANN001, N802
+        pass
+
+    def setText(self, text: str) -> None:  # noqa: N802
+        self.text = text
+
+    def setInformativeText(self, _text: str) -> None:  # noqa: ANN001, N802
+        pass
+
+    def addButton(self, *args, **kwargs):  # noqa: ANN002, ANN003, N802
+        return object()
+
+    def exec(self) -> int:  # noqa: N802
+        return 0
+
+    def clickedButton(self):  # noqa: N802, ANN201
+        return None
+
+
+def test_s8_manifest_template_matches_build_manifest(state_with_banks) -> None:
+    """S8 集成测试的清单模板必须与管理端 `build_manifest()` 的字段结构一致。
+
+    Rust 侧 `crates/builder/tests/admin_manifest_build.rs` 用内嵌 JSON 走真实
+    `exam-builder`；这里解析**同一份模板**，与管理端模型输出逐字段比对：
+    管理端加/改字段而 Rust 模板没同步时，本用例变红（跨语言守卫，S8-08）。
+    """
+    rust_path = ROOT / "crates" / "builder" / "tests" / "admin_manifest_build.rs"
+    rust_source = rust_path.read_text(encoding="utf-8")
+    template = None
+    for match in re.finditer(r'r#"([\s\S]*?)"#', rust_source):
+        body = match.group(1)
+        if "__CAPTURE_GUARD__" in body:
+            template = json.loads(body.replace("__CAPTURE_GUARD__", "true"))
+            break
+    assert template is not None, f"找不到 S8 清单模板：{rust_path}"
+
+    _ready_to_build(state_with_banks)
+    manifest = json.loads(state_with_banks.build_manifest().model_dump_json())
+
+    def shape(value):  # noqa: ANN001, ANN202 - 递归比较字段结构
+        if isinstance(value, dict):
+            return {key: shape(item) for key, item in value.items()}
+        if isinstance(value, list):
+            return [shape(item) for item in value]
+        return type(value).__name__
+
+    assert shape(template) == shape(manifest), (
+        "S8 的 Rust 清单模板与管理端 build_manifest() 字段结构不一致：\n"
+        f"模板={json.dumps(template, ensure_ascii=False, indent=2)}\n"
+        f"管理端={json.dumps(manifest, ensure_ascii=False, indent=2)}"
+    )
+    assert manifest["capture_guard"] is True, "默认必须开启截屏防护"
+
+
+def test_build_success_reports_capture_guard_status(
+    qapp, state_with_banks, tmp_path, monkeypatch
+) -> None:
+    """打包成功框与日志都必须有一行「防护状态」：日志/弹窗说法要一致。"""
+    from app.ui import tab_build
+
+    monkeypatch.setattr(tab_build, "QMessageBox", _FakeMessageBox)
+    out = tmp_path / "StudentClient.exe"
+    out.write_bytes(b"fake-package")
+
+    tab = tab_build.BuildTab(state_with_banks)
+    try:
+        # 成功路径会用到 start_build() 才设置的暂存字段：直接调 _on_done 时补上。
+        tab._pin_temp = None
+        state_with_banks.capture_guard = True
+        tab._on_done(True, str(out))
+        log = tab.log_view.toPlainText()
+        assert "截屏防护：已启用" in log, f"日志缺防护状态：{log}"
+        assert "v1.11" in log
+        assert "截屏防护：已启用" in _FakeMessageBox.box.text, _FakeMessageBox.box.text
+
+        # 关闭分支：文案必须明确说「学生可截屏/录屏」，不能含糊。
+        state_with_banks.capture_guard = False
+        tab._on_done(True, str(out))
+        log = tab.log_view.toPlainText()
+        assert "截屏防护：已关闭" in log, f"日志缺关闭状态：{log}"
+        assert "截屏" in _FakeMessageBox.box.text
+        assert "截屏防护：已关闭" in _FakeMessageBox.box.text
     finally:
         tab.deleteLater()

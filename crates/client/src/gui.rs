@@ -194,6 +194,12 @@ pub struct ExamApp {
     focus_audit: crate::focus_audit::FocusAudit,
     /// 切屏审计落盘路径是否已按当前答题卡设置过。
     focus_audit_ready: bool,
+    /// 切屏审计写盘失败的**独立**常驻告警（`None` = 正常）。
+    ///
+    /// 为什么不复用 `save_error`：答题卡保存成功会清空 `save_error`，而「切屏记录
+    /// 写不进去」是另一件事——被顺手一起抹掉，老师收卡时就会以为学生没切屏。
+    /// 独立字段在整个试卷阶段常驻，直到进程退出。
+    focus_audit_error: Option<String>,
     /// 是否需要在下一帧把焦点交给学号输入框。
     ///
     /// 只在**首次启动**与**从错误返回 Idle** 时置 `true`。
@@ -241,6 +247,7 @@ impl ExamApp {
             capture_guard_outcome: None,
             focus_audit: crate::focus_audit::FocusAudit::new(),
             focus_audit_ready: false,
+            focus_audit_error: None,
             focus_pending: true,
         }
     }
@@ -456,6 +463,12 @@ impl eframe::App for ExamApp {
             self.focus_audit
                 .update(focused, crate::focus_audit::now_unix());
         }
+        // 切屏审计写盘失败要在界面上**常驻**可见：老师收卡时看到这条告警，才知道
+        // 「没有 focus-*.jsonl」不一定是学生没切屏，而是盘不可写。用独立字段，
+        // 答题卡保存成功清空 save_error 时不会把它一起抹掉。
+        if let Some(err) = self.focus_audit.take_error() {
+            self.focus_audit_error = Some(crate::focus_audit::ui_error_text(&err));
+        }
 
         // 欢迎弹窗置顶绘制；关闭时把焦点还给学号输入框
         if self.welcome.show(ctx) {
@@ -476,6 +489,12 @@ impl eframe::App for ExamApp {
         if let Some(err) = &self.save_error {
             egui::TopBottomPanel::top("save_error").show(ctx, |ui| {
                 ui.colored_label(egui::Color32::from_rgb(200, 60, 60), err);
+            });
+        }
+        // 切屏审计告警是独立面板：与答题卡保存成功/失败互不影响（见字段注释）。
+        if let Some(err) = &self.focus_audit_error {
+            egui::TopBottomPanel::top("focus_audit_error").show(ctx, |ui| {
+                ui.colored_label(egui::Color32::from_rgb(190, 120, 0), err);
             });
         }
 
@@ -517,10 +536,13 @@ impl eframe::App for ExamApp {
                     ui.label(format!("场次 #{session_id}"));
                     if blur_count > 0 {
                         ui.separator();
-                        ui.colored_label(
+                        let label = ui.colored_label(
                             egui::Color32::from_rgb(190, 120, 0),
                             format!("离开窗口 {blur_count} 次"),
                         );
+                        // 学生告知（v1.11.1）：悬停说明语义与网页登录页、监考页小字一致
+                        // ——只记录窗口失焦、可被抑制、不自动判罚。
+                        label.on_hover_text(crate::focus_audit::switch_hint(blur_count));
                     }
                     if let Some(outcome) = guard
                         && outcome != crate::capture_guard::AffinityOutcome::ExcludedFromCapture
@@ -660,18 +682,15 @@ impl eframe::App for ExamApp {
             // 没有这一行，界面只会在鼠标动的时候刷新，时间看起来是冻住的。
             ctx.request_repaint_after(std::time::Duration::from_secs(1));
 
-            // 切屏审计文件与答题卡同目录；答题卡路径就绪后设置一次。
-            if !self.focus_audit_ready {
-                self.focus_audit_ready = true;
-                if let Some(sheet) = &self.sheet_path {
-                    self.focus_audit
-                        .set_path(Some(crate::capture_guard::focus_log_path(
-                            sheet,
-                            unlocked.student_id,
-                            unlocked.session_id,
-                        )));
-                }
-            }
+            // 切屏审计文件与答题卡同目录。**路径真的设置成功后**才置位：首帧
+            // `sheet_path` 可能还是 None（v1.11 的旧实现无条件置位 → 整场不写日志）。
+            self.focus_audit_ready = crate::focus_audit::sync_path(
+                &mut self.focus_audit,
+                self.focus_audit_ready,
+                self.sheet_path.as_deref(),
+                unlocked.student_id,
+                unlocked.session_id,
+            );
 
             // 防截屏/录屏：窗口句柄首帧之后才稳定，只尝试一次。
             if !self.capture_guard_done {

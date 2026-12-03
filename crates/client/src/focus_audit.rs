@@ -40,6 +40,9 @@ pub struct FocusAudit {
     path: Option<PathBuf>,
     /// 第一次写失败的原因（只告警一次，避免刷屏）。
     warned: bool,
+    /// 最近一次写盘失败的原因，供界面取走并显示（不能只 eprintln——
+    /// 考场里没人看控制台，老师会以为「没有切屏记录」是学生没切屏）。
+    last_error: Option<String>,
 }
 
 impl FocusAudit {
@@ -86,13 +89,69 @@ impl FocusAudit {
         // 一事件一行，字段固定：`{"at":<unix>,"event":"blur"|"focus"}`
         let line = format!("{{\"at\":{now_unix},\"event\":\"{}\"}}\n", event.as_str());
         if let Err(e) = append_line(path, &line) {
-            // 写盘失败不能阻断作答；但必须留下痕迹（老师可能以为没有切屏）。
+            // 写盘失败不能阻断作答；但必须让**界面**知道（见 `take_error` 与 gui 顶栏）。
+            self.last_error = Some(format!("{}：{e}", path.display()));
             if !self.warned {
                 self.warned = true;
                 eprintln!("⚠ 切屏审计写入失败（不影响作答）：{}：{e}", path.display());
             }
         }
     }
+
+    /// 取走最近一次写盘失败原因（界面每帧检查一次后清空，避免重复弹/重复显示）。
+    pub fn take_error(&mut self) -> Option<String> {
+        self.last_error.take()
+    }
+}
+
+/// 把切屏审计的落盘路径同步到 `FocusAudit`，返回**新的**「路径已就绪」标志。
+///
+/// 为什么抽成纯函数：旧实现在第一帧无条件把 `focus_audit_ready` 置位、且只在
+/// `sheet_path` 为 `Some` 时 `set_path`。若首帧答题卡路径还没确定（例如解锁后
+/// 先渲染了一帧、或调试环境拿不到路径），就**永久不写日志、也没有任何告警**——
+/// 老师收卡时会以为「这学生一次都没切屏」。这里改成「真正设置成功后」才置位，
+/// 首帧为 `None` 时下一帧继续尝试（`sheet_path` 由 `None` 变 `Some` 后能补上）。
+///
+/// `student_id` / `session_id` 用来拼 `focus-<学号>-<场次>.jsonl`（见
+/// `capture_guard::focus_log_path`）。
+pub fn sync_path(
+    audit: &mut FocusAudit,
+    ready: bool,
+    sheet_path: Option<&Path>,
+    student_id: u64,
+    session_id: u32,
+) -> bool {
+    if ready {
+        return true;
+    }
+    let Some(sheet_path) = sheet_path else {
+        // 路径还没就绪：不置位，下一帧再试。
+        return false;
+    };
+    audit.set_path(Some(crate::capture_guard::focus_log_path(
+        sheet_path, student_id, session_id,
+    )));
+    true
+}
+
+/// 顶栏「离开窗口 N 次」的 hover 说明（v1.11.1 学生告知）。
+///
+/// 语义必须和网页登录页、监考页小字一致：**显示学号水印**、只记录窗口失焦、
+/// 看手机/第二显示器不触发、可能被技术手段抑制、**不自动判罚**（考务参考）。
+pub fn switch_hint(blur_count: u32) -> String {
+    format!(
+        "离开窗口 {blur_count} 次：本页显示学号水印，并只记录窗口失焦（切到别的程序/任务栏），\
+         看手机、第二显示器不会触发，也可能被技术手段抑制；\
+         仅用于考务核对，不自动判罚。"
+    )
+}
+
+/// 切屏审计写盘失败的界面文案（gui 的独立告警面板用）。
+///
+/// 抽成纯函数便于单测：这条提示必须说清「不影响作答」并提醒收卡时核对
+/// `focus-*.jsonl`——否则老师看到「没有切屏日志」会以为学生没切屏。
+pub fn ui_error_text(error: &str) -> String {
+    format!("⚠ 切屏审计写入失败（不影响作答）：{error}（收卡时请核对 focus-*.jsonl）")
 }
 
 fn append_line(path: &Path, line: &str) -> std::io::Result<()> {
@@ -201,5 +260,80 @@ mod tests {
         keys.sort();
         assert_eq!(keys, vec!["at".to_string(), "event".to_string()]);
         assert_eq!(obj["event"], "blur");
+    }
+
+    /// 首帧没有答题卡路径时**不得**置位 ready；路径出现后要能补设置并真的写盘。
+    ///
+    /// 这是 v1.11 的真实缺陷：旧实现首帧无条件置 `focus_audit_ready = true`，
+    /// 若那一帧 `sheet_path` 还是 `None`，之后永远不调用 `set_path`——整场考试
+    /// 的切屏记录静默丢失，老师收卡时看到「没有日志」会误以为零切屏。
+    #[test]
+    fn path_settled_only_when_sheet_path_available() {
+        let dir = PathBuf::from("target")
+            .join("focus-audit-tests")
+            .join("late-path");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sheet = dir.join("answers-2021001-1-abcd1234.eea");
+
+        let mut audit = FocusAudit::new();
+        assert!(
+            !sync_path(&mut audit, false, None, 2021001, 1),
+            "路径没就绪时不能置位"
+        );
+        assert!(
+            sync_path(&mut audit, false, Some(&sheet), 2021001, 1),
+            "答题卡路径出现后应补设置并置位"
+        );
+        assert!(!audit.update(true, 10), "第一帧只记状态");
+        assert!(audit.update(false, 11), "失焦应产生事件");
+
+        let log = dir.join("focus-2021001-1.jsonl");
+        assert!(log.is_file(), "补设置路径后应真的写出日志：{log:?}");
+        let lines = read_lines(&log);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert_eq!(lines[0], "{\"at\":11,\"event\":\"blur\"}");
+
+        // 已就绪后重复调用保持就绪，不会把路径重置掉。
+        assert!(sync_path(&mut audit, true, None, 2021001, 1));
+    }
+
+    /// 写盘失败要能被界面取走（不能只 eprintln：考场里没人看控制台）。
+    #[test]
+    fn write_failure_is_reported_to_ui() {
+        let blocker = PathBuf::from("target")
+            .join("focus-audit-tests")
+            .join("blocker-ui");
+        let _ = std::fs::remove_dir_all(&blocker);
+        std::fs::create_dir_all(blocker.parent().unwrap()).unwrap();
+        std::fs::write(&blocker, b"x").unwrap();
+
+        let mut audit = FocusAudit::new();
+        audit.set_path(Some(blocker.join("focus.jsonl")));
+        assert!(!audit.update(true, 1), "第一帧只记状态");
+        assert!(audit.update(false, 2), "失焦应产生事件");
+        let err = audit.take_error().expect("写盘失败必须交给界面显示");
+        assert!(err.contains("focus.jsonl"), "错误里应带路径：{err}");
+        assert!(audit.take_error().is_none(), "错误上报一次后应清空");
+    }
+
+    /// 顶栏 hover 说明的语义（学生告知）：窗口失焦 / 水印 / 可被抑制 / 不自动判罚。
+    #[test]
+    fn switch_hint_states_the_boundary() {
+        let text = switch_hint(3);
+        assert!(text.contains("离开窗口 3 次"), "{text}");
+        assert!(text.contains("窗口失焦"), "{text}");
+        assert!(text.contains("水印"), "学生告知必须提到学号水印：{text}");
+        assert!(text.contains("第二显示器"), "{text}");
+        assert!(text.contains("不自动判罚"), "{text}");
+    }
+
+    /// 写盘失败的界面文案：要说明「不影响作答」并提醒收卡核对，不能只是一行异常。
+    #[test]
+    fn ui_error_text_is_actionable() {
+        let text = ui_error_text("C:/answers/focus-2021001-1.jsonl：拒绝访问");
+        assert!(text.contains("切屏审计写入失败"), "{text}");
+        assert!(text.contains("不影响作答"), "{text}");
+        assert!(text.contains("focus-*.jsonl"), "{text}");
     }
 }

@@ -89,6 +89,9 @@ fn main() -> Result<()> {
     install_broken_pipe_guard();
     // 触碰标记常量，确保它被链接进二进制（builder 依赖它判断 stub 状态）。
     std::hint::black_box(keys::KEY_STATE_MARKER);
+    // 同上：builder 用这个标记判断 stub 是否支持 v1.11 的截屏防护。
+    // 没有这一行，release 的 LTO 会把它当死代码删掉。
+    std::hint::black_box(capture_guard::STUB_CAPABILITY_MARKER);
 
     let args: Vec<String> = std::env::args().skip(1).collect();
 
