@@ -8,7 +8,7 @@
 > 已经明确接受、且**没有**修复的风险见 [风险接受记录](docs/风险接受记录.md)。
 > **不要把它宣传成「防作弊系统」**：本系统失效的正是作弊面（同场题干可解），不是机密性。
 >
-> 当前版本：**1.11.0**（已发布；`VERSION` / `Cargo.toml` / `admin/pyproject.toml` 三处一致；锁文件与各文档
+> 当前版本：**1.11.1**（已发布；`VERSION` / `Cargo.toml` / `admin/pyproject.toml` 三处一致；锁文件与各文档
 > 「适用版本」标记由 `scripts/bump-version.sh` 派生）。
 
 | 组件 | 技术形态 | 职责 |
@@ -318,15 +318,15 @@ worker/              Cloudflare Worker 时间服务（只有空的 `worker/src`�
 
 ---
 
-## 8. 测试与验证基线（v1.11.0）
+## 8. 测试与验证基线（v1.11.1）
 
 | 项 | 基线 |
 |---|---|
-| Rust | Windows：**444 passed**（v1.11.0 本机实测）；Linux 以 CI `rust` job 与 `admin-package` 输出为准 |
-| Python | Windows：**564 passed + 9 skipped**（PySide6 offscreen；跳过项为 Linux 专属/权限语义用例） |
+| Rust | Windows：**461 passed**（v1.11.1 本机实测；common 163 / builder 15 / client 132 / server 151）；Linux 以 CI 输出为准 |
+| Python | Windows：**567 passed + 9 skipped**（PySide6 offscreen；跳过项为 Linux 专属/权限语义用例） |
 | 密钥嵌入端到端 | `scripts/verify-embed.sh` 17 项 |
 | 发布预检 | `scripts/preflight-release.sh` 19 项（非 `--full`；含网页冒烟与监考页冒烟） |
-| 前端纯函数测试 | `node scripts/test-frontend.mjs` 26 项（进 CI `web-smoke`） |
+| 前端纯函数测试 | `node scripts/test-frontend.mjs` 32 项（进 CI `web-smoke`） |
 | CI | 9 个 job：`rust` / `python` / `linux-appimage` / `release-preflight` / `admin-package` / `e2e` / `secret-scan` / `tools-scripts` / `web-smoke` |
 
 > 数字会随提交变化，**以 CI 与脚本输出为准**。发布预检的项数看脚本最后一行
