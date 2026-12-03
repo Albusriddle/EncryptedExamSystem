@@ -523,6 +523,20 @@ class BuildTab(QWidget):
         self.chk_student_review.clicked.connect(self._on_student_review_clicked)
         form.addRow("学生回看", self.chk_student_review)
 
+        # 截屏防护（v1.11）：开启后 Windows 10 2004+ 学生端窗口在截图/录屏里变黑。
+        # 关闭它等于**降低**对题目外带的防护，属于危险方向 → 确认挂在 clicked。
+        self.chk_capture_guard = make_checkbox("禁止学生端截屏/录屏（Windows 10 2004+）")
+        self.chk_capture_guard.setToolTip(
+            "勾选（默认）：学生端窗口在 Windows 10 2004+ 上截图/录屏会变黑，"
+            "减少题目被截图带出；界面仍带「学号+场次+实时时间」水印，拍照可追溯。\n"
+            "关闭：学生可正常截屏/录屏——仅在学校需要远程录屏巡考时使用。\n"
+            "注意：开启后，学校自己的录屏/远程监考也看不到学生窗口。"
+        )
+        self.chk_capture_guard.setChecked(self.state.capture_guard)
+        self.chk_capture_guard.toggled.connect(self._on_capture_guard_toggled)
+        self.chk_capture_guard.clicked.connect(self._on_capture_guard_clicked)
+        form.addRow("截屏防护", self.chk_capture_guard)
+
         from app.ui.app_settings import PROJECT_ENCRYPT, settings
 
         self.chk_encrypt = make_checkbox("加密保存工程")
@@ -925,6 +939,23 @@ class BuildTab(QWidget):
         ):
             return
         self.chk_student_review.setChecked(True)
+
+    def _on_capture_guard_toggled(self, on: bool) -> None:
+        """状态同步：程序化 setChecked 也会走这里，确认只在 `_on_capture_guard_clicked`。"""
+        self.state.capture_guard = on
+        self.changed.emit()
+
+    def _on_capture_guard_clicked(self, on: bool) -> None:
+        # 关闭截屏防护 = 降低保护，按 AGENTS §7.6 确认必须挂在 clicked（用户动作）。
+        if on:
+            return
+        if self._confirm(
+            "关闭学生端截屏防护",
+            "关闭后，学生可以用截图/录屏把题目带出考场；题目传播后难以追溯。\n"
+            "仅在学校需要远程录屏巡考时使用。\n确定关闭吗？",
+        ):
+            return
+        self.chk_capture_guard.setChecked(True)
 
     def _on_pin_login_clicked(self, on: bool) -> None:
         if not on:

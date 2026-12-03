@@ -465,6 +465,10 @@ class Manifest(BaseModel):
     time: TimeConfig = Field(default_factory=TimeConfig)
     #: none = 学生端不可回看；free = 交卷后且未到结束时间可免授权回看。
     student_review: str = Field(default="none", pattern="^(none|free)$")
+    #: 学生端是否启用「窗口捕获排除」（Windows 10 2004+ 上截图/录屏窗口变黑）。
+    #: 旧 manifest / 旧工程没有这个字段 → 默认 True（安全优先；旧客户端会忽略它，
+    #: 需 v1.11+ 学生端才生效）。
+    capture_guard: bool = True
 
     @field_validator("salt")
     @classmethod

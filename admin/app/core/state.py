@@ -105,6 +105,9 @@ class ProjectState:
     time_max_skew: int = 300
     #: none/free：学生交卷后（未到结束前）是否可免授权回看。
     student_review: str = "none"
+    #: 学生端是否启用截屏/录屏防护（Windows 10 2004+ 窗口捕获排除）。
+    #: 旧工程没有这个字段 → 默认 True；打包时写进 Manifest。
+    capture_guard: bool = True
 
     def __post_init__(self) -> None:
         if not self.salt:
@@ -279,6 +282,7 @@ class ProjectState:
                 max_skew=self.time_max_skew,
             ),
             student_review=self.student_review,
+            capture_guard=self.capture_guard,
         )
 
     def validate(self) -> list[str]:
@@ -509,6 +513,7 @@ class ProjectState:
                 "max_skew": self.time_max_skew,
             },
             "student_review": self.student_review,
+            "capture_guard": self.capture_guard,
             "students": self.students,
             "classes": [c.model_dump() for c in self.classes],
             "sessions": [s.model_dump() for s in self.sessions],
@@ -585,6 +590,10 @@ class ProjectState:
         if review not in ("none", "free"):
             raise ValueError("工程文件 student_review 非法，只能是 none 或 free")
         st.student_review = review
+        guard = data.get("capture_guard", True)
+        if not isinstance(guard, bool):
+            raise ValueError("工程文件 capture_guard 非法，只能是 true/false")
+        st.capture_guard = guard
 
         # 重新读取题库：源文件可能已被教师修改。
         #

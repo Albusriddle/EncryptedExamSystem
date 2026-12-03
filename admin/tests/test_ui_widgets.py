@@ -123,14 +123,19 @@ def test_all_tabs_use_no_wheel_controls(qapp, state_with_banks) -> None:
     v1.3.2 漏掉了「按大题模式」里的题库下拉（8 空格缩进没被批量替换命中），
     所以这里直接遍历控件树断言类型，避免以后再漏。
     """
-    from PySide6.QtWidgets import QComboBox, QDateTimeEdit, QSpinBox
+    from PySide6.QtWidgets import QCheckBox, QComboBox, QDateTimeEdit, QSpinBox
 
     from app.ui.tab_answers import AnswersTab
     from app.ui.tab_banks import BanksTab
     from app.ui.tab_build import BuildTab
     from app.ui.tab_sessions import SessionsTab
     from app.ui.tab_students import StudentsTab
-    from app.ui.widgets import NoWheelComboBox, NoWheelDateTimeEdit, NoWheelSpinBox
+    from app.ui.widgets import (
+        CompactCheckBox,
+        NoWheelComboBox,
+        NoWheelDateTimeEdit,
+        NoWheelSpinBox,
+    )
 
     tabs = [
         BanksTab(state_with_banks),
@@ -147,6 +152,10 @@ def test_all_tabs_use_no_wheel_controls(qapp, state_with_banks) -> None:
                 assert isinstance(widget, NoWheelSpinBox), f"{type(tab).__name__} 有裸数字框"
             for widget in tab.findChildren(QDateTimeEdit):
                 assert isinstance(widget, NoWheelDateTimeEdit), f"{type(tab).__name__} 有裸时间框"
+            # 勾选框同理：裸 QCheckBox 在 Windows 11 样式下整行可点，
+            # 点说明文字就会切换状态（AGENTS §7.6）。全部必须走 make_checkbox()。
+            for widget in tab.findChildren(QCheckBox):
+                assert isinstance(widget, CompactCheckBox), f"{type(tab).__name__} 有裸勾选框"
     finally:
         for tab in tabs:
             tab.deleteLater()
@@ -165,6 +174,23 @@ def test_main_window_tabbar_ignores_wheel(qapp, monkeypatch, tmp_path) -> None:
         assert win.tabs.currentIndex() == 2, "滚轮停在页签上不应切页"
     finally:
         win.deleteLater()
+
+
+def test_build_tab_has_capture_guard_toggle(qapp, state_with_banks) -> None:
+    """v1.11「考试内容防外带」：打包页必须有截屏防护开关，且默认勾选。
+
+    模型/Manifest 层单测在 `test_capture_guard.py`；这里只守“界面真的接上了”。
+    """
+    from app.ui.tab_build import BuildTab
+    from app.ui.widgets import CompactCheckBox
+
+    tab = BuildTab(state_with_banks)
+    try:
+        assert isinstance(tab.chk_capture_guard, CompactCheckBox)
+        assert tab.chk_capture_guard.isChecked() is True
+        assert "截屏" in tab.chk_capture_guard.text()
+    finally:
+        tab.deleteLater()
 
 
 def test_encrypt_toggle_needs_confirmation(qapp, state_with_banks, monkeypatch, tmp_path) -> None:

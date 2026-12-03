@@ -271,6 +271,11 @@
       "pattern": "^(none|free)$",
       "title": "Student Review",
       "type": "string"
+    },
+    "capture_guard": {
+      "default": true,
+      "title": "Capture Guard",
+      "type": "boolean"
     }
   },
   "required": [
