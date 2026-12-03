@@ -189,8 +189,13 @@ pub fn generate(dir: &Path, hosts: &[String], days: i64) -> Result<()> {
     anyhow::ensure!(!hosts.is_empty(), "生成证书至少要一个 host（IP 或域名）");
     std::fs::create_dir_all(dir).with_context(|| format!("创建证书目录 {}", dir.display()))?;
 
+    // 生成前统一规范化（剥 IPv6 方括号、IP 压缩形式、域名小写）：`generate` 是公开函数，
+    // 调用方可能已经规范化过，也可能没有；在这里兜一次底，保证 `[::1]` 一定进 IP SAN，
+    // 而不是变成 `DNS:[::1]`。
+    let hosts: Vec<String> = hosts.iter().map(|h| normalize_host(h)).collect();
+
     // rcgen 0.12：密钥对由 `Certificate::from_params` 内部生成（算法由 params.alg 指定）。
-    let mut params = rcgen::CertificateParams::new(hosts.to_vec());
+    let mut params = rcgen::CertificateParams::new(hosts.clone());
     params.alg = &rcgen::PKCS_ECDSA_P256_SHA256;
     params
         .distinguished_name
@@ -236,7 +241,7 @@ pub fn generate(dir: &Path, hosts: &[String], days: i64) -> Result<()> {
     let not_after_unix = (now + time::Duration::days(days.max(1)))
         .unix_timestamp()
         .max(0) as u64;
-    write_meta(&meta_path, hosts, not_after_unix)?;
+    write_meta(&meta_path, &hosts, not_after_unix)?;
     Ok(())
 }
 
@@ -306,10 +311,18 @@ fn hosts_missing(meta_hosts: &[String], want: &[String]) -> Option<String> {
 
 pub(crate) fn normalize_host(host: &str) -> String {
     let trimmed = host.trim();
-    match trimmed.parse::<std::net::IpAddr>() {
+    // 先剥方括号再解析：URL 里 IPv6 必须写成 `[::1]`，老师会把这种形式直接抄到
+    // `--tls-host` 或 `--advertise-host`。带方括号的字符串解析不成 `IpAddr`，
+    // 于是被当成 DNS 名写进 SAN（`DNS:[::1]`）——浏览器按 IP 访问时永远匹配不上，
+    // 而且这个错误看起来像「证书没问题」。v1.11 修的就是这条。
+    let bare = trimmed
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    match bare.parse::<std::net::IpAddr>() {
         // `Ipv6Addr` 的 Display 是规范压缩形式：`0:0:0:0:0:0:0:1` → `::1`
         Ok(ip) => ip.to_string(),
-        Err(_) => trimmed.to_ascii_lowercase(),
+        Err(_) => bare.to_ascii_lowercase(),
     }
 }
 
@@ -581,6 +594,33 @@ mod tests {
         );
         // 临时目录由 `TestDir` 的 Drop 回收（失败也会回收）；这里不再显式删除，
         // 免得同一件事有两套写法。
+    }
+
+    /// 方括号 IPv6（`[::1]`）必须进 IP SAN。
+    ///
+    /// v1.11 前：`CertificateParams::new` 拿到 `[::1]` 解析不成 IpAddr → 写进 DNS SAN，
+    /// 学生用 `https://[::1]:8443/` 访问时浏览器报名称不匹配（`curl --cacert` 也是 000）。
+    /// 这个用例直接看 DER：IP SAN 的 `::1` 是 15 个 0 字节 + 1；同时断言证书里没有
+    /// ASCII 的 `[::1]`（那是 DNS SAN 才会出现的内容）。
+    #[test]
+    fn bracketed_ipv6_becomes_ip_san() {
+        let dir = test_dir("san-v6-bracket");
+        generate(&dir, &["[::1]".to_string()], 30).expect("生成证书");
+        let pem = std::fs::read(dir.join(CERT_FILE)).expect("读证书");
+        let der = rustls_pemfile::certs(&mut &pem[..])
+            .next()
+            .expect("解析出证书")
+            .expect("证书合法");
+        let mut ip_san = [0u8; 16];
+        ip_san[15] = 1;
+        assert!(
+            der.windows(ip_san.len()).any(|w| w == ip_san),
+            "`::1` 必须写成 IP SAN（15 个 0 + 1）"
+        );
+        assert!(
+            !der.windows(4).any(|w| w == b"[::1]"),
+            "不能把 `[::1]` 当成 DNS 名写进 SAN"
+        );
     }
 
     /// 只声明 http/1.1：不声明的话浏览器会带 h2 候选，虽然会回退，但语义不明确。

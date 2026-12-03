@@ -433,6 +433,14 @@ pub(crate) fn snapshot(app: &App) -> Value {
         "end_unix": end_unix,
         "write_mode": app.monitor_write_mode.as_str(),
         "plaintext_warning": app.tls.is_none(),
+        // 前端据这个布尔值禁用写按钮，而不是自己从 `write_mode` 推断：
+        // `tls-only` 只是「明文下禁写」，HTTPS 下服务端是允许的。v1.10.x 前端拿
+        // `write_mode == "tls-only"` 当「禁写」标志，导致 HTTPS 下收不了卷/终止不了人。
+        "writes_allowed": writes_allowed(app),
+        // 因并发上限被拒绝的连接数：现场「部分学生打不开」时用来区分「上限撞了」与「网络问题」。
+        "rejected_conns": app
+            .rejected_conns
+            .load(std::sync::atomic::Ordering::Relaxed),
         // 有没有拿到名单：没拿到时 `counts.roster` 是「包里有多少个信封」，而表格只有
         // 已登录的人——两者对不上会让监考以为「一堆人没来」。页面据此显示「名单未提供」。
         "roster_known": app.roster_known,

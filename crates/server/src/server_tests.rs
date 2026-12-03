@@ -98,6 +98,7 @@ impl Fixture {
             clock: clock::Clock::system(),
             time_mode: clock::TimeMode::Off,
             conns: std::sync::atomic::AtomicUsize::new(0),
+            rejected_conns: std::sync::atomic::AtomicUsize::new(0),
             gate: Gate::new(4),
             event_log: Mutex::new(()),
             write_locks: Mutex::new(HashMap::new()),
@@ -151,6 +152,7 @@ impl Fixture {
             clock: clock::Clock::system(),
             time_mode: clock::TimeMode::Off,
             conns: std::sync::atomic::AtomicUsize::new(0),
+            rejected_conns: std::sync::atomic::AtomicUsize::new(0),
             gate: Gate::new(4),
             event_log: Mutex::new(()),
             write_locks: Mutex::new(HashMap::new()),
@@ -927,11 +929,41 @@ fn port_conflict_reports_actionable_error() {
 /// 学生连不上，而服务端日志看起来「一切正常」。
 #[test]
 fn banner_host_follows_bind_address() {
-    assert_eq!(bind_host("127.0.0.1"), "127.0.0.1");
-    assert_eq!(bind_host("192.168.1.5"), "192.168.1.5");
-    let wildcard = bind_host("0.0.0.0");
-    assert_eq!(wildcard, local_ip(), "0.0.0.0 要换成教师机的局域网地址");
-    assert_ne!(wildcard, "0.0.0.0", "通配地址本身不能当访问地址");
+    // 显式绑定：原样通告（不能把回环换成局域网地址，也不能反过来）。
+    let (host, failed) = advertise_host_with(
+        "127.0.0.1",
+        None,
+        Some(std::net::Ipv4Addr::new(10, 0, 0, 1)),
+    );
+    assert_eq!(host, "127.0.0.1");
+    assert!(!failed);
+    let (host, failed) = advertise_host_with(
+        "192.168.1.5",
+        None,
+        Some(std::net::Ipv4Addr::new(10, 0, 0, 1)),
+    );
+    assert_eq!(host, "192.168.1.5", "显式 bind 的地址原样用");
+    assert!(!failed);
+
+    // 通配绑定：用探测到的地址；探测不到时如实报告失败，而不是假装成功。
+    let (host, failed) = advertise_host_with(
+        "0.0.0.0",
+        None,
+        Some(std::net::Ipv4Addr::new(172, 16, 23, 55)),
+    );
+    assert_eq!(host, "172.16.23.55");
+    assert!(!failed);
+    assert_ne!(host, "0.0.0.0", "通配地址本身不能当访问地址");
+
+    let detected = detect_lan_ipv4();
+    let (host, failed) = advertise_host_with("0.0.0.0", None, detected);
+    if let Some(ip) = detected {
+        assert_eq!(host, ip.to_string());
+        assert!(!failed);
+    } else {
+        assert_eq!(host, "127.0.0.1");
+        assert!(failed, "探测不到局域网地址时必须报告失败，不能静默");
+    }
 }
 
 /// 限速按「真实对端 IP」分桶，而不是一个全局桶。
@@ -945,12 +977,11 @@ fn request_peer_comes_from_the_socket() {
     use std::io::Write as _;
     use std::net::{TcpListener, TcpStream};
 
-    let target = local_ip();
-    if target == "127.0.0.1" {
+    let Some(target) = detect_lan_ipv4().map(|ip| ip.to_string()) else {
         // 没有非回环网卡（极少见）：这条用例没有判别力，直接返回而不是假绿。
         eprintln!("跳过：本机没有非回环地址，无法区分 127.0.0.1 与真实对端");
         return;
-    }
+    };
     let listener = TcpListener::bind("0.0.0.0:0").expect("绑定监听端口");
     let port = listener.local_addr().expect("取监听地址").port();
 
@@ -2121,7 +2152,7 @@ fn redirect_port_only_redirects() {
     let port = listener.local_addr().expect("地址").port();
     let server = std::thread::spawn(move || {
         let (mut stream, _) = listener.accept().expect("accept");
-        handle_redirect_stream(&mut stream, "127.0.0.1", 8443);
+        handle_redirect_stream(&mut stream, "127.0.0.1", 8443, &["127.0.0.1".to_string()]);
     });
 
     let mut client = TcpStream::connect(("127.0.0.1", port)).expect("连接");
@@ -2384,8 +2415,9 @@ fn index_hint_matches_tls_mode() {
 /// 学生就会看到「名称不匹配」——比自签本身更吓人。
 #[test]
 fn tls_hosts_include_the_bound_address() {
+    let no_candidates: Vec<std::net::Ipv4Addr> = Vec::new();
     let cli = Cli::parse_from(["exam-server", "--bind", "192.168.1.5"]);
-    let hosts = tls_hosts(&cli);
+    let hosts = tls_hosts(&cli, &no_candidates, "192.168.1.5");
     assert!(
         hosts.iter().any(|h| h == "192.168.1.5"),
         "绑定的地址必须进 SAN：{hosts:?}"
@@ -2393,7 +2425,7 @@ fn tls_hosts_include_the_bound_address() {
 
     // 绑 0.0.0.0（默认）时不把通配地址写进 SAN——那不是学生访问的地址。
     let cli = Cli::parse_from(["exam-server"]);
-    let hosts = tls_hosts(&cli);
+    let hosts = tls_hosts(&cli, &no_candidates, "127.0.0.1");
     assert!(!hosts.iter().any(|h| h == "0.0.0.0"), "实际：{hosts:?}");
     assert!(hosts.iter().any(|h| h == "127.0.0.1"));
 }
@@ -2426,7 +2458,12 @@ fn redirect_301_carries_nosniff() {
     let port = listener.local_addr().expect("地址").port();
     let server = std::thread::spawn(move || {
         let (mut stream, _) = listener.accept().expect("accept");
-        handle_redirect_stream(&mut stream, "::1", 8443);
+        handle_redirect_stream(
+            &mut stream,
+            "::1",
+            8443,
+            &["::1".to_string(), "127.0.0.1".to_string()],
+        );
     });
 
     let mut client = TcpStream::connect(("127.0.0.1", port)).expect("连接");
@@ -2487,7 +2524,8 @@ fn tls_hosts_are_deduplicated_after_normalisation() {
         "--tls-host",
         "localhost",
     ]);
-    let hosts = tls_hosts(&cli);
+    let no_candidates: Vec<std::net::Ipv4Addr> = Vec::new();
+    let hosts = tls_hosts(&cli, &no_candidates, "127.0.0.1");
     let count = hosts
         .iter()
         .filter(|h| h.eq_ignore_ascii_case("localhost"))
@@ -3069,4 +3107,323 @@ fn eea_count(dir: &std::path::Path) -> usize {
         .filter_map(Result::ok)
         .filter(|entry| entry.file_name().to_string_lossy().ends_with(".eea"))
         .count()
+}
+
+// ---------------------------------------------------------------------------
+// 15. v1.11：地址通告 / 证书 SAN / 绑定错误 / 301 白名单（现场事故回归）
+//
+// 背景：隔离考场没有默认网关时，`local_ip()` 的 UDP 路由探测失败，旧实现静默回退
+// 127.0.0.1，横幅/GUI/监考页/SAN 全部继承这个假地址，老师把它发给学生后全班连不上。
+// 这一节的用例专门盯住「探测失败不许静默」「通告地址必须进 SAN」「多网卡全覆盖」
+// 三件事——旧实现下它们全部是红的。
+// ---------------------------------------------------------------------------
+
+/// 探测失败时不得静默把 127.0.0.1 当学生地址：横幅必须给出告警与出路。
+#[test]
+fn banner_warns_when_lan_address_detection_fails() {
+    let (host, failed) = advertise_host_with("0.0.0.0", None, None);
+    assert_eq!(host, "127.0.0.1", "失败时只能退回回环，但必须报告失败");
+    assert!(failed, "探测失败必须如实报告，不能假装成功");
+
+    let lines = banner_lines(&BannerInfo {
+        scheme: "https",
+        port: 8443,
+        advertise: &host,
+        detect_failed: failed,
+        bind: "0.0.0.0",
+        candidates: &[],
+    });
+    assert_eq!(
+        lines[0], "考试服务已启动：https://127.0.0.1:8443/",
+        "第一行格式是管理端解析契约：{lines:?}"
+    );
+    let joined = lines.join("\n");
+    assert!(joined.contains("未能自动探测局域网地址"), "{joined}");
+    assert!(
+        joined.contains("ipconfig") && joined.contains("--advertise-host"),
+        "必须给出两条可执行的出路：{joined}"
+    );
+    assert!(
+        joined.contains("不要发给学生"),
+        "探测失败时 127.0.0.1 是假地址，必须明说别发给学生：{joined}"
+    );
+    assert!(joined.contains("防火墙"), "防火墙提示要在：{joined}");
+}
+
+/// 有候选地址时横幅列出「本机地址」，第一行用探测到的地址。
+#[test]
+fn banner_lists_local_candidates() {
+    let ip = std::net::Ipv4Addr::new(10, 68, 129, 183);
+    let (host, failed) = advertise_host_with("0.0.0.0", None, Some(ip));
+    assert_eq!(host, "10.68.129.183");
+    assert!(!failed, "探测成功时不应报告失败");
+
+    let lines = banner_lines(&BannerInfo {
+        scheme: "http",
+        port: 8080,
+        advertise: &host,
+        detect_failed: failed,
+        bind: "0.0.0.0",
+        candidates: &[ip],
+    });
+    assert_eq!(lines[0], "考试服务已启动：http://10.68.129.183:8080/");
+    assert!(
+        lines.iter().any(|l| l == "本机地址：10.68.129.183"),
+        "多网卡时要列出全部候选：{lines:?}"
+    );
+    assert!(
+        !lines.join("\n").contains("未能自动探测"),
+        "探测成功时不该出现失败告警：{lines:?}"
+    );
+}
+
+/// `--advertise-host` 优先于自动探测，并进入证书 SAN。
+#[test]
+fn advertise_host_override_wins_and_enters_san() {
+    let cli = Cli::parse_from(["exam-server", "--advertise-host", "10.9.8.7"]);
+    let (host, failed) = advertise_host_with(&cli.bind, cli.advertise_host.as_deref(), None);
+    assert_eq!(host, "10.9.8.7", "显式指定的地址优先");
+    assert!(!failed, "显式指定了地址就不算探测失败");
+
+    let no_candidates: Vec<std::net::Ipv4Addr> = Vec::new();
+    let hosts = tls_hosts(&cli, &no_candidates, &host);
+    assert!(
+        hosts.iter().any(|h| h == "10.9.8.7"),
+        "老师指定的地址必须在 SAN 里，否则学生照样报名称不匹配：{hosts:?}"
+    );
+}
+
+/// 回环绑定必须有醒目告警（学生永远连不上，界面不能静默）。
+#[test]
+fn loopback_bind_is_flagged_in_the_banner() {
+    assert!(is_loopback_bind("127.0.0.1"));
+    assert!(is_loopback_bind("::1"));
+    assert!(is_loopback_bind("[::1]"));
+    assert!(is_loopback_bind("localhost"));
+    assert!(!is_loopback_bind("0.0.0.0"));
+
+    let lines = banner_lines(&BannerInfo {
+        scheme: "https",
+        port: 8443,
+        advertise: "127.0.0.1",
+        detect_failed: false,
+        bind: "127.0.0.1",
+        candidates: &[],
+    });
+    assert!(
+        lines.join("\n").contains("仅本机可访问"),
+        "绑回环必须告诉老师「学生连不上」：{lines:?}"
+    );
+}
+
+/// `--bind ::` 在 Windows 上是 IPv6-only：横幅绝不能打印一个 IPv4 死地址。
+#[test]
+fn ipv6_wildcard_never_advertises_ipv4() {
+    let detected = std::net::Ipv4Addr::new(192, 168, 1, 5);
+    let (host, _) = advertise_host_with("::", None, Some(detected));
+    assert_eq!(host, "::1", "IPv6 通配监听不能通告 IPv4 地址");
+
+    let lines = banner_lines(&BannerInfo {
+        scheme: "https",
+        port: 8443,
+        advertise: &host,
+        detect_failed: false,
+        bind: "::",
+        candidates: &[detected],
+    });
+    let joined = lines.join("\n");
+    assert!(joined.contains("https://[::1]:8443/"), "{joined}");
+    assert!(joined.contains("只监听 IPv6"), "要说明 :: 的语义：{joined}");
+    assert!(
+        !joined.contains("192.168.1.5"),
+        "IPv6 监听时横幅出现 IPv4 会把学生引向死地址：{joined}"
+    );
+}
+
+/// 方括号 IPv6 归一化：`[::1]` 与 `::1` 等价，且以 IP 形式进 SAN（不是 DNS）。
+#[test]
+fn bracketed_ipv6_is_normalised_for_san() {
+    assert_eq!(crate::tls::normalize_host("[::1]"), "::1");
+    assert_eq!(crate::tls::normalize_host("[0:0:0:0:0:0:0:1]"), "::1");
+    let cli = Cli::parse_from(["exam-server", "--tls-host", "[::1]", "--bind", "::1"]);
+    let no_candidates: Vec<std::net::Ipv4Addr> = Vec::new();
+    let hosts = tls_hosts(&cli, &no_candidates, "::1");
+    assert!(hosts.iter().any(|h| h == "::1"), "{hosts:?}");
+    assert!(
+        !hosts.iter().any(|h| h.contains('[')),
+        "SAN 里不能留方括号（那不是合法 IP，会被写成 DNS 名）：{hosts:?}"
+    );
+}
+
+/// `--tls-host` 是**追加**：默认 SAN（候选 + 通告地址 + 回环）必须保留。
+///
+/// 旧语义是替换——老师写 `--tls-host 10.0.0.9` 本意在「多覆盖一个地址」，
+/// 实际把横幅要用的地址从证书里删掉了，学生按横幅访问就报名称不匹配。
+#[test]
+fn tls_host_appends_instead_of_replacing() {
+    let cli = Cli::parse_from(["exam-server", "--tls-host", "10.0.0.9"]);
+    let candidates = vec![std::net::Ipv4Addr::new(172, 16, 23, 55)];
+    let hosts = tls_hosts(&cli, &candidates, "172.16.23.55");
+    for want in ["10.0.0.9", "172.16.23.55", "127.0.0.1", "localhost"] {
+        assert!(
+            hosts.iter().any(|h| h == want),
+            "{want} 必须仍在 SAN 里（追加语义）：{hosts:?}"
+        );
+    }
+    assert!(
+        !hosts.iter().any(|h| h == "0.0.0.0"),
+        "通配地址不是学生访问的地址，不能进 SAN：{hosts:?}"
+    );
+}
+
+/// SAN 覆盖本机**全部**候选地址：多网卡时只覆盖一个，另一网段学生就报名称不匹配。
+#[test]
+fn san_covers_every_candidate_address() {
+    let cli = Cli::parse_from(["exam-server"]);
+    let candidates = vec![
+        std::net::Ipv4Addr::new(172, 16, 23, 55),
+        std::net::Ipv4Addr::new(10, 68, 129, 183),
+        std::net::Ipv4Addr::new(192, 168, 213, 1),
+    ];
+    let hosts = tls_hosts(&cli, &candidates, "172.16.23.55");
+    for ip in &candidates {
+        assert!(
+            hosts.iter().any(|h| h == &ip.to_string()),
+            "{ip} 缺失会让该网段学生看到名称不匹配：{hosts:?}"
+        );
+    }
+}
+
+/// `--port 0` = 内核分配随机端口；横幅必须打印**实际**端口而不是 `:0`。
+#[test]
+fn port_zero_uses_the_ephemeral_bound_port() {
+    // 0 是合法值（脚本/测试常用），但对外地址不能是 `:0`。
+    assert!(
+        Cli::try_parse_from(["exam-server", "--port", "0"]).is_ok(),
+        "0 应被接受（随机端口）"
+    );
+    assert!(
+        Cli::try_parse_from(["exam-server", "--port", "65536"]).is_err(),
+        "上界之外应被拒绝"
+    );
+
+    let listener = bind_listener("127.0.0.1", 0).expect("绑定随机端口");
+    let actual = bound_port(&listener, 0);
+    assert_ne!(actual, 0, "必须用内核分配的实际端口，不能沿用请求值 0");
+    assert_eq!(
+        actual,
+        listener.local_addr().expect("local_addr").port(),
+        "应与真实监听端口一致"
+    );
+    // 请求了具体端口时原样返回（正常情况下二者相同）。
+    let listener = bind_listener("127.0.0.1", 0).expect("绑定随机端口");
+    let actual = bound_port(&listener, 0);
+    assert_eq!(bound_port(&listener, actual), actual);
+}
+
+/// 绑定失败要按原因给不同修法：地址不属于本机 ≠ 端口被占用。
+#[test]
+fn bind_errors_are_classified_by_cause() {
+    let in_use = std::io::Error::from_raw_os_error(10048);
+    let not_available = std::io::Error::from_raw_os_error(10049);
+    let a = describe_bind_error("0.0.0.0:8443", &in_use);
+    let b = describe_bind_error("192.0.2.77:8443", &not_available);
+    assert!(a.contains("占用"), "端口占用要说清：{a}");
+    assert!(
+        b.contains("不属于本机"),
+        "「网卡上没有这个地址」不能报成端口占用（会把老师带偏）：{b}"
+    );
+    assert!(
+        !b.contains("端口已被其他程序占用"),
+        "两种原因不能混为一谈：{b}"
+    );
+}
+
+/// 301 只沿用白名单里的 Host：多网卡时沿用学生实际访问的那块网卡，其它一律回退。
+#[test]
+fn redirect_only_trusts_whitelisted_hosts() {
+    let allowed = redirect_allowed_hosts(
+        "172.16.23.55",
+        "0.0.0.0",
+        &[std::net::Ipv4Addr::new(10, 68, 129, 183)],
+    );
+    // 白名单内：沿用学生实际到达的地址（否则会被 301 到另一个网段，反而更糟）。
+    let loc = redirect_location(
+        "/a?b=1",
+        Some("10.68.129.183"),
+        "172.16.23.55",
+        &allowed,
+        8443,
+    );
+    assert_eq!(loc, "https://10.68.129.183:8443/a?b=1");
+    // 白名单外：回退启动地址，绝不照抄（防开放重定向）。
+    let loc = redirect_location("/", Some("evil.example"), "172.16.23.55", &allowed, 8443);
+    assert_eq!(loc, "https://172.16.23.55:8443/");
+    // 白名单里的回环也一样允许（老师本机调试）。
+    let loc = redirect_location("/", Some("127.0.0.1"), "172.16.23.55", &allowed, 8443);
+    assert_eq!(loc, "https://127.0.0.1:8443/");
+}
+
+/// 从请求头取 Host：去端口、IPv6 保留方括号内的地址、缺失返回 None。
+#[test]
+fn http_host_header_is_parsed() {
+    assert_eq!(
+        http_host_header("GET / HTTP/1.1\r\nHost: 172.16.23.55:8080\r\n\r\n").as_deref(),
+        Some("172.16.23.55")
+    );
+    assert_eq!(
+        http_host_header("GET / HTTP/1.1\r\nHost: [::1]:8443\r\n\r\n").as_deref(),
+        Some("::1")
+    );
+    assert_eq!(http_host_header("GET / HTTP/1.1\r\n\r\n"), None);
+    assert_eq!(
+        http_host_header("GET / HTTP/1.1\r\nhost:  LocalHost \r\n\r\n").as_deref(),
+        Some("LocalHost"),
+        "Host 头大小写不敏感"
+    );
+}
+
+/// 监考页 stats 必须告诉前端「服务端到底允不允许写」。
+///
+/// v1.10.x：页面自己拿 `write_mode == "tls-only"` 当「禁写」，HTTPS 下也把按钮全禁，
+/// 老师收不了卷、终止不了人（服务端其实允许）。
+#[test]
+fn monitor_stats_report_whether_writes_are_allowed() {
+    let mut fx = Fixture::new("monitor-writes-allowed");
+    let _ = fx.login_ok(STUDENT);
+
+    let body = json_body(&fx.monitor_get("/api/monitor/stats"));
+    assert_eq!(body["writes_allowed"], true, "默认 allow 下应允许写");
+    assert!(
+        body.get("rejected_conns").is_some(),
+        "并发拒绝数要暴露出来，便于现场区分「上限撞了」与「网络问题」"
+    );
+
+    fx.set_monitor_write_mode(monitor::MonitorWriteMode::TlsOnly);
+    let body = json_body(&fx.monitor_get("/api/monitor/stats"));
+    assert_eq!(body["writes_allowed"], false, "明文 + tls-only 才是真禁写");
+}
+
+/// `--advertise-host` 必须是「校验过的输入」：带端口/路径/空白的值要拒绝，
+/// IPv6 方括号要归一化——否则横幅会拼出非法 URL，现场表现是「服务起来了但点不开」。
+#[test]
+fn advertise_host_override_is_validated() {
+    assert_eq!(
+        validate_advertise_host("10.9.8.7").expect("IPv4 合法"),
+        "10.9.8.7"
+    );
+    assert_eq!(
+        validate_advertise_host("[::1]").expect("方括号 IPv6 合法"),
+        "::1"
+    );
+    assert_eq!(
+        validate_advertise_host("exam.school.local").expect("域名合法"),
+        "exam.school.local"
+    );
+    for bad in ["host:8443", "https://x", "a/b", "evil example", ""] {
+        assert!(
+            validate_advertise_host(bad).is_err(),
+            "非法值必须被拒绝：{bad:?}"
+        );
+    }
 }
