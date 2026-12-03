@@ -17,8 +17,13 @@
 use std::path::PathBuf;
 
 /// 窗口从捕获中排除（Win10 2004+）：本机正常显示，截图/录屏里是黑块。
+///
+/// 非 Windows 构建里这两个常量与 `apply_with` 只在测试里用；加 `allow(dead_code)`
+/// 是为了让 CI 的 Linux `clippy -D warnings` 通过（现场只有 Windows 会调用它们）。
+#[cfg_attr(not(windows), allow(dead_code))]
 pub const WDA_EXCLUDEFROMCAPTURE: u32 = 0x11;
 /// 旧系统回退：本机正常显示，捕获时黑屏。
+#[cfg_attr(not(windows), allow(dead_code))]
 pub const WDA_MONITOR: u32 = 0x01;
 
 /// 捕获排除的最终结果（要显示在界面上，不能静默）。
@@ -27,6 +32,7 @@ pub enum AffinityOutcome {
     /// 0x11 生效：截图/录屏里窗口是黑的。
     ExcludedFromCapture,
     /// 只拿到 0x01：本机可见，捕获时黑屏。
+    #[cfg_attr(not(windows), allow(dead_code))]
     MonitorOnly,
     /// 两个都失败（系统太旧 / 被安全软件拦）。
     Failed,
@@ -54,6 +60,7 @@ impl AffinityOutcome {
 ///
 /// `set` 是可注入的「设置一次 affinity」函数：返回 true 表示该级别被系统接受。
 /// 抽出来是为了能在 CI（无窗口/无 Windows）里断言回退顺序与调用值。
+#[cfg_attr(not(windows), allow(dead_code))]
 pub fn apply_with(mut set: impl FnMut(u32) -> bool) -> AffinityOutcome {
     if set(WDA_EXCLUDEFROMCAPTURE) {
         return AffinityOutcome::ExcludedFromCapture;
