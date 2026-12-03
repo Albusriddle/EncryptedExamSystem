@@ -8,7 +8,7 @@
 > 已经明确接受、且**没有**修复的风险见 [风险接受记录](docs/风险接受记录.md)。
 > **不要把它宣传成「防作弊系统」**：本系统失效的正是作弊面（同场题干可解），不是机密性。
 >
-> 当前版本：**1.10.2**（已发布；`VERSION` / `Cargo.toml` / `admin/pyproject.toml` 三处一致；锁文件与各文档
+> 当前版本：**1.10.3**（已发布；`VERSION` / `Cargo.toml` / `admin/pyproject.toml` 三处一致；锁文件与各文档
 > 「适用版本」标记由 `scripts/bump-version.sh` 派生）。
 
 | 组件 | 技术形态 | 职责 |
@@ -140,6 +140,7 @@
 
 - 网页考试自 **v1.4.0** 起提供（服务端 + 管理端「网页考试…」入口）；**v1.4.0 / v1.4.1 存在题干不渲染、填空与改错判分全错的缺陷，请使用 v1.4.2 及以上**——即 **v1.4.0 提供、v1.4.2 起可用**；
 - `exam-server` 在隔离局域网里提供浏览器作答入口，默认 **HTTPS（自签证书）** 8443 端口；明文端口只做 301 跳转，不承载页面与数据；
+- **对外通告地址**（v1.10.3 起）：启动时枚举本机全部非回环 IPv4，横幅打印 `考试服务已启动：<url>` 与 `本机地址：a, b, c`；探测失败会明确告警（`未能自动探测局域网地址`），不再静默回退成回环地址。需要固定时用 `--advertise-host <HOST>`（管理端对应「学生访问地址」输入）；`--tls-host` 为**追加**到默认 SAN，不再替换；
 - 学生用学号（启用 PIN 时再输 PIN）登录；答案每 600 ms 防抖保存一次，**每次保存即加密落盘**；教师机崩溃 / 断电后重登可恢复未交卷答案，刷新页面自动回到原卷；
 - **监考页**（v1.8.0 起）：浏览器打开启动横幅里的 `/monitor?t=…`，可看全场状态，并做 **强制收卷 / 批量收卷 / 终止 / 解除**四个写操作；
 - 监考令牌独立于学生会话，存在 `<答题卡目录>/monitor.token`，不落 cookie；写操作全部记入 `events.jsonl`；
@@ -316,14 +317,15 @@ worker/              Cloudflare Worker 时间服务（只有空的 `worker/src`�
 
 ---
 
-## 8. 测试与验证基线（v1.10.2）
+## 8. 测试与验证基线（v1.10.3）
 
 | 项 | 基线 |
 |---|---|
-| Rust | Arch Linux：404 passed；Windows 由 `admin-package` 的 `cargo test` 覆盖，各平台以输出为准 |
-| Python | Arch Linux：538 passed、0 skipped；Windows：529 passed + 9 skipped（PySide6 offscreen） |
+| Rust | Windows：**419 passed**（v1.10.3 本机实测）；Linux 以 CI `rust` job 与 `admin-package` 输出为准 |
+| Python | Windows：**552 passed + 9 skipped**（PySide6 offscreen；跳过项为 Linux 专属/权限语义用例） |
 | 密钥嵌入端到端 | `scripts/verify-embed.sh` 17 项 |
-| 发布预检 | `scripts/preflight-release.sh` 18 项（非 `--full`） |
+| 发布预检 | `scripts/preflight-release.sh` 19 项（非 `--full`；含网页冒烟与监考页冒烟） |
+| 前端纯函数测试 | `node scripts/test-frontend.mjs` 19 项（进 CI `web-smoke`） |
 | CI | 9 个 job：`rust` / `python` / `linux-appimage` / `release-preflight` / `admin-package` / `e2e` / `secret-scan` / `tools-scripts` / `web-smoke` |
 
 > 数字会随提交变化，**以 CI 与脚本输出为准**。发布预检的项数看脚本最后一行
@@ -372,6 +374,7 @@ ExamAdmin-<版本>/
 | 真机 30–50 台演练 | 脚本能力在（`drill-web.sh` 无人数上限，CI 只跑 12 人）；**真机规模需要现场组织**，历来由使用方在开考前自行演练 |
 | 浏览器本地草稿（IndexedDB） | 未做：服务端是唯一权威副本，现在只靠 `keepalive` 补「关页前最后 0–600 ms」；断网期间未同步的那几题会丢 |
 | 静态资源 keep-alive | 未做：每个资源单独建连（一次页面加载约 6–7 次 TLS 握手）。局域网 TLS 1.3 只需 1 RTT，收益与「改连接模型」的风险不匹配；第三方 vendored 资源（`codemirror` / `clike` / `python`）已允许缓存 1 小时 |
+| 地址通告依赖本机探测 | 默认取「默认路由网卡」地址；隔离网 / 无默认路由 / 虚拟网卡（Tailscale、VMware、WSL）优先时会探测失败或给出不可达地址——**必须**用「学生访问地址」或 `--advertise-host` 指定，见手册 7.8 |
 | 外部证书精确到期日 | 未做：`rustls` 不暴露 `notAfter`，自检只报「是否过期」；要打印日期得引 X.509 解析依赖，不划算 |
 | 逐题难度上下限过滤 | 刻意不做：难度区间只约束**平均值**，给教师留「难易搭配」空间 |
 | P0 的 per-student / Header 签名 | **v9 未实现**；当前容器最高 v8 |

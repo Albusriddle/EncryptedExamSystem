@@ -248,7 +248,7 @@ fi
 # ---------------------------------------------------------------- 10. 外部证书自检冒烟
 
 # 自检逻辑的单测在 Rust 里直接调 `check_external()`，覆盖不到「CLI → 分级 → 退出码 → 文案」
-# 这层；v1.6.0 就是靠手工验证的，这里固化成门禁（17 项）。
+# 这层；v1.6.0 就是靠手工验证的，这里固化成门禁（项数由汇总行动态统计，不要写死）。
 head_ "10. 外部证书自检"
 TLSCERT_LOG="$ROOT/target/preflight-tls-cert.log"
 # 二进制由脚本自己定位（本地 target/release、CI 的 target/<triple>/release 都认）
@@ -263,7 +263,7 @@ rm -f "$TLSCERT_LOG"
 
 # 监考页是唯一带**写操作**的页面（收卷/终止/批量），而 v1.8.0 的门禁里一个字都没提它：
 # 路由写错、`include_str!` 路径打错、响应头丢 `no-store`、令牌鉴权被绕过，CI 都会全绿。
-# 这里用纯 curl 把它钉住（18 项）。
+# 这里用纯 curl 把它钉住（项数由汇总行动态统计，不要写死）。
 head_ "11. 监考页"
 MONLOG="$ROOT/target/preflight-monitor.log"
 if bash "$ROOT/scripts/smoke-monitor.sh" >"$MONLOG" 2>&1; then
@@ -272,6 +272,20 @@ else
   bad "监考页冒烟失败：$(tail -3 "$MONLOG" | tr '\n' ' ')"
 fi
 rm -f "$MONLOG"
+
+# ---------------------------------------------------------------- 12. 网页考试冒烟
+
+# v1.10.3 现场事故：地址通告失败（横幅给出 127.0.0.1 / 回环）在单测里是绿的，因为
+# 断言与被测值同源。`smoke-web.sh` 现在解析横幅、断言通告地址不是回环、并用该地址
+# 跑完登录/作答/交卷——这一条把「通告地址可达」变成发布门禁。
+head_ "12. 网页考试冒烟"
+WEBLOG="$ROOT/target/preflight-web.log"
+if bash "$ROOT/scripts/smoke-web.sh" >"$WEBLOG" 2>&1; then
+  ok "网页考试冒烟通过（横幅地址非回环 + 全流程）"
+else
+  bad "网页考试冒烟失败：$(tail -3 "$WEBLOG" | tr '\n' ' ')"
+fi
+rm -f "$WEBLOG"
 
 # ---------------------------------------------------------------- 汇总
 

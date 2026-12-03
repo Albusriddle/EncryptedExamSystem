@@ -77,13 +77,53 @@ for d in A B; do
   "$SERVER" --gen-cert --answers-dir "$WORK/$d" --tls-host 127.0.0.1 >/dev/null 2>&1 ||
     { echo "生成证书 $d 失败"; exit 1; }
 done
-"$SERVER" --gen-cert --answers-dir "$WORK/C" --tls-host 10.0.0.9 >/dev/null 2>&1 || exit 1
+# C 需要一张「SAN 只有 10.0.0.9」的窄证书：v1.10.3 起 --tls-host 是追加语义，
+# `--gen-cert` 一定覆盖默认候选地址，造不出「SAN 缺地址」，只能用 openssl 手做。
+mkdir -p "$WORK/C/tls"
+if command -v openssl >/dev/null 2>&1; then
+  # 有的 Windows 环境（conda 自带 openssl）OPENSSL_CONF 指向不存在的文件；显式给一份
+  # 最小配置，既绕开环境问题，也保证 SAN 恰好只有 10.0.0.9。
+  cat >"$WORK/C/narrow.cnf" <<CNF
+[req]
+distinguished_name = dn
+prompt = no
+x509_extensions = v3
+[dn]
+CN = ees-smoke-narrow
+[v3]
+subjectAltName = IP:10.0.0.9
+basicConstraints = critical,CA:FALSE
+keyUsage = critical,keyCertSign,digitalSignature
+extendedKeyUsage = serverAuth
+CNF
+  OPENSSL_CONF="$WORK/C/narrow.cnf" openssl req -x509 -newkey rsa:2048 -nodes -days 2 \
+    -keyout "$WORK/C/tls/server.key" -out "$WORK/C/tls/server.crt" >/dev/null 2>&1 ||
+    { echo "生成窄证书失败"; exit 1; }
+else
+  echo "  ! 缺 openssl：跳过「SAN 缺地址」两组用例"
+  SKIP_NARROW=1
+fi
 "$SERVER" --gen-cert --answers-dir "$WORK/D" --tls-host ::1 >/dev/null 2>&1 || exit 1
 
 run_expect_fail() {
   local desc=$1 log=$2 want=$3
   shift 3
-  "$SERVER" "$@" >"$log" 2>&1
+  # 后台跑 + 20 秒上限：如果「本应拒绝启动」的用例真的启动了，前台会永远等下去，
+  # 整个门禁变成挂死（v1.10.3 就踩过：SAN 追加语义让 strict 用例不再失败）。
+  "$SERVER" "$@" >"$log" 2>&1 &
+  local pid=$!
+  local i
+  for i in $(seq 1 40); do
+    if ! kill -0 "$pid" 2>/dev/null; then break; fi
+    sleep 0.5
+  done
+  if kill -0 "$pid" 2>/dev/null; then
+    kill "$pid" 2>/dev/null
+    wait "$pid" 2>/dev/null
+    bad "$desc：应当拒绝启动，却一直在运行（已强制结束）"
+    return
+  fi
+  wait "$pid" 2>/dev/null
   local code=$?
   if [ "$code" -eq 0 ]; then
     bad "$desc：应当拒绝启动，却返回 0"
@@ -92,7 +132,7 @@ run_expect_fail() {
   if grep -q -- "$want" "$log"; then
     ok "$desc：拒绝启动且提示含「$want」"
   else
-    bad "$desc：拒绝启动但提示里没有「$want」，实际：$(grep -m1 '✗' "$log" || tail -2 "$log" | tr '\n' ' ')"
+    bad "$desc：拒绝启动但提示里没有「$want」，实际：$(tail -2 "$log" | tr '\n' ' ')"
   fi
 }
 
@@ -130,20 +170,21 @@ run_expect_fail "私钥与证书不配套" "$WORK/1.log" "不匹配" \
   "${BASE[@]}" --tls-cert "$WORK/A/tls/server.crt" --tls-key "$WORK/B/tls/server.key"
 
 # 2) 配套 → 必须启动，且横幅写明自检通过
-# 证书 A 的 SAN 只有 127.0.0.1，所以 hosts 也只给这一个——否则会因默认 hosts 里的
-# 局域网地址不在 SAN 里而产生「名称不匹配」警告（那是下一组用例要验证的事）。
+# 证书 A 由 --gen-cert 生成（v1.10.3 起默认 SAN 覆盖本机候选 + 127.0.0.1）；
+# 这里仍显式给 --tls-host 127.0.0.1，验证「追加」不会把默认 hosts 挤掉。
 run_expect_start "配套证书" "$WORK/2.log" \
   --tls-host 127.0.0.1 \
   --tls-cert "$WORK/A/tls/server.crt" --tls-key "$WORK/A/tls/server.key"
 grep -q '外部证书自检通过' "$WORK/2.log" && ok "横幅含「外部证书自检通过」" ||
   bad "横幅缺少「外部证书自检通过」：$(grep -m1 '外部证书' "$WORK/2.log" || echo 无)"
 
-# 3) SAN 不覆盖 + strict → 拒绝启动
-run_expect_fail "SAN 缺地址 + strict" "$WORK/3.log" "strict" \
-  "${BASE[@]}" --tls-cert "$WORK/C/tls/server.crt" --tls-key "$WORK/C/tls/server.key" --tls-check strict
-# 同一套证书在默认 warn 下应当启动（只告警）
-run_expect_start "SAN 缺地址 + warn" "$WORK/3b.log" \
-  --tls-cert "$WORK/C/tls/server.crt" --tls-key "$WORK/C/tls/server.key"
+# 3) SAN 不覆盖 + strict → 拒绝启动；同一套证书在默认 warn 下应当启动（只告警）
+if [ "${SKIP_NARROW:-0}" != "1" ]; then
+  run_expect_fail "SAN 缺地址 + strict" "$WORK/3.log" "strict" \
+    "${BASE[@]}" --tls-cert "$WORK/C/tls/server.crt" --tls-key "$WORK/C/tls/server.key" --tls-check strict
+  run_expect_start "SAN 缺地址 + warn" "$WORK/3b.log" \
+    --tls-cert "$WORK/C/tls/server.crt" --tls-key "$WORK/C/tls/server.key"
+fi
 
 # 4) 带方括号的 IPv6 地址要被接受（横幅会打印 https://[::1]:端口，老师很容易照抄）
 run_expect_start "IPv6 方括号地址" "$WORK/4.log" \

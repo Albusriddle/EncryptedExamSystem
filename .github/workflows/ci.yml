@@ -390,6 +390,14 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y libxkbcommon-dev libwayland-dev
+      # v1.10.3：前端纯函数测试（monitor.js 的 roster_known / tls-only / 错误映射等）。
+      # 这些分支以前没有任何自动化，导致「名单未提供提示永不出现」「tls-only 在 HTTPS
+      # 下误禁用写操作」两个 P1 一直绿着上线。脚本由前端维护，未提交时这一步会红——
+      # 这正是要的：不允许前端逻辑无测试进发布。
+      - name: 前端单元测试
+        run: |
+          node --version
+          node scripts/test-frontend.mjs
       - name: 构建并冒烟
         run: |
           cargo build --release -p server -p builder -p client

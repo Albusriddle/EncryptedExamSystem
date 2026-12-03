@@ -50,7 +50,7 @@ EXAM_MASTER=$MASTER "$BUILDER" build \
 # 走 HTTPS（自签）：这条冒烟同时验证「自动生成证书 → 握手 → 登录/作答/交卷」。
 # --http-redirect-port 0：不占用 8080，冒烟不需要跳转端口。
 "$SERVER" --package "$WORK/pkg" --keyfile "$WORK/key.txt" \
-  --port "$PORT" --answers-dir "$WORK/answers" \
+  --bind 0.0.0.0 --port "$PORT" --answers-dir "$WORK/answers" \
   --tls auto --http-redirect-port 0 >"$WORK/server.log" 2>&1 &
 PID=$!
 
@@ -62,16 +62,41 @@ for _ in $(seq 1 80); do
 done
 # 这一行是 v1.4.3 新增的启动结论，缺失说明时间校验被绕过或日志被改坏。
 grep -q "时间校验：" "$WORK/server.log" || { cat "$WORK/server.log"; echo "启动日志缺少时间校验结论"; exit 1; }
+
+# v1.10.3 事故回归：横幅必须通告一个**学生能访问**的地址。
+# 事故根因是探测失败时静默回退 127.0.0.1，老师照着发给学生 → 学生连的是自己的机器。
+# 所以这里不再只用 127.0.0.1 自测，而是解析横幅、断言主机不是回环，并用该主机跑完整链路。
+BASE_URL=$($PY - "$WORK/server.log" <<'PYB'
+import re
+import sys
+
+text = open(sys.argv[1], encoding="utf-8", errors="replace").read()
+match = re.search(r"考试服务已启动：(\S+)", text)
+print(match.group(1).rstrip("/") if match else "")
+PYB
+)
+[ -n "$BASE_URL" ] || { cat "$WORK/server.log"; echo "启动日志里没有「考试服务已启动：<url>」"; exit 1; }
+BANNER_HOST=$($PY -c 'import sys, urllib.parse as u; print(u.urlparse(sys.argv[1]).hostname or "")' "$BASE_URL")
+case "$BANNER_HOST" in
+  ""|127.0.0.1|localhost|::1|"[::1]")
+    cat "$WORK/server.log"
+    echo "✗ 横幅通告地址是回环（${BANNER_HOST:-无}）：学生拿到的地址会连到自己的机器。"
+    echo "  这台机器没有非回环网卡时无法做本机冒烟；CI/教师机应当有。"
+    exit 1
+    ;;
+esac
+echo "通告地址：$BASE_URL（主机 $BANNER_HOST）"
+# 用通告主机（而不是 127.0.0.1）请求：本机访问自己的网卡地址即可，不需要第二台设备。
 # 前端资源要带 samples 渲染：题库字段 v1.9 起支持输入/输出示例，网页端必须能显示，
 # 否则同一份题库在桌面端/网页端表现不一致。
-curl -sS -k "https://127.0.0.1:$PORT/assets/app.js" -o "$WORK/app.js" \
+curl -sS -k "$BASE_URL/assets/app.js" -o "$WORK/app.js" \
   || { echo "拉取 app.js 失败"; exit 1; }
 grep -q "renderSamples" "$WORK/app.js" || { echo "app.js 缺少 renderSamples"; exit 1; }
 grep -q "qid.className = 'qid'" "$WORK/app.js" || { echo "app.js 缺少题号旁题库编号"; exit 1; }
 grep -q "displayId(item.id)" "$WORK/app.js" || { echo "app.js 未使用 displayId"; exit 1; }
 grep -q "doneTitle" "$WORK/app.js" || { echo "app.js 缺少终止/结束标题"; exit 1; }
 grep -q "pollServer" "$WORK/app.js" || { echo "app.js 缺少服务端状态轮询"; exit 1; }
-curl -sS -k "https://127.0.0.1:$PORT/assets/app.css" -o "$WORK/app.css" \
+curl -sS -k "$BASE_URL/assets/app.css" -o "$WORK/app.css" \
   || { echo "拉取 app.css 失败"; exit 1; }
 grep -q "sample-box" "$WORK/app.css" || { echo "app.css 缺少 sample-box 样式"; exit 1; }
 grep -q "\.qid" "$WORK/app.css" || { echo "app.css 缺少 .qid 样式"; exit 1; }
@@ -83,19 +108,19 @@ C="curl -sS -k -H Content-Type:application/json -H X-EES-CSRF:1"
 # curl 写后续字节触发 EPIPE，整条管道返回非 0。响应体目前很小不会触发，但一旦变大
 # 就会变成偶发红灯；仓库在 verify-embed.sh 里已经踩过并改成两段式。
 $C -c "$WORK/c.txt" -d '{"student_id":2021001,"pin":null}' \
-  "https://127.0.0.1:$PORT/api/login" -o "$WORK/login.json" \
+  "$BASE_URL/api/login" -o "$WORK/login.json" \
   || { cat "$WORK/server.log"; echo "登录请求本身失败（curl 非零退出，服务端日志见上）"; exit 1; }
 grep -q '"ok":true' "$WORK/login.json" \
   || { cat "$WORK/server.log"; echo "登录失败：$(cat "$WORK/login.json")"; exit 1; }
-$C -b "$WORK/c.txt" "https://127.0.0.1:$PORT/api/paper" -o "$WORK/paper.json" \
+$C -b "$WORK/c.txt" "$BASE_URL/api/paper" -o "$WORK/paper.json" \
   || { cat "$WORK/server.log"; echo "取卷请求本身失败（curl 非零退出）"; exit 1; }
 QID=$($PY -c "import json,sys;d=json.load(open('$WORK/paper.json',encoding='utf-8'));print(d['paper']['sections'][0]['items'][0]['id'])")
 $C -b "$WORK/c.txt" -X PUT -d "{\"qid\":\"$QID\",\"value\":\"B\"}" \
-  "https://127.0.0.1:$PORT/api/answer" -o "$WORK/answer.json" \
+  "$BASE_URL/api/answer" -o "$WORK/answer.json" \
   || { cat "$WORK/server.log"; echo "保存请求本身失败（curl 非零退出）"; exit 1; }
 grep -q '"ok":true' "$WORK/answer.json" \
   || { echo "保存答案失败：$(cat "$WORK/answer.json")"; exit 1; }
-$C -b "$WORK/c.txt" -X POST -d '{}' "https://127.0.0.1:$PORT/api/submit" -o "$WORK/submit.json" \
+$C -b "$WORK/c.txt" -X POST -d '{}' "$BASE_URL/api/submit" -o "$WORK/submit.json" \
   || { cat "$WORK/server.log"; echo "交卷请求本身失败（curl 非零退出）"; exit 1; }
 grep -q '"ok":true' "$WORK/submit.json" \
   || { echo "交卷失败：$(cat "$WORK/submit.json")"; exit 1; }
