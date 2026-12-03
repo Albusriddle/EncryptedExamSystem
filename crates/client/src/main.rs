@@ -38,9 +38,14 @@ struct Cli {
     /// 学号
     #[arg(long)]
     student: u64,
-    /// 从文件读取主密钥（64-hex）；master 不允许出现在命令行
+    /// 从文件读取主密钥（64-hex）；master 不允许出现在命令行。
+    /// 仅开发调试用——正常学生端不需要 master。
     #[arg(long)]
     master_file: Option<String>,
+    /// 教师开考时下发的 K_manifest 文件（64 位 hex；**不是 master**）。
+    /// 仅用于 `--no-embed-key` 打的包；不传时自动找包同目录的 `kmanifest.txt`。
+    #[arg(long)]
+    kmanifest_file: Option<String>,
     /// 自解压包路径（默认读自身）
     #[arg(long)]
     package: Option<String>,
@@ -114,6 +119,7 @@ fn main() -> Result<()> {
     let opts = UnlockOpts {
         package: cli.package.clone(),
         master_file: cli.master_file.clone(),
+        kmanifest_file: cli.kmanifest_file.clone(),
         session: cli.session,
         #[cfg(debug_assertions)]
         skip_time_gate: cli.skip_timegate,

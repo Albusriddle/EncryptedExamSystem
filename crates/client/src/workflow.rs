@@ -22,6 +22,11 @@ pub struct UnlockOpts {
     pub package: Option<String>,
     /// 从文件读取主密钥（master 本身不允许进命令行）。
     pub master_file: Option<String>,
+    /// 教师开考时下发的 **K_manifest** 文件路径（64 位 hex，不是 master）。
+    ///
+    /// 仅用于 `exam-builder --no-embed-key` 打的包：包内没有密钥，学生端
+    /// 需要教师现场下发的密钥才能解 header。默认嵌入路径不受影响。
+    pub kmanifest_file: Option<String>,
     /// 在门禁通过后进一步指定场次（**不能**绕过时间窗）。
     pub session: Option<u32>,
     /// 跳过时间门禁（仅 debug 构建有效，见 `main.rs` 的 cfg 处理）。
@@ -38,6 +43,9 @@ pub enum KeySource {
     Package,
     /// 编译期嵌入 client 二进制
     Binary,
+    /// 教师开考时下发的 K_manifest 文件（`--kmanifest-file` / `EXAM_KMANIFEST` /
+    /// 包同目录的 `kmanifest.txt`）。只用于 `--no-embed-key` 包。
+    KeyFile,
     /// 命令行/环境变量提供（开发调试）
     Master,
 }
@@ -47,6 +55,7 @@ impl KeySource {
         match self {
             KeySource::Package => "正式（密钥随包分发）",
             KeySource::Binary => "正式（密钥编译进程序）",
+            KeySource::KeyFile => "正式（教师下发的 K_manifest 文件）",
             KeySource::Master => "开发（密钥由命令行提供）",
         }
     }
@@ -118,7 +127,7 @@ pub fn unlock_with_pin(student_id: u64, pin: Option<&str>, opts: &UnlockOpts) ->
         .context("未找到内嵌 payload。请用 --package 指向 builder 生成的 exe")?;
 
     // 2. 解 header。密钥优先级见 resolve_manifest_key。
-    let (k_manifest, key_source) = resolve_manifest_key(payload, opts.master_file.clone())?;
+    let (k_manifest, key_source) = resolve_manifest_key(payload, opts)?;
     let (header, blob_area) = container::parse_header(payload, &k_manifest)
         .context("解析 header 失败（密钥不匹配？）")?;
     let salt = hex::decode(&header.salt).context("header.salt hex 解码")?;
@@ -339,82 +348,311 @@ pub fn option_label(j: usize) -> String {
     common::model::option_label(j)
 }
 
-/// 取解 header 用的 K_manifest。
+/// 同目录密钥文件名：教师开考时把 `kmanifest.txt` 与考试包放在一起，学生双击即可用。
 ///
-/// 优先级（**包内嵌优先**，这样学生双击就能用）：
-///
-/// 1. **payload 的密钥区**（v3 起默认写入）。教师打包时自动带上，
-///    学生不需要任何密钥文件，也不需要教师重新编译 client。
-/// 2. 编译期嵌入的 K_manifest（由 `EXAM_KEYFILE` 提供，见 build.rs）。
-///    保留给"想把密钥混进 binary 而非包内"的进阶用法。
-/// 3. `--master-file` / 环境变量 `EXAM_MASTER`（开发调试；master 不进入命令行）。
-///
-/// 注意第 3 条拿到的是 **master**，需派生一次 K_manifest；
-/// 前两条已经是 K_manifest 本身，**不能再派生**。
-pub fn resolve_manifest_key(
-    payload: &[u8],
-    master_file: Option<String>,
-) -> Result<([u8; 32], KeySource)> {
-    let from_package = container::embedded_k_manifest(payload)?;
+/// 只在「包内没有内嵌密钥、且没有显式来源」时才自动读取——默认嵌入路径完全不受影响。
+pub const KMANIFEST_FILE_NAME: &str = "kmanifest.txt";
 
-    let (k, source) = match from_package {
-        Some(k) => (k, KeySource::Package),
-        None => match keys::embedded_manifest_key() {
-            Some(k) => (k, KeySource::Binary),
-            None => {
-                // 回退到显式 master（开发模式）。
-                let given = read_master_arg(master_file.as_deref())?;
-                return Ok((container::manifest_key(&given), KeySource::Master));
-            }
-        },
-    };
-
-    // 若同时显式传了 master，校验一致性，避免"以为用了 A 实际用了 B"。
-    //
-    // **解析失败不能把正常包打死**：机房机器可能残留一个垃圾 `EXAM_MASTER`
-    // （上一位考生/老师设的），此时密钥已经由包内或编译期确定，master 只是用来
-    // 「核对」的。旧实现直接 `?` 上抛，学生看到「解析主密钥」失败、以为是包坏了。
-    if let Some(path) = master_file {
-        // 老师**明确**传了 `--master-file`：读不出来/解析不了就是意图失败，必须报错。
-        // 静默忽略会把「拿错包 / 拿错密钥」掩盖成一次成功解锁。
-        let given = read_master_arg(Some(path.as_str()))
-            .with_context(|| format!("--master-file 无法使用（{path}）"))?;
-        let derived = container::manifest_key(&given);
-        anyhow::ensure!(
-            derived == k,
-            "显式传入的 master 与包内嵌的密钥不匹配（可能拿错了包或密钥）"
+/// 解析 64 位 hex 的 **K_manifest**（不是 master，也不是 PIN 表）。
+///
+/// 错误只说明"哪里不对"，**绝不回显内容**：K_manifest 虽不是 master，但能解本场
+/// 题干与答题卡，不能进日志/错误信息。
+pub fn parse_kmanifest_hex(raw: &str) -> Result<[u8; 32]> {
+    let text = raw.trim();
+    if text.is_empty() {
+        anyhow::bail!(
+            "K_manifest 内容为空：kmanifest.txt 里应是 64 位十六进制\
+             （由 exam-builder --emit-keyfile 生成）"
         );
-    } else if std::env::var("EXAM_MASTER").is_ok() {
-        // 环境变量只作「核对」：机房机器可能残留上一位考生的垃圾值，解析失败降级为警告。
-        match read_master_arg(None) {
-            Ok(given) => {
-                let derived = container::manifest_key(&given);
-                anyhow::ensure!(
-                    derived == k,
-                    "环境变量 EXAM_MASTER 与包内嵌的密钥不匹配（可能拿错了包或密钥）"
-                );
-            }
-            Err(e) => {
-                eprintln!("⚠ 已忽略无法解析的 EXAM_MASTER（包内密钥可用，不影响本次解锁）：{e:#}")
-            }
+    }
+    if !text.bytes().all(|b| b.is_ascii_hexdigit()) {
+        anyhow::bail!(
+            "K_manifest 不是合法十六进制：应为 64 位 0-9/a-f（当前 {} 位）。\
+             如果这是 master，请改用 --master-file——本参数要的是 K_manifest",
+            text.len()
+        );
+    }
+    if text.len() != 64 {
+        anyhow::bail!(
+            "K_manifest 长度不对：应为 64 位十六进制（32 字节），实际 {} 位。\
+             请让监考用 exam-builder --emit-keyfile 重新导出",
+            text.len()
+        );
+    }
+    let bytes = hex::decode(text).context("K_manifest hex 解码失败")?;
+    let array: [u8; 32] = bytes
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("K_manifest 长度不是 32 字节"))?;
+    Ok(array)
+}
+
+/// 一个「外部 K_manifest 来源」：已解析的密钥 + 给人看的描述（文件路径/变量名）。
+///
+/// 描述会进错误信息（用于区分"哪个来源和哪个来源不一致"），但不含密钥内容。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyCandidate {
+    pub key: [u8; 32],
+    pub label: String,
+}
+
+/// 决定用哪把密钥所需的全部材料（纯数据，便于单测）。
+///
+/// `master` 是**已经派生好的 K_manifest**（`HKDF(master, "", "manifest")`），
+/// 不是 master 本身——解析 master 的 I/O 在调用方完成。
+#[derive(Debug, Default, Clone)]
+pub struct KeyMaterial {
+    /// 包内嵌的 K_manifest（默认路径）。
+    pub package: Option<[u8; 32]>,
+    /// `--kmanifest-file` 读出的值。
+    pub explicit: Option<KeyCandidate>,
+    /// `EXAM_KMANIFEST` 读出的值。
+    pub env: Option<KeyCandidate>,
+    /// 包同目录 `kmanifest.txt` 读出的值（仅包内无密钥且无显式来源时才会填）。
+    pub same_dir: Option<KeyCandidate>,
+    /// 编译期嵌入的 K_manifest（自定义构建）。
+    pub compiled: Option<[u8; 32]>,
+    /// 已派生好的 master 路径（开发调试），以及它的描述（用于一致性报错）。
+    pub master: Option<([u8; 32], &'static str)>,
+}
+
+/// 缺密钥时的可操作提示。
+///
+/// 文案是**学生可见**的：必须同时出现 `kmanifest.txt` 与 `--kmanifest-file`，
+/// 否则学生只会看到"缺密钥"却不知道下一步做什么。
+pub fn missing_key_hint() -> anyhow::Error {
+    anyhow::anyhow!(
+        "本考试包未内置密钥：请把监考下发的 kmanifest.txt 放到本程序同目录，\
+         或用 --kmanifest-file 指定（机房脚本可用环境变量 EXAM_KMANIFEST）。\n\
+         开发调试才用 --master-file / EXAM_MASTER 提供 master——不要把 master 分发给学生。"
+    )
+}
+
+fn ensure_same(a: [u8; 32], b: [u8; 32], msg: String) -> Result<()> {
+    anyhow::ensure!(a == b, "{msg}");
+    Ok(())
+}
+
+/// 纯函数：按优先级选定内置来源；返回 `None` 表示需要回退到 master。
+///
+/// 优先级（与 SPEC 一致）：
+/// 1. 包内嵌 key（默认；与显式/编译期来源同时存在时必须一致）；
+/// 2. `--kmanifest-file` → `EXAM_KMANIFEST` → 同目录 `kmanifest.txt`（多个来源必须一致）；
+/// 3. 编译期嵌入 key；
+/// 4. 交给调用方回退 master（开发调试）。
+pub fn resolve_from_material(m: &KeyMaterial) -> Result<([u8; 32], KeySource)> {
+    // 1) 包内嵌优先：学生双击即用。显式来源只做"一致性核对"（防止拿错包/密钥）。
+    if let Some(package) = m.package {
+        for cand in [m.explicit.as_ref(), m.env.as_ref()].into_iter().flatten() {
+            ensure_same(
+                cand.key,
+                package,
+                format!(
+                    "{} 与包内嵌的 K_manifest 不一致（可能拿错了包或密钥）；\
+                     若这是 master，请改用 --master-file",
+                    cand.label
+                ),
+            )?;
+        }
+        if let Some(compiled) = m.compiled {
+            ensure_same(
+                compiled,
+                package,
+                "编译期嵌入的 K_manifest 与包内嵌的不一致（可能是用另一场考试的 client 打开本包）"
+                    .into(),
+            )?;
+        }
+        if let Some((master_k, label)) = m.master {
+            ensure_same(
+                master_k,
+                package,
+                format!("{label} 与包内嵌的 K_manifest 不匹配（可能拿错了包或密钥）"),
+            )?;
+        }
+        return Ok((package, KeySource::Package));
+    }
+
+    // 2) 包内没有 key：按显式 → 环境变量 → 同目录 的顺序取第一个，其余必须一致。
+    let mut chosen: Option<KeyCandidate> = None;
+    for cand in [m.explicit.as_ref(), m.env.as_ref(), m.same_dir.as_ref()]
+        .into_iter()
+        .flatten()
+    {
+        match &chosen {
+            None => chosen = Some(cand.clone()),
+            Some(prev) => ensure_same(
+                cand.key,
+                prev.key,
+                format!(
+                    "K_manifest 来源不一致：{} 与 {} 内容不同；\
+                     请只保留一份正确的密钥（或删掉过期的 kmanifest.txt）",
+                    prev.label, cand.label
+                ),
+            )?,
         }
     }
-    Ok((k, source))
+    if let Some(cand) = chosen {
+        if let Some(compiled) = m.compiled {
+            ensure_same(
+                compiled,
+                cand.key,
+                format!(
+                    "编译期嵌入的 K_manifest 与 {} 不一致（可能拿错了包或密钥）",
+                    cand.label
+                ),
+            )?;
+        }
+        if let Some((master_k, label)) = m.master {
+            ensure_same(
+                master_k,
+                cand.key,
+                format!("{label} 与 {} 不匹配（可能拿错了包或密钥）", cand.label),
+            )?;
+        }
+        return Ok((cand.key, KeySource::KeyFile));
+    }
+
+    // 3) 编译期嵌入（自定义构建）。
+    if let Some(compiled) = m.compiled {
+        if let Some((master_k, label)) = m.master {
+            ensure_same(
+                master_k,
+                compiled,
+                format!("{label} 与编译期嵌入的 K_manifest 不匹配（可能拿错了包或密钥）"),
+            )?;
+        }
+        return Ok((compiled, KeySource::Binary));
+    }
+
+    // 4) master（开发调试）。
+    if let Some((master_k, _label)) = m.master {
+        return Ok((master_k, KeySource::Master));
+    }
+    Err(missing_key_hint())
+}
+
+/// 读 `--kmanifest-file` 指向的文件。
+fn read_kmanifest_file(path: &str) -> Result<KeyCandidate> {
+    let text = std::fs::read_to_string(path).with_context(|| {
+        format!(
+            "读取 K_manifest 文件失败：{path}\n\
+             请确认监考下发的文件路径正确、文件未被杀毒软件隔离"
+        )
+    })?;
+    let key =
+        parse_kmanifest_hex(&text).with_context(|| format!("K_manifest 文件不可用：{path}"))?;
+    Ok(KeyCandidate {
+        key,
+        label: format!("--kmanifest-file（{path}）"),
+    })
+}
+
+/// 读 `EXAM_KMANIFEST`。未设置返回 `None`；设为空串视为错误（不静默）。
+fn env_kmanifest() -> Result<Option<KeyCandidate>> {
+    match std::env::var("EXAM_KMANIFEST") {
+        Err(_) => Ok(None),
+        Ok(raw) if raw.trim().is_empty() => {
+            anyhow::bail!(
+                "环境变量 EXAM_KMANIFEST 为空：应为 64 位十六进制 K_manifest（不是 master）"
+            )
+        }
+        Ok(raw) => {
+            let key = parse_kmanifest_hex(&raw).context("环境变量 EXAM_KMANIFEST 格式不正确")?;
+            Ok(Some(KeyCandidate {
+                key,
+                label: "EXAM_KMANIFEST".into(),
+            }))
+        }
+    }
+}
+
+/// 考试包所在目录（用于同目录 `kmanifest.txt` 发现）。
+fn package_path(opts: &UnlockOpts) -> Result<std::path::PathBuf> {
+    match &opts.package {
+        Some(p) => Ok(std::path::PathBuf::from(p)),
+        None => crate::paths::executable_path().context("获取考试包路径"),
+    }
+}
+
+/// 同目录 `kmanifest.txt`（存在才读；读到坏文件必须报错，不能静默跳过）。
+fn same_dir_kmanifest(opts: &UnlockOpts) -> Result<Option<KeyCandidate>> {
+    let path = package_path(opts)?;
+    let dir = path.parent().unwrap_or_else(|| std::path::Path::new("."));
+    let candidate = dir.join(KMANIFEST_FILE_NAME);
+    if !candidate.is_file() {
+        return Ok(None);
+    }
+    let key = read_kmanifest_file(&candidate.to_string_lossy())
+        .with_context(|| "同目录 kmanifest.txt 不可用")?;
+    Ok(Some(KeyCandidate {
+        key: key.key,
+        label: format!("同目录 {}", candidate.display()),
+    }))
+}
+
+/// 取解 header 用的 K_manifest。
+///
+/// 优先级：包内嵌 →（`--kmanifest-file` / `EXAM_KMANIFEST` / 同目录 `kmanifest.txt`）
+/// → 编译期嵌入 → master（开发调试）。多个来源同时存在时必须一致。
+///
+/// 为什么默认仍是「包内嵌」：学生双击就能用，不需要任何密钥文件。
+/// `--no-embed-key` 包才走教师现场下发密钥这条路（本函数第二部分）。
+pub fn resolve_manifest_key(payload: &[u8], opts: &UnlockOpts) -> Result<([u8; 32], KeySource)> {
+    let package = container::embedded_k_manifest(payload)?;
+
+    // 只有显式给了参数/环境变量才读文件：默认路径不该碰磁盘上的其它文件。
+    let explicit = match opts.kmanifest_file.as_deref() {
+        Some(path) => Some(read_kmanifest_file(path)?),
+        None => None,
+    };
+    let env = env_kmanifest()?;
+    // 同目录发现：仅当包内没有 key、且用户没有给显式来源（SPEC 契约）。
+    let same_dir = if package.is_none() && explicit.is_none() && env.is_none() {
+        same_dir_kmanifest(opts)?
+    } else {
+        None
+    };
+
+    // master 只作开发调试/一致性核对；解析失败时按既有语义处理：
+    // 显式 --master-file 失败 → 硬错误（意图失败必须暴露）；
+    // 环境变量 EXAM_MASTER 失败 → 警告后忽略（机房可能残留上一位考生的垃圾值）。
+    let master: Option<([u8; 32], &'static str)> = if let Some(path) = opts.master_file.as_deref() {
+        let given = read_master_arg(Some(path))
+            .with_context(|| format!("--master-file 无法使用（{path}）"))?;
+        Some((container::manifest_key(&given), "显式传入的 master"))
+    } else if std::env::var("EXAM_MASTER").is_ok() {
+        match read_master_arg(None) {
+            Ok(given) => Some((container::manifest_key(&given), "环境变量 EXAM_MASTER")),
+            Err(e) => {
+                eprintln!("⚠ 已忽略无法解析的 EXAM_MASTER（不影响本次解锁）：{e:#}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    let material = KeyMaterial {
+        package,
+        explicit,
+        env,
+        same_dir,
+        compiled: keys::embedded_manifest_key(),
+        master,
+    };
+    resolve_from_material(&material)
 }
 
 /// 预判密钥来源（不需要真的解锁）。
 ///
-/// GUI 在启动时就要知道该不该显示"开发模式"横幅——
+/// GUI 在启动时就要知道该不该显示"开发模式"/"教师下发密钥"横幅——
 /// 等到学生输完学号再显示就太晚了。
 ///
+/// 这里只看"有没有来源"，不解析内容（解析留给真正解锁，错误更具体）；
 /// 任何读取失败都返回 [`KeySource::Master`]（最保守：提示学生可能缺密钥）。
 pub fn peek_key_source(opts: &UnlockOpts) -> KeySource {
-    let path = match &opts.package {
-        Some(p) => std::path::PathBuf::from(p),
-        None => match crate::paths::executable_path() {
-            Ok(p) => p,
-            Err(_) => return KeySource::Master,
-        },
+    let path = match package_path(opts) {
+        Ok(p) => p,
+        Err(_) => return KeySource::Master,
     };
     let Ok(bytes) = std::fs::read(&path) else {
         return KeySource::Master;
@@ -425,7 +663,15 @@ pub fn peek_key_source(opts: &UnlockOpts) -> KeySource {
     match container::embedded_k_manifest(payload) {
         Ok(Some(_)) => KeySource::Package,
         Ok(None) => {
-            if keys::is_embedded() {
+            let has_explicit = opts.kmanifest_file.is_some();
+            let has_env = std::env::var("EXAM_KMANIFEST").is_ok_and(|v| !v.trim().is_empty());
+            let has_same_dir = path
+                .parent()
+                .map(|dir| dir.join(KMANIFEST_FILE_NAME).is_file())
+                .unwrap_or(false);
+            if has_explicit || has_env || has_same_dir {
+                KeySource::KeyFile
+            } else if keys::is_embedded() {
                 KeySource::Binary
             } else {
                 KeySource::Master
@@ -509,5 +755,382 @@ mod tests {
         assert_eq!(option_label(25), "Z");
         assert_eq!(option_label(26), "27");
         assert_eq!(option_label(29), "30");
+    }
+
+    // ---------------------------------------------------------------- 密钥来源解析（B1）
+
+    fn kb(byte: u8) -> [u8; 32] {
+        [byte; 32]
+    }
+
+    fn cand(byte: u8, label: &str) -> KeyCandidate {
+        KeyCandidate {
+            key: kb(byte),
+            label: label.to_string(),
+        }
+    }
+
+    /// 造一个最小 payload：`EXAMPKG3 | version | header_len=0 | key_len | [key_area]`。
+    ///
+    /// `embedded_k_manifest()` 只解析到 key 区为止，不需要真的 header，足够测密钥来源。
+    fn fake_payload(with_key: Option<&[u8; 32]>) -> Vec<u8> {
+        let mut v = Vec::new();
+        v.extend_from_slice(b"EXAMPKG3");
+        v.extend_from_slice(&4u32.to_le_bytes());
+        v.extend_from_slice(&0u32.to_le_bytes()); // header_len
+        match with_key {
+            None => v.extend_from_slice(&0u32.to_le_bytes()),
+            Some(k) => {
+                let area = container::make_key_area(k);
+                v.extend_from_slice(&(area.len() as u32).to_le_bytes());
+                v.extend_from_slice(&area);
+            }
+        }
+        v
+    }
+
+    /// 在 `target/` 下建测试目录（AGENTS §3：不用系统临时目录）。
+    fn scratch(name: &str) -> std::path::PathBuf {
+        let dir = std::path::PathBuf::from("target")
+            .join("kmanifest-tests")
+            .join(name);
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// 把 payload 伪装成一个自解压包文件（尾部 `payload_len + EXAMTAIL`）。
+    fn write_package(dir: &std::path::Path, payload: &[u8]) -> std::path::PathBuf {
+        let mut bytes = payload.to_vec();
+        bytes.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+        bytes.extend_from_slice(b"EXAMTAIL");
+        let path = dir.join("StudentClient.exe");
+        std::fs::write(&path, bytes).unwrap();
+        path
+    }
+
+    fn hex_of(key: &[u8; 32]) -> String {
+        key.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    fn opts_for(path: &std::path::Path) -> UnlockOpts {
+        UnlockOpts {
+            package: Some(path.display().to_string()),
+            ..UnlockOpts::default()
+        }
+    }
+
+    // ---- 纯解析 ----
+
+    #[test]
+    fn kmanifest_hex_accepts_64_hex_with_whitespace() {
+        let text = format!("  \n{}\t\n ", "ab".repeat(32));
+        let k = parse_kmanifest_hex(&text).expect("64 位 hex 应可解析");
+        assert_eq!(k, kb(0xab));
+    }
+
+    #[test]
+    fn kmanifest_hex_rejects_empty_short_and_non_hex() {
+        let empty = parse_kmanifest_hex("   ").unwrap_err().to_string();
+        assert!(empty.contains("为空"), "空内容要说明原因：{empty}");
+
+        let short = parse_kmanifest_hex("abcd").unwrap_err().to_string();
+        assert!(short.contains("长度"), "长度不对要说清：{short}");
+
+        let non_hex = parse_kmanifest_hex(&"z".repeat(64))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            non_hex.contains("十六进制"),
+            "非 hex 要提示格式（并提示 master 用 --master-file）：{non_hex}"
+        );
+    }
+
+    // ---- 纯解析决策 ----
+
+    #[test]
+    fn package_key_wins_and_ignores_same_dir() {
+        let m = KeyMaterial {
+            package: Some(kb(1)),
+            same_dir: Some(cand(2, "同目录 kmanifest.txt")),
+            ..KeyMaterial::default()
+        };
+        let (k, src) = resolve_from_material(&m).expect("包内密钥应可用");
+        assert_eq!(k, kb(1));
+        assert_eq!(src, KeySource::Package, "包内嵌优先，同目录文件应被忽略");
+    }
+
+    #[test]
+    fn explicit_key_used_when_package_has_none() {
+        let m = KeyMaterial {
+            explicit: Some(cand(3, "--kmanifest-file（kmanifest.txt）")),
+            ..KeyMaterial::default()
+        };
+        let (k, src) = resolve_from_material(&m).unwrap();
+        assert_eq!(k, kb(3));
+        assert_eq!(src, KeySource::KeyFile);
+    }
+
+    #[test]
+    fn env_key_used_when_no_explicit() {
+        let m = KeyMaterial {
+            env: Some(cand(4, "EXAM_KMANIFEST")),
+            ..KeyMaterial::default()
+        };
+        let (k, src) = resolve_from_material(&m).unwrap();
+        assert_eq!(k, kb(4));
+        assert_eq!(src, KeySource::KeyFile);
+    }
+
+    #[test]
+    fn same_dir_key_used_last() {
+        let m = KeyMaterial {
+            same_dir: Some(cand(5, "同目录 kmanifest.txt")),
+            ..KeyMaterial::default()
+        };
+        let (k, src) = resolve_from_material(&m).unwrap();
+        assert_eq!(k, kb(5));
+        assert_eq!(src, KeySource::KeyFile);
+    }
+
+    #[test]
+    fn all_external_sources_agree_is_ok() {
+        let m = KeyMaterial {
+            explicit: Some(cand(6, "--kmanifest-file")),
+            env: Some(cand(6, "EXAM_KMANIFEST")),
+            same_dir: Some(cand(6, "同目录 kmanifest.txt")),
+            ..KeyMaterial::default()
+        };
+        assert_eq!(resolve_from_material(&m).unwrap().0, kb(6));
+    }
+
+    #[test]
+    fn conflicting_external_sources_are_rejected() {
+        let m = KeyMaterial {
+            explicit: Some(cand(6, "--kmanifest-file")),
+            env: Some(cand(7, "EXAM_KMANIFEST")),
+            ..KeyMaterial::default()
+        };
+        let err = resolve_from_material(&m).unwrap_err().to_string();
+        assert!(
+            err.contains("来源不一致"),
+            "多个来源不一致必须直接报错：{err}"
+        );
+    }
+
+    #[test]
+    fn explicit_key_must_match_package() {
+        let m = KeyMaterial {
+            package: Some(kb(1)),
+            explicit: Some(cand(2, "--kmanifest-file")),
+            ..KeyMaterial::default()
+        };
+        let err = resolve_from_material(&m).unwrap_err().to_string();
+        assert!(
+            err.contains("不一致") && err.contains("--kmanifest-file"),
+            "拿错密钥要指出是哪个来源：{err}"
+        );
+    }
+
+    #[test]
+    fn compiled_key_is_fallback() {
+        let m = KeyMaterial {
+            compiled: Some(kb(8)),
+            ..KeyMaterial::default()
+        };
+        let (k, src) = resolve_from_material(&m).unwrap();
+        assert_eq!(k, kb(8));
+        assert_eq!(src, KeySource::Binary);
+    }
+
+    #[test]
+    fn compiled_key_must_match_external_file() {
+        let m = KeyMaterial {
+            explicit: Some(cand(9, "--kmanifest-file")),
+            compiled: Some(kb(10)),
+            ..KeyMaterial::default()
+        };
+        let err = resolve_from_material(&m).unwrap_err().to_string();
+        assert!(err.contains("编译期"), "要说明是编译期密钥不一致：{err}");
+    }
+
+    #[test]
+    fn master_falls_back_last() {
+        let m = KeyMaterial {
+            master: Some((kb(11), "显式传入的 master")),
+            ..KeyMaterial::default()
+        };
+        let (k, src) = resolve_from_material(&m).unwrap();
+        assert_eq!(k, kb(11));
+        assert_eq!(src, KeySource::Master);
+    }
+
+    #[test]
+    fn master_must_match_package() {
+        let m = KeyMaterial {
+            package: Some(kb(1)),
+            master: Some((kb(2), "显式传入的 master")),
+            ..KeyMaterial::default()
+        };
+        let err = resolve_from_material(&m).unwrap_err().to_string();
+        assert!(err.contains("不匹配"), "master 拿错包要报清楚：{err}");
+    }
+
+    /// 全部缺失时的文案是学生可见的：必须同时给出 `kmanifest.txt` 与 `--kmanifest-file`。
+    #[test]
+    fn missing_all_sources_explains_what_to_do() {
+        let err = resolve_from_material(&KeyMaterial::default())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("kmanifest.txt"),
+            "缺 key 提示要含 kmanifest.txt：{err}"
+        );
+        assert!(
+            err.contains("--kmanifest-file"),
+            "缺 key 提示要含 --kmanifest-file：{err}"
+        );
+        assert!(
+            err.contains("未内置密钥"),
+            "要说清是「包内没有密钥」而不是笼统的缺 key：{err}"
+        );
+    }
+
+    // ---- I/O：文件与同目录发现 ----
+
+    #[test]
+    fn read_kmanifest_file_roundtrip_and_errors() {
+        let dir = scratch("read-file");
+        let path = dir.join("kmanifest.txt");
+        std::fs::write(&path, format!("{}\n", hex_of(&kb(0x3c)))).unwrap();
+        let got = read_kmanifest_file(path.to_str().unwrap()).expect("合法文件应可读");
+        assert_eq!(got.key, kb(0x3c));
+        assert!(got.label.contains("kmanifest.txt"), "描述要能定位来源");
+
+        std::fs::write(&path, "not-a-key").unwrap();
+        let err = read_kmanifest_file(path.to_str().unwrap())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("K_manifest"),
+            "坏文件要报 K_manifest 格式问题：{err}"
+        );
+
+        let missing = read_kmanifest_file(dir.join("nope.txt").to_str().unwrap())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            missing.contains("读取"),
+            "文件不存在要说读取失败：{missing}"
+        );
+    }
+
+    #[test]
+    fn same_dir_discovery_reads_file_next_to_package() {
+        let dir = scratch("same-dir");
+        let pkg = write_package(&dir, &fake_payload(None));
+        let kfile = dir.join(KMANIFEST_FILE_NAME);
+        std::fs::write(&kfile, hex_of(&kb(0x5e))).unwrap();
+
+        let got = same_dir_kmanifest(&opts_for(&pkg))
+            .expect("目录可读")
+            .expect("同目录 kmanifest.txt 应被发现");
+        assert_eq!(got.key, kb(0x5e));
+        assert!(
+            got.label.contains("同目录"),
+            "描述要说明来自同目录：{}",
+            got.label
+        );
+
+        std::fs::remove_file(&kfile).unwrap();
+        assert!(
+            same_dir_kmanifest(&opts_for(&pkg)).unwrap().is_none(),
+            "文件不在时不应报错，交给后续来源"
+        );
+
+        std::fs::write(&kfile, "broken").unwrap();
+        let err = same_dir_kmanifest(&opts_for(&pkg)).unwrap_err().to_string();
+        assert!(
+            err.contains("kmanifest") || err.contains("K_manifest"),
+            "同目录坏文件要报错（不能静默跳过）：{err}"
+        );
+    }
+
+    // ---- 包文件级：peek 与 resolve ----
+
+    #[test]
+    fn peek_prefers_package_key_even_if_file_exists() {
+        let dir = scratch("peek-package");
+        let pkg = write_package(&dir, &fake_payload(Some(&kb(0x11))));
+        std::fs::write(dir.join(KMANIFEST_FILE_NAME), hex_of(&kb(0x22))).unwrap();
+        assert_eq!(peek_key_source(&opts_for(&pkg)), KeySource::Package);
+    }
+
+    #[test]
+    fn peek_reports_key_file_when_package_has_no_key() {
+        let dir = scratch("peek-file");
+        let pkg = write_package(&dir, &fake_payload(None));
+        std::fs::write(dir.join(KMANIFEST_FILE_NAME), hex_of(&kb(0x33))).unwrap();
+        assert_eq!(peek_key_source(&opts_for(&pkg)), KeySource::KeyFile);
+    }
+
+    #[test]
+    fn peek_without_sources_is_binary_or_master() {
+        let dir = scratch("peek-none");
+        let pkg = write_package(&dir, &fake_payload(None));
+        let expected = if keys::is_embedded() {
+            KeySource::Binary
+        } else {
+            KeySource::Master
+        };
+        assert_eq!(peek_key_source(&opts_for(&pkg)), expected);
+    }
+
+    #[test]
+    fn resolve_uses_same_dir_file_when_package_lacks_key() {
+        let dir = scratch("resolve-same-dir");
+        let pkg = write_package(&dir, &fake_payload(None));
+        std::fs::write(dir.join(KMANIFEST_FILE_NAME), hex_of(&kb(0x44))).unwrap();
+        let payload = fake_payload(None);
+        let (k, src) = resolve_manifest_key(&payload, &opts_for(&pkg)).expect("应使用同目录密钥");
+        assert_eq!(k, kb(0x44));
+        assert_eq!(src, KeySource::KeyFile);
+    }
+
+    #[test]
+    fn resolve_uses_explicit_file_over_package_dir_file() {
+        let dir = scratch("resolve-explicit");
+        let pkg = write_package(&dir, &fake_payload(None));
+        std::fs::write(dir.join(KMANIFEST_FILE_NAME), hex_of(&kb(0x55))).unwrap();
+        let explicit = dir.join("teacher-kmanifest.txt");
+        std::fs::write(&explicit, hex_of(&kb(0x55))).unwrap();
+        let payload = fake_payload(None);
+        let mut opts = opts_for(&pkg);
+        opts.kmanifest_file = Some(explicit.display().to_string());
+        let (k, src) = resolve_manifest_key(&payload, &opts).expect("显式文件应与包同目录一致");
+        assert_eq!(k, kb(0x55));
+        assert_eq!(src, KeySource::KeyFile);
+
+        // 显式文件与包内密钥不一致 → 明确报错（防止拿错包）。
+        let pkg2 = write_package(
+            &scratch("resolve-explicit-2"),
+            &fake_payload(Some(&kb(0x66))),
+        );
+        let mut opts2 = opts_for(&pkg2);
+        opts2.kmanifest_file = Some(explicit.display().to_string());
+        let err = resolve_manifest_key(&fake_payload(Some(&kb(0x66))), &opts2)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("不一致"), "显式密钥与包内不一致要报错：{err}");
+    }
+
+    #[test]
+    fn resolve_prefers_package_key() {
+        let dir = scratch("resolve-package");
+        let pkg = write_package(&dir, &fake_payload(Some(&kb(0x77))));
+        let payload = fake_payload(Some(&kb(0x77)));
+        let (k, src) = resolve_manifest_key(&payload, &opts_for(&pkg)).unwrap();
+        assert_eq!(k, kb(0x77));
+        assert_eq!(src, KeySource::Package);
     }
 }

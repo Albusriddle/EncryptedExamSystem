@@ -564,6 +564,13 @@ impl eframe::App for ExamApp {
                             egui::Color32::from_rgb(200, 120, 0),
                             "开发模式（需要密钥文件）",
                         );
+                    } else if matches!(self.key_hint, KeySource::KeyFile) {
+                        // 教师现场下发 K_manifest 的模式：不是开发模式，但在考场里
+                        // 值得让监考一眼看到"密钥来自下发文件"，避免误判成包坏了。
+                        ui.colored_label(
+                            egui::Color32::from_rgb(120, 160, 90),
+                            "密钥：监考下发的 kmanifest.txt",
+                        );
                     }
                 });
             });
