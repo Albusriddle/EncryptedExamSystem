@@ -161,4 +161,11 @@ ls "$WORK/answers"/*.eea >/dev/null
 EXAM_MASTER=$MASTER "$BUILDER" verify-answer-sheet "$WORK"/answers/*.eea \
   --package "$WORK/pkg" >"$WORK/verify.log" 2>&1
 grep -q "结构 ✓" "$WORK/verify.log"
+# 服务端收据（v1.12.0）：封存时应写 receipts.jsonl；用 verify-receipts 做全量校验
+# （链完整 + 文件 sha256 一致 + 与包绑定一致）。这条 e2e 把「收据真的生成且可验」钉住。
+[ -f "$WORK/answers/receipts.jsonl" ] || { cat "$WORK/server.log"; echo "缺少 receipts.jsonl"; exit 1; }
+EXAM_MASTER=$MASTER "$BUILDER" verify-receipts --answers-dir "$WORK/answers" \
+  --package "$WORK/pkg" >"$WORK/receipts.log" 2>&1
+grep -q "结论：✓ 通过" "$WORK/receipts.log" || {
+  cat "$WORK/receipts.log"; echo "服务端收据校验失败"; exit 1; }
 echo "✓ 网页考试冒烟通过"
