@@ -13,8 +13,6 @@ from pathlib import Path
 import pytest
 from PySide6.QtWidgets import QApplication
 
-from app.core.webexam import access_url
-
 
 @pytest.fixture(scope="module")
 def qapp():
@@ -36,6 +34,10 @@ def _make_dialog(tmp_path: Path):
 def dialog(qapp, tmp_path):
     dlg = _make_dialog(tmp_path)
     yield dlg
+    # 用例可能把 `_ready` / `_process_started` 摆成「服务在跑」；teardown 的 close()
+    # 在那种状态下会弹模态确认框（offscreen 下没人点，pytest 直接挂死）。
+    dlg._ready = False
+    dlg._process_started = False
     dlg.close()
 
 
@@ -67,7 +69,8 @@ def test_url_appears_only_after_service_is_ready(dialog) -> None:
     assert "未启动" in dialog.lbl_url.text(), "端口还没绑定，不该显示地址"
 
     dialog._consume_output("考试服务已启动：https://192.168.1.5:8443/\n")
-    assert dialog.lbl_url.text() == access_url(dialog.spin_port.value())
+    # v1.10.3：地址以服务端横幅的**完整 URL** 为唯一权威（不再用本机探测值重算）。
+    assert dialog.lbl_url.text() == "https://192.168.1.5:8443/"
     assert dialog.lbl_url.text().startswith("https://")
 
 
@@ -167,6 +170,8 @@ def test_new_controls_are_laid_out_and_visible(dialog) -> None:
         (dialog.combo_time_check, "时间校验"),
         (dialog.spin_rate_limit, "同 IP 登录上限"),
     ):
+        dialog.form_scroll.ensureWidgetVisible(widget)
+        QApplication.processEvents()
         assert widget.isVisible(), f"{name} 控件不可见"
         assert widget.width() > 0 and widget.height() > 0, f"{name} 控件尺寸为 0"
         top_left = widget.mapTo(dialog, widget.rect().topLeft())
@@ -187,12 +192,15 @@ def test_ready_marker_matches_server_source() -> None:
     root = Path(__file__).resolve().parents[2]
     src = (root / "crates" / "server" / "src" / "main.rs").read_text(encoding="utf-8")
     # println! 可能被 rustfmt 折行，所以断言「格式串本身」而不是整行。
-    fmt = '"考试服务已启动：{scheme}://{}:{}/"'
+    fmt = '"考试服务已启动：{}://{}:{}/"'
     assert fmt in src, "服务端就绪标志行变了，管理端的就绪判断要同步"
     assert fmt.strip('"').startswith(READY_MARKER), "READY_MARKER 必须是格式串的前缀"
-    # GUI 传的两个参数必须仍是服务端的命令行参数（clap 由字段名生成 flag）。
+    # GUI 传的三个参数必须仍是服务端的命令行参数（clap 由字段名生成 flag）。
     assert "time_check: clock::TimeMode" in src
     assert "login_rate_limit: u32" in src
+    # v1.10.3：管理端手填的「学生访问地址」以 --advertise-host 下发（字段名即 flag）。
+    assert "advertise_host: Option<String>" in src
+    assert "学生访问地址" in src
 
 
 def test_empty_answers_dir_falls_back_to_package_dir(qapp, tmp_path) -> None:
@@ -281,7 +289,7 @@ def test_inputs_are_disabled_while_running(dialog, monkeypatch, tmp_path) -> Non
 
     import app.ui.web_exam_dialog as mod
 
-    monkeypatch.setattr(mod, "port_available", lambda _port: True)
+    monkeypatch.setattr(mod, "port_available", lambda *_args, **_kwargs: True)
     monkeypatch.setattr(QMessageBox, "warning", staticmethod(lambda *a, **k: None))
     server = tmp_path / "exam-server.exe"
     server.write_bytes(b"MZ")
@@ -354,7 +362,7 @@ def test_redirect_port_conflict_is_reported_not_blocking(dialog, monkeypatch, tm
     import app.ui.web_exam_dialog as mod
 
     main_port = dialog.spin_port.value()
-    monkeypatch.setattr(mod, "port_available", lambda port: port == main_port)
+    monkeypatch.setattr(mod, "port_available", lambda port, *_a, **_k: port == main_port)
     monkeypatch.setattr(QMessageBox, "warning", staticmethod(lambda *a, **k: None))
     server = tmp_path / "exam-server.exe"
     server.write_bytes(b"MZ")
@@ -523,6 +531,8 @@ def test_cert_area_fits_and_keeps_log_readable(dialog) -> None:
     dialog.show()
     QApplication.processEvents()
 
+    dialog.form_scroll.ensureWidgetVisible(dialog.cert_box)
+    QApplication.processEvents()
     assert dialog.cert_box.isVisible()
     rect = dialog.rect()
     top_left = dialog.cert_box.mapTo(dialog, dialog.cert_box.rect().topLeft())
@@ -609,8 +619,9 @@ def test_failed_start_reports_exit_code_instead_of_stopped(dialog) -> None:
     assert "启动失败" in dialog.lbl_url.text(), dialog.lbl_url.text()
     assert "1" in dialog.lbl_url.text()
 
-    # 正常停掉（曾经 ready 过）仍显示「已停止」，不要误报失败。
+    # 正常停掉（曾经 ready 过、退出码 0）才显示「已停止」，不要误报失败。
     dialog._ready = True
+    dialog.proc.exitCode = lambda: 0  # type: ignore[method-assign]
     dialog._on_finished()
     assert dialog.lbl_url.text() == "已停止"
 
@@ -688,9 +699,10 @@ def test_tab_build_passes_project_students_as_roster(qapp, monkeypatch) -> None:
     recorded: dict[str, object] = {}
 
     class _Recorder:
-        def __init__(self, parent, package, keyfile, roster=None):
+        def __init__(self, parent, package, keyfile, roster=None, roster_provider=None):
             recorded["package"] = package
             recorded["roster"] = roster
+            recorded["roster_provider"] = roster_provider
 
         def setModal(self, _flag):  # noqa: N802 - 模拟 Qt 接口
             pass
@@ -711,3 +723,346 @@ def test_tab_build_passes_project_students_as_roster(qapp, monkeypatch) -> None:
     # 顺序由对话框自己归一化（`_roster_ids = sorted(set(...))`，见
     # `test_roster_file_is_written_and_passed`），这里只验「项目学号确实传过去了」。
     assert sorted(recorded["roster"]) == [2021001, 2021003], recorded
+
+
+# ---------------------------------------------------------------------------
+# v1.10.3：地址通告（横幅为唯一权威 / 探测失败必须可观测 / 回环拦截）
+# ---------------------------------------------------------------------------
+
+
+def test_url_prefers_banner_host_over_local_detection(dialog, monkeypatch) -> None:
+    """地址以服务端横幅的完整 URL 为准，不用本机探测值重算。
+
+    为什么：GUI 与服务端各探测一次，网络在启动瞬间变化（或两套实现漂移）时，
+    「日志里的横幅」与「界面上的地址」会不一致——老师按哪个发都有风险。
+    """
+    import app.ui.web_exam_dialog as mod
+
+    monkeypatch.setattr(mod, "advertised_host", lambda *_a, **_k: "172.16.0.9")
+    dialog._consume_output("考试服务已启动：https://10.9.8.7:8443/\n")
+    assert dialog.lbl_url.text() == "https://10.9.8.7:8443/", dialog.lbl_url.text()
+
+
+def test_probe_failure_shows_actionable_warning(dialog, monkeypatch) -> None:
+    """探测失败（老版服务端横幅不含 URL）时：不编造回环地址，红字让老师手填。"""
+    import app.ui.web_exam_dialog as mod
+
+    monkeypatch.setattr(mod, "advertised_host", lambda *_a, **_k: None)
+    dialog._consume_output("考试服务已启动\n")
+    assert dialog._ready
+    assert "未能自动探测" in dialog.lbl_url.text(), dialog.lbl_url.text()
+    assert not dialog.lbl_url_warn.isHidden(), "必须有红字提示"
+    assert "ipconfig" in dialog.lbl_url_warn.text() or "手填" in dialog.lbl_url_warn.text()
+    assert not dialog.btn_copy.isEnabled(), "地址不确定时不该允许复制"
+
+
+def test_loopback_url_is_flagged_and_copy_needs_confirmation(dialog, monkeypatch) -> None:
+    """显示 127.0.0.1 时必须红字警告，复制要二次确认（别再把它发给全班）。"""
+    from PySide6.QtWidgets import QApplication, QMessageBox
+
+    dialog._consume_output("考试服务已启动：https://127.0.0.1:8443/\n")
+    assert not dialog.lbl_url_warn.isHidden(), "回环地址必须红字警告"
+    assert "学生无法访问" in dialog.lbl_url_warn.text(), dialog.lbl_url_warn.text()
+
+    asked: list[str] = []
+    monkeypatch.setattr(
+        QMessageBox,
+        "question",
+        staticmethod(lambda *a, **k: asked.append("q") or QMessageBox.StandardButton.No),
+    )
+    QApplication.clipboard().setText("untouched")
+    dialog._copy_url()
+    assert asked, "回环地址复制前必须确认"
+    assert QApplication.clipboard().text() == "untouched", "拒绝后不得写入剪贴板"
+
+    monkeypatch.setattr(
+        QMessageBox,
+        "question",
+        staticmethod(lambda *a, **k: QMessageBox.StandardButton.Yes),
+    )
+    dialog._copy_url()
+    assert QApplication.clipboard().text() == "https://127.0.0.1:8443/"
+
+
+def test_advertise_host_flows_into_argv(dialog) -> None:
+    """手填的「学生访问地址」作为 --advertise-host 下发；留空不下发。"""
+    assert "--advertise-host" not in dialog._command_args()
+    dialog.edit_advertise.setText("10.9.8.7")
+    args = dialog._command_args()
+    assert _arg(args, "--advertise-host") == "10.9.8.7"
+    dialog.edit_advertise.setText("   ")
+    assert "--advertise-host" not in dialog._command_args(), "空白不应下发"
+
+
+def test_stop_requires_confirmation_when_ready(dialog, monkeypatch) -> None:
+    """服务已就绪时点「停止」必须确认：误点会让全班断连。"""
+    from PySide6.QtWidgets import QMessageBox
+
+    dialog._ready = True
+    dialog._process_started = True
+    stopped: list[bool] = []
+    monkeypatch.setattr(dialog, "stop_server", lambda: stopped.append(True))
+    monkeypatch.setattr(
+        QMessageBox,
+        "question",
+        staticmethod(lambda *a, **k: QMessageBox.StandardButton.No),
+    )
+    dialog._on_stop_clicked()
+    assert not stopped, "用户拒绝后不得停止服务"
+
+    monkeypatch.setattr(
+        QMessageBox,
+        "question",
+        staticmethod(lambda *a, **k: QMessageBox.StandardButton.Yes),
+    )
+    dialog._on_stop_clicked()
+    assert stopped, "确认后应停止"
+
+
+def test_close_confirms_when_service_ready(dialog, monkeypatch) -> None:
+    """服务在跑时关窗 = 停服，必须确认；拒绝则忽略关闭事件。"""
+    from PySide6.QtGui import QCloseEvent
+    from PySide6.QtWidgets import QMessageBox
+
+    dialog._ready = True
+    dialog._process_started = True
+    monkeypatch.setattr(dialog, "stop_server", lambda: None)
+    monkeypatch.setattr(
+        QMessageBox,
+        "question",
+        staticmethod(lambda *a, **k: QMessageBox.StandardButton.No),
+    )
+    rejected = QCloseEvent()
+    dialog.closeEvent(rejected)
+    assert not rejected.isAccepted(), "拒绝后必须忽略关闭"
+
+    monkeypatch.setattr(
+        QMessageBox,
+        "question",
+        staticmethod(lambda *a, **k: QMessageBox.StandardButton.Yes),
+    )
+    accepted = QCloseEvent()
+    dialog.closeEvent(accepted)
+    assert accepted.isAccepted(), "确认后应接受关闭"
+
+
+def test_start_error_reports_reason(dialog, monkeypatch) -> None:
+    """`FailedToStart` 之类进程错误要把 errorString 与可操作建议写进日志。"""
+    from PySide6.QtCore import QProcess
+
+    monkeypatch.setattr(dialog.proc, "errorString", lambda: "The process failed to start.")
+    dialog._on_error(QProcess.ProcessError.FailedToStart)
+    log = dialog.log.toPlainText()
+    assert "The process failed to start." in log, log
+    assert "杀毒软件" in log or "重新解压" in log, log
+    assert "启动失败" in dialog.lbl_url.text()
+
+
+def test_crash_after_ready_is_reported_as_abnormal(dialog, monkeypatch) -> None:
+    """就绪后崩溃与「老师点停止」必须分开：前者是学生被动断连。"""
+    from PySide6.QtCore import QProcess
+
+    dialog._ready = True
+    dialog._process_started = True
+    monkeypatch.setattr(dialog.proc, "exitCode", lambda: 1)
+    monkeypatch.setattr(dialog.proc, "exitStatus", lambda: QProcess.ExitStatus.CrashExit)
+    dialog._on_finished()
+    assert "崩溃" in dialog.lbl_url.text(), dialog.lbl_url.text()
+
+
+def test_utf8_marker_split_across_byte_chunks(qapp, tmp_path) -> None:
+    """就绪标志被拆到两个数据块（切在一个汉字的 3 字节中间）也必须识别。"""
+    dlg = _make_dialog(tmp_path)
+    try:
+        payload = "考试服务已启动：https://10.9.8.7:8443/\n".encode()
+        # 「考」是 3 字节；切在它中间，模拟 Qt 按缓冲区边界投递。
+        cut = 1
+        chunks = [payload[:cut], payload[cut:]]
+        dlg.proc.readAllStandardOutput = lambda: chunks.pop(0) if chunks else b""
+        dlg._read_output()
+        assert not dlg._ready, "半个字符不该放行"
+        dlg._read_output()
+        assert dlg._ready, "跨块拼回来必须能识别就绪"
+        assert dlg.lbl_url.text() == "https://10.9.8.7:8443/"
+    finally:
+        dlg.close()
+
+
+def test_monitor_url_is_parsed_and_actions_enabled(dialog) -> None:
+    """监考页地址从横幅解析出来并给「打开 / 复制」按钮（之前只在日志里）。"""
+    from PySide6.QtWidgets import QApplication
+
+    dialog._consume_output(
+        "考试服务已启动：https://10.9.8.7:8443/\n监考页：https://10.9.8.7:8443/monitor?t=deadbeef\n"
+    )
+    assert "monitor?t=deadbeef" in dialog.lbl_monitor.text(), dialog.lbl_monitor.text()
+    assert dialog.btn_open_monitor.isEnabled()
+    assert dialog.btn_copy_monitor.isEnabled()
+    dialog._copy_monitor_url()
+    assert "monitor?t=deadbeef" in QApplication.clipboard().text()
+
+
+def test_roster_provider_refreshes_at_start(dialog) -> None:
+    """对话框可能开很久；启动时要按 provider 重新取名单（新加的学生不能漏）。"""
+    students = [2021001]
+    dialog._roster_provider = lambda: list(students)
+    dialog._refresh_roster_from_provider()
+    assert dialog._roster_ids == [2021001]
+    students.append(2021002)
+    dialog._refresh_roster_from_provider()
+    assert dialog._roster_ids == [2021001, 2021002]
+    dialog._roster_ids = [2021001, 2021002]
+    path = dialog._write_roster()
+    assert path is not None
+    lines = [ln for ln in path.read_text(encoding="utf-8").splitlines() if not ln.startswith("#")]
+    assert lines == ["2021001", "2021002"]
+
+
+def test_redetect_keeps_selected_bind(dialog, monkeypatch) -> None:
+    """点「重新检测」重建下拉时要保留老师当前选中的监听地址。"""
+    import app.ui.web_exam_dialog as mod
+
+    monkeypatch.setattr(
+        mod,
+        "bind_choices",
+        lambda: [("0.0.0.0", "全部网卡"), ("10.0.0.5", "仅 10.0.0.5"), ("127.0.0.1", "仅本机")],
+    )
+    monkeypatch.setattr(mod, "bind_warning", lambda: None)
+    dialog._rebuild_bind_choices()
+    values = [dialog.combo_bind.itemData(i) for i in range(dialog.combo_bind.count())]
+    dialog.combo_bind.setCurrentIndex(values.index("10.0.0.5"))
+    dialog._rebuild_bind_choices()
+    assert dialog._bind() == "10.0.0.5", "重建后不应回到默认值"
+
+
+def test_port_precheck_uses_selected_bind(dialog, monkeypatch, tmp_path) -> None:
+    """端口预检要用所选监听地址（旧实现恒查 0.0.0.0，与界面脱节）。"""
+    from PySide6.QtWidgets import QMessageBox
+
+    import app.ui.web_exam_dialog as mod
+
+    dialog.combo_bind.addItem("仅 10.0.0.5", "10.0.0.5")
+    dialog.combo_bind.setCurrentIndex(dialog.combo_bind.count() - 1)
+    recorded: list[tuple[int, str]] = []
+    monkeypatch.setattr(
+        mod, "port_available", lambda port, bind="0.0.0.0": recorded.append((port, bind)) or True
+    )
+    monkeypatch.setattr(QMessageBox, "warning", staticmethod(lambda *a, **k: None))
+    server = tmp_path / "exam-server.exe"
+    server.write_bytes(b"MZ")
+    monkeypatch.setattr(dialog, "_server_path", lambda: server)
+    started: list[tuple] = []
+    monkeypatch.setattr(dialog.proc, "start", lambda *a: started.append(a))
+
+    dialog.start_server()
+    assert started, "应尝试启动"
+    assert recorded[0] == (dialog.spin_port.value(), "10.0.0.5"), recorded
+
+
+def test_loopback_bind_requires_confirmation(dialog, monkeypatch, tmp_path) -> None:
+    """监听地址选「仅本机」时启动前必须确认（学生必然连不上）。"""
+    from PySide6.QtWidgets import QMessageBox
+
+    import app.ui.web_exam_dialog as mod
+
+    monkeypatch.setattr(mod, "port_available", lambda *_a, **_k: True)
+    monkeypatch.setattr(QMessageBox, "warning", staticmethod(lambda *a, **k: None))
+    server = tmp_path / "exam-server.exe"
+    server.write_bytes(b"MZ")
+    monkeypatch.setattr(dialog, "_server_path", lambda: server)
+    started: list[tuple] = []
+    monkeypatch.setattr(dialog.proc, "start", lambda *a: started.append(a))
+    values = [dialog.combo_bind.itemData(i) for i in range(dialog.combo_bind.count())]
+    dialog.combo_bind.setCurrentIndex(values.index("127.0.0.1"))
+
+    asked: list[str] = []
+    monkeypatch.setattr(
+        QMessageBox,
+        "question",
+        staticmethod(lambda *a, **k: asked.append(str(a[1])) or QMessageBox.StandardButton.No),
+    )
+    dialog.start_server()
+    assert asked, "选「仅本机」启动前必须确认"
+    assert not started, "拒绝后不得启动"
+
+    monkeypatch.setattr(
+        QMessageBox,
+        "question",
+        staticmethod(lambda *a, **k: QMessageBox.StandardButton.Yes),
+    )
+    dialog.start_server()
+    assert started, "确认后应启动"
+
+
+def test_clear_log(dialog) -> None:
+    dialog.log.appendPlainText("x")
+    dialog.log_clear()
+    assert dialog.log.toPlainText() == ""
+
+
+def test_open_web_exam_reuses_visible_dialog(qapp, monkeypatch) -> None:
+    """重复点「网页考试…」不能开第二个窗口（第二个只会报端口被占用）。"""
+    from app.core.state import ProjectState
+    from app.ui.tab_build import BuildTab
+
+    created: list[str] = []
+    raised: list[bool] = []
+
+    class _Recorder:
+        def __init__(self, parent, package, keyfile, roster=None, roster_provider=None):
+            created.append("new")
+
+        def setModal(self, _flag):  # noqa: N802
+            pass
+
+        def show(self):
+            pass
+
+        def isVisible(self):  # noqa: N802
+            return True
+
+        def raise_(self):  # noqa: N802
+            raised.append(True)
+
+        def activateWindow(self):  # noqa: N802
+            pass
+
+    monkeypatch.setattr("app.ui.web_exam_dialog.WebExamDialog", _Recorder)
+    tab = BuildTab(ProjectState())
+    try:
+        tab.open_web_exam()
+        tab.open_web_exam()
+    finally:
+        tab.deleteLater()
+    assert created == ["new"], "第二次点击应复用已有对话框，而不是新建"
+    assert raised, "复用时必须把窗口提到前面"
+
+
+def test_main_window_confirms_when_web_exam_running(qapp, tmp_path, monkeypatch) -> None:
+    """网页考试服务在跑时，主窗口「退出 / 切工程」必须先确认。"""
+    from PySide6.QtWidgets import QMessageBox
+
+    from app.ui.main_window import MainWindow
+
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "localappdata"))
+    win = MainWindow()
+    try:
+        fake = type("_Fake", (), {"is_running": lambda self: True})()
+        win.build_tab.running_web_exam = lambda: fake  # type: ignore[method-assign]
+        asked: list[str] = []
+        monkeypatch.setattr(
+            QMessageBox,
+            "question",
+            staticmethod(lambda *a, **k: asked.append(str(a[1])) or QMessageBox.StandardButton.No),
+        )
+        assert win._confirm_discard() is False, "服务在跑时拒绝确认必须中止操作"
+        assert asked and "网页考试" in asked[0], asked
+
+        monkeypatch.setattr(
+            QMessageBox,
+            "question",
+            staticmethod(lambda *a, **k: QMessageBox.StandardButton.Yes),
+        )
+        assert win._confirm_discard() is True
+    finally:
+        win.deleteLater()

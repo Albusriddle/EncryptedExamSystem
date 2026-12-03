@@ -408,6 +408,9 @@ class BuildTab(QWidget):
         #: 取消时进程退出码同样是 1，只看退出码会弹「打包失败」，
         #: 教师会以为程序坏了。
         self._cancelled = False
+        #: 网页考试对话框（非模态，最多一个）。只覆盖引用、不重复开窗：
+        #: 开两个窗口时第二个点「启动」只会报「端口被占用」，老师会误以为是别的程序占了端口。
+        self._web_dialog = None
         self._build_ui()
         self.refresh_preview()
 
@@ -641,12 +644,32 @@ class BuildTab(QWidget):
     def open_web_exam(self) -> None:
         from app.ui.web_exam_dialog import WebExamDialog
 
+        existing = getattr(self, "_web_dialog", None)
+        if existing is not None and existing.isVisible():
+            # 已经在开：把它提到前面，而不是再开一个（第二个会报「端口被占用」）。
+            existing.raise_()
+            existing.activateWindow()
+            return
         pkg = self.edit_out.text().strip()
         key = self.edit_keyfile.text().strip()
-        dlg = WebExamDialog(self, pkg, key, roster=list(self.state.students))
+        dlg = WebExamDialog(
+            self,
+            pkg,
+            key,
+            roster=list(self.state.students),
+            # 启动时重新取一次：对话框可能开了很久，老师期间在 [学生] 页加了人。
+            roster_provider=lambda: list(self.state.students),
+        )
         dlg.setModal(False)
         dlg.show()
         self._web_dialog = dlg
+
+    def running_web_exam(self):
+        """正在运行的网页考试对话框；没有就返回 None（供主窗口拦「退出/切工程」）。"""
+        dlg = getattr(self, "_web_dialog", None)
+        if dlg is not None and dlg.is_running():
+            return dlg
+        return None
 
     def _pick_file(self, target: QLineEdit, title: str, save: bool = False) -> None:
         if save:
@@ -1126,6 +1149,14 @@ class BuildTab(QWidget):
 
     def shutdown(self) -> None:
         """Tab 销毁/窗口关闭前停止子进程，避免 QThread 析构崩溃。"""
+        # 网页考试服务也是本 Tab 的子进程：主窗口切工程/退出时若不显式停掉，
+        # QProcess 会随 Tab 析构被销毁——服务在老师不知情的情况下中断。
+        # 确认由主窗口负责（它知道有没有正在进行的考试），这里只做确定性收尾。
+        web_dialog = getattr(self, "_web_dialog", None)
+        if web_dialog is not None:
+            web_dialog.shutdown()
+            web_dialog.close()
+            self._web_dialog = None
         keygen = getattr(self, "_keygen", None)
         if keygen is not None and keygen.isRunning():
             keygen.cancel()

@@ -130,13 +130,17 @@ def test_bind_choices_are_sane() -> None:
     assert all(label for _value, label in choices), "每项都要有人能读的标签"
 
 
-def test_advertised_host_follows_bind() -> None:
-    from app.core.webexam import advertised_host, local_ip
+def test_advertised_host_follows_bind(monkeypatch) -> None:
+    import app.core.webexam as webexam
 
-    assert advertised_host("0.0.0.0") == local_ip(), "通配地址要换成局域网 IP"
-    assert advertised_host("::") == local_ip()
-    assert advertised_host("127.0.0.1") == "127.0.0.1", "绑回环就显示回环"
-    assert advertised_host("192.168.1.5") == "192.168.1.5"
+    monkeypatch.setattr(webexam, "local_ipv4_candidates", lambda: ["192.168.1.5", "10.0.0.2"])
+    assert webexam.advertised_host("0.0.0.0") == "192.168.1.5", "通配地址要换成局域网 IP"
+    assert webexam.advertised_host("::") == "192.168.1.5"
+    assert webexam.advertised_host("127.0.0.1") == "127.0.0.1", "绑回环就显示回环"
+    assert webexam.advertised_host("192.168.1.7") == "192.168.1.7"
+    # 老师手填的「学生访问地址」优先级最高（探测失败时唯一的自救入口）。
+    assert webexam.advertised_host("0.0.0.0", "10.9.8.7") == "10.9.8.7"
+    assert webexam.advertised_host("127.0.0.1", "10.9.8.7") == "10.9.8.7"
 
 
 def test_access_url_uses_given_ip() -> None:
@@ -452,3 +456,99 @@ def test_web_command_carries_roster_only_when_given(tmp_path: Path) -> None:
     roster = tmp_path / "roster.txt"
     cmd = web_command(**base, roster=roster)
     assert cmd[cmd.index("--roster") + 1] == str(roster)
+
+
+# ---------------------------------------------------------------------------
+# v1.10.3：局域网地址探测失败必须显式暴露（现场事故的根因回归）
+# ---------------------------------------------------------------------------
+
+
+def test_probe_failure_never_falls_back_to_loopback(monkeypatch) -> None:
+    """探测失败必须返回 None / 空候选，**不能**再静默回退 127.0.0.1。
+
+    现场事故：隔离考场无默认网关 → `detect_lan_ipv4` 失败 → 旧实现返回 127.0.0.1，
+    界面/横幅/SAN 全继承它，老师发给学生，学生打开的是自己的回环。
+    """
+    import app.core.webexam as webexam
+
+    monkeypatch.setattr(webexam, "detect_lan_ipv4", lambda: None)
+    monkeypatch.setattr(
+        webexam.socket, "getaddrinfo", lambda *a, **k: (_ for _ in ()).throw(OSError())
+    )
+
+    assert webexam.local_ipv4_candidates() == []
+    assert webexam.advertised_host("0.0.0.0") is None, "无法确定时不得编造回环地址"
+    warning = webexam.bind_warning()
+    assert warning and "未能自动探测" in warning and "ipconfig" in warning
+    values = [v for v, _label in webexam.bind_choices()]
+    assert values == ["0.0.0.0", "127.0.0.1"], f"探测失败时不该有假的局域网项：{values}"
+
+
+def test_candidates_are_deduped_and_filter_loopback(monkeypatch) -> None:
+    """候选要枚举多个网卡、去掉回环、去重（多网卡教师机才选得到正确网卡）。"""
+    import app.core.webexam as webexam
+
+    monkeypatch.setattr(webexam, "detect_lan_ipv4", lambda: "10.0.0.5")
+    monkeypatch.setattr(
+        webexam.socket,
+        "getaddrinfo",
+        lambda *a, **k: [
+            (0, 0, 0, "", ("10.0.0.5", 0)),
+            (0, 0, 0, "", ("127.0.0.1", 0)),
+            (0, 0, 0, "", ("10.0.0.6", 0)),
+        ],
+    )
+    assert webexam.local_ipv4_candidates() == ["10.0.0.5", "10.0.0.6"]
+    labels = dict(webexam.bind_choices())
+    assert labels["10.0.0.6"].startswith("仅 10.0.0.6")
+
+
+def test_access_url_brackets_ipv6() -> None:
+    from app.core.webexam import access_url
+
+    assert access_url(8443, "::1") == "https://[::1]:8443/"
+    assert access_url(8443, "[fe80::1]", tls=False) == "http://[fe80::1]:8443/"
+    assert access_url(8443, None) == "", "地址未确定时返回空串，由界面提示"
+
+
+def test_port_available_uses_the_selected_bind() -> None:
+    """端口预检必须按所选监听地址做（旧实现恒查 0.0.0.0，与界面脱节）。"""
+    import socket
+
+    from app.core.webexam import port_available
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as busy:
+        busy.bind(("127.0.0.1", 0))
+        busy.listen(1)
+        port = busy.getsockname()[1]
+        assert port_available(port, "127.0.0.1") is False, "该地址上已被占用"
+    assert port_available(0, "bogus") is False, "非法监听地址应返回 False 而不是抛异常"
+
+
+def test_validate_inputs_checks_advertise_host(tmp_path: Path) -> None:
+    from app.core.webexam import validate_inputs
+
+    pkg = tmp_path / "pkg.exe"
+    key = tmp_path / "key.txt"
+    pkg.write_bytes(b"MZ")
+    key.write_text("00" * 32, encoding="utf-8")
+
+    for good in ("192.168.1.5", "exam.school.local", "[fe80::1]", None, ""):
+        assert validate_inputs(pkg, key, 8443, advertise_host=good) is None, good
+    for bad in ("-bad", "a b", "192.168.1.999", "http://x"):
+        msg = validate_inputs(pkg, key, 8443, advertise_host=bad)
+        assert msg is not None and "学生访问地址" in msg, bad
+
+
+def test_web_command_carries_advertise_host_only_when_given(tmp_path: Path) -> None:
+    common = dict(
+        server=Path("exam-server.exe"),
+        package=tmp_path / "pkg.exe",
+        keyfile=tmp_path / "key.txt",
+        port=8443,
+        answers_dir=tmp_path / "answers",
+    )
+    assert "--advertise-host" not in web_command(**common)
+    cmd = web_command(**common, advertise_host="10.9.8.7")
+    assert cmd[cmd.index("--advertise-host") + 1] == "10.9.8.7"
+    assert "--advertise-host" not in web_command(**common, advertise_host="  "), "空白不下发"

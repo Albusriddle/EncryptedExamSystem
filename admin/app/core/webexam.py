@@ -148,6 +148,38 @@ def _check_pem_file(path: Path, what: str, kinds: tuple[str, ...]) -> str | None
     return f"这个文件不像 PEM {want}：{path}（缺 -----BEGIN {begin}----- 行，选错文件了？）"
 
 
+# 域名标签：字母/数字开头结尾，中间可带 `-`，最长 63（RFC 1035）。
+_RE_DOMAIN_LABEL = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$")
+
+
+def is_valid_advertise_host(text: str) -> bool:
+    """「学生访问地址」是否合法：IPv4 / IPv6（可带方括号）/ 域名。
+
+    拒绝空白与 `-` 开头：空格会让服务端参数被截断，`-` 开头会被 clap 当成 flag。
+    """
+    value = text.strip()
+    if not value:
+        return False
+    if value.startswith("[") and value.endswith("]"):
+        value = value[1:-1]
+    if not value or any(ch.isspace() for ch in value):
+        return False
+    try:
+        ipaddress.ip_address(value)
+        return True
+    except ValueError:
+        pass
+    if len(value) > 253 or value.startswith("-"):
+        return False
+    if value.replace(".", "").isdigit():
+        # 全数字 + 点：老师想写的肯定是 IPv4，解析失败就是错的。
+        # 不能再当域名放行（否则 192.168.1.999 会被当成合法域名传给服务端）。
+        return False
+    return all(
+        label and len(label) <= 63 and _RE_DOMAIN_LABEL.match(label) for label in value.split(".")
+    )
+
+
 def web_command(
     *,
     server: Path,
@@ -165,6 +197,7 @@ def web_command(
     tls_ca: Path | None = None,
     tls_check: str | None = None,
     roster: Path | None = None,
+    advertise_host: str | None = None,
 ) -> list[str]:
     """拼出 `exam-server` 的 argv。
 
@@ -179,6 +212,10 @@ def web_command(
 
     `roster`（v1.8.0）指向「每行一个学号」的名单文件，供监考页显示「谁还没进来」；
     不给时监考页只显示已经登录的人（服务端从考试包里读不到名单——session header 是匿名的）。
+
+    `advertise_host`（v1.10.3）是「学生访问地址」：服务端用它生成启动横幅里的
+    `考试服务已启动：<scheme>://<host>:<port>/` 与证书 SAN。留空时服务端自己探测；
+    隔离考场探测不到时由老师手填，避免界面把 127.0.0.1 发给学生。
 
     顺序跟 `crates/server/README.md` 的参数表一致：`--tls` 及其四个证书参数之后、
     `--http-redirect-port` 之前。
@@ -204,6 +241,10 @@ def web_command(
         "--tls",
         tls,
     ]
+    # 学生访问地址：只在老师手填时下发。空串不下发——老版 exam-server 不认这个参数，
+    # 而「界面看起来一切正常、实际服务端起不来」是最难查的错配。
+    if advertise_host is not None and advertise_host.strip():
+        argv += ["--advertise-host", advertise_host.strip()]
     # 只加真正给了的：None 表示「用自签」，此时一个证书参数都不该出现——否则
     # 老版 exam-server 会以「未知参数」退出，而界面看起来一切正常。
     if tls_cert is not None:
@@ -242,6 +283,7 @@ def validate_inputs(
     tls_key: Path | None = None,
     tls_ca: Path | None = None,
     tls_check: str | None = None,
+    advertise_host: str | None = None,
 ) -> str | None:
     """返回错误文案；None 表示可以启动。
 
@@ -257,6 +299,12 @@ def validate_inputs(
         ipaddress.ip_address(bind)
     except ValueError:
         return f"监听地址必须是 IP（例如 0.0.0.0 或 192.168.1.5），实际 {bind!r}"
+    if advertise_host is not None and advertise_host.strip():
+        if not is_valid_advertise_host(advertise_host):
+            return (
+                "「学生访问地址」只能填 IPv4 / IPv6（IPv6 可带方括号）或合法域名，"
+                f"例如 192.168.1.5 或 exam.school.local；实际 {advertise_host!r}"
+            )
     if time_check not in TIME_CHECK_MODES:
         return f"时间校验必须是 {' / '.join(TIME_CHECK_MODES)} 之一（实际 {time_check!r}）"
     if tls not in ("auto", "off"):
@@ -305,16 +353,85 @@ def validate_inputs(
     return None
 
 
+def _is_loopback_ipv4(text: str) -> bool:
+    """`text` 是否回环 / 通配（这两类地址都不能当「学生访问地址」）。"""
+    try:
+        addr = ipaddress.ip_address(text)
+    except ValueError:
+        return False
+    return addr.is_loopback or addr.is_unspecified
+
+
+def detect_lan_ipv4() -> str | None:
+    """探测教师机的局域网 IPv4；**探测不到返回 None，绝不回退 127.0.0.1**。
+
+    为什么不能再回退：v1.10.2 的现场事故——隔离考场教师机没有默认网关，
+    `UDP connect 8.8.8.8` 失败后被静默吞成 127.0.0.1，界面地址、启动横幅、证书 SAN
+    全部继承这个假地址；老师照此通知学生，学生打开的是**自己的**回环，全班「无法访问」。
+    失败必须显式暴露（`bind_warning()` + 对话框红字），由老师手填或用 `--advertise-host`。
+
+    为什么用 UDP connect：它只做**路由查找**、不发包，所以「有默认网关但没外网」的机房
+    仍能探测成功；只有「连默认路由都没有」的纯隔离网才会失败——那正是需要告警的场景。
+    """
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(("8.8.8.8", 80))
+            candidate = s.getsockname()[0]
+    except OSError:
+        return None
+    if _is_loopback_ipv4(candidate):
+        return None
+    return candidate
+
+
+def local_ipv4_candidates() -> list[str]:
+    """本机所有非回环 IPv4（去重，探测到的排最前）。
+
+    为什么枚举而不是只给一个：多网卡教师机（机房 LAN + 校园网 + VPN + Docker/WSL）
+    上「默认路由那块网卡」不一定是学生要连的那块；只给一个地址时，老师即使知道
+    正确 IP 也无法在界面里选中它（v1.10.2 复核实测：本机 8 个 IPv4，界面只显示 1 个）。
+
+    主机名解析（`getaddrinfo`）不依赖默认路由，是探测失败时仅剩的自动候选来源；
+    两者都拿不到时返回空列表，由调用方给出「请手填」的提示。
+    """
+    candidates: list[str] = []
+    detected = detect_lan_ipv4()
+    if detected is not None:
+        candidates.append(detected)
+    try:
+        infos = socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET)
+    except OSError:
+        infos = []
+    for info in infos:
+        ip = str(info[4][0])
+        if ip in candidates or _is_loopback_ipv4(ip):
+            continue
+        candidates.append(ip)
+    return candidates
+
+
+def bind_warning() -> str | None:
+    """「监听地址」旁的告警；None 表示正常。
+
+    探测失败时**不能静默少一项**：v1.10.2 事故里下拉只剩「全部网卡 / 仅本机」，
+    老师很可能据此主动选「仅本机」→ 服务真绑回环 → 谁连不上。这里把原因与下一步写出来。
+    """
+    if local_ipv4_candidates():
+        return None
+    return (
+        "未能自动探测局域网地址（可能没有默认网关或网卡未连接）。"
+        "请用 ipconfig（Linux: ip -4 addr）查本机 IPv4，填到「学生访问地址」里。"
+    )
+
+
 def bind_choices() -> list[tuple[str, str]]:
     """「监听地址」下拉框的可选项：(值, 给人看的标签)。
 
-    默认 `0.0.0.0`（所有网卡）；如果能探测到本机局域网地址，额外提供「只绑这个地址」
-    ——多网卡教师机（机房 LAN + 校园网）上只绑 LAN，外网侧根本连不上。
-    `127.0.0.1` 留给教师自己在本机调试。
+    默认 `0.0.0.0`（所有网卡）；本机**每一个**非回环 IPv4 都单独给一项——多网卡教师机
+    （机房 LAN + 校园网）上只绑 LAN，外网侧根本连不上。`127.0.0.1` 留给本机调试。
     """
     choices: list[tuple[str, str]] = [(DEFAULT_BIND, "全部网卡（0.0.0.0，默认）")]
-    ip = local_ip()
-    if ip != "127.0.0.1":
+    for ip in local_ipv4_candidates():
         choices.append((ip, f"仅 {ip}（本机局域网地址）"))
     choices.append(("127.0.0.1", "仅本机（127.0.0.1，自己调试用）"))
     return choices
@@ -330,40 +447,57 @@ def is_ready(output: str) -> bool:
     return READY_MARKER in output
 
 
-def port_available(port: int) -> bool:
-    """检查端口能否绑定（避免启动后才发现被占用）。"""
+def port_available(port: int, bind: str = DEFAULT_BIND) -> bool:
+    """检查端口能否在**所选监听地址**上绑定（避免启动后才发现被占用）。
+
+    为什么带 `bind`：以前恒查 `0.0.0.0`，与下拉所选地址不一致——选具体网卡时可能
+    「预检通过、启动失败」，而错误文案又只说「端口被占用」（v1.10.2 复核）。
+    """
     try:
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-            s.bind(("0.0.0.0", port))
+        addr = ipaddress.ip_address(bind)
+    except ValueError:
+        return False
+    family = socket.AF_INET6 if addr.version == 6 else socket.AF_INET
+    try:
+        with socket.socket(family, socket.SOCK_STREAM) as s:
+            s.bind((bind, port))
         return True
     except OSError:
         return False
 
 
-def local_ip() -> str:
-    """教师机在局域网里的地址（用于展示访问 URL）。"""
-    try:
-        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
-            s.connect(("8.8.8.8", 80))
-            return s.getsockname()[0]
-    except OSError:
-        return "127.0.0.1"
+def advertised_host(bind: str, override: str | None = None) -> str | None:
+    """告诉学生该访问哪个主机名；**None 表示「无法确定」，调用方必须告警**。
 
-
-def advertised_host(bind: str) -> str:
-    """告诉学生该访问哪个主机名。
-
-    绑 `0.0.0.0` / `::`（所有网卡）时用本机局域网地址；绑了具体地址（只绑 LAN、
-    或只绑 127.0.0.1 调试）就直接用它——否则绑回环还会显示一个学生连不上的地址。
-    与服务端启动横幅 `bind_host()` 保持同一口径。
+    优先级（与 v1.10.3 起的服务端 `--advertise-host` 契约一致）：
+    1. 老师手填的「学生访问地址」——探测失败时唯一的自救入口；
+    2. 绑了具体地址（只绑 LAN / 仅本机调试）→ 原样返回；
+    3. 绑通配 → 探测到的候选第一个；**探测不到返回 None**（不再回退 127.0.0.1）。
     """
-    return local_ip() if bind in ("0.0.0.0", "::", "[::]") else bind
+    if override is not None and override.strip():
+        return override.strip()
+    if bind in ("0.0.0.0", "::", "[::]"):
+        candidates = local_ipv4_candidates()
+        return candidates[0] if candidates else None
+    return bind
+
+
+def url_host(host: str) -> str:
+    """URL 里的主机部分：IPv6 必须加方括号，否则 `https://::1:8443/` 是非法 URL。"""
+    text = host.strip().strip("[]")
+    try:
+        addr = ipaddress.ip_address(text)
+    except ValueError:
+        return text
+    return f"[{text}]" if addr.version == 6 else text
 
 
 def access_url(port: int, ip: str | None = None, tls: bool = True) -> str:
-    """学生该打开的地址。v1.5.0 起默认 https（自签证书）。
+    """学生该打开的地址。`ip` 为 None 说明「地址未确定」——返回空串，由调用方提示。
 
     `tls=False` 只在老师显式用 `--tls off` 排障时用——那时地址要显示成 http。
     """
+    if not ip:
+        return ""
     scheme = "https" if tls else "http"
-    return f"{scheme}://{ip or local_ip()}:{port}/"
+    return f"{scheme}://{url_host(ip)}:{port}/"

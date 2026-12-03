@@ -635,7 +635,29 @@ class MainWindow(QMainWindow):
         """窗口标题统一由 branding 生成——改名时不需要满仓库找字符串。"""
         return f"{branding().product} · 管理端"
 
+    def _confirm_web_exam_running(self) -> bool:
+        """网页考试服务仍在跑时，退出/切工程要二次确认。
+
+        对话框是非模态的：老师完全可能把它缩到后面去，然后直接关主窗口或切工程。
+        旧实现在 `_reload_tabs()` 里连 Tab 一起销毁 QProcess——服务静默中断，
+        学生那边只是「突然打不开」，老师却以为一切正常。
+        """
+        build = getattr(self, "build_tab", None)
+        dialog = build.running_web_exam() if build is not None else None
+        if dialog is None:
+            return True
+        answer = QMessageBox.question(
+            self,
+            "网页考试服务正在运行",
+            "网页考试服务仍在运行。继续操作会**停止服务**，学生将立即断连。\n\n继续吗？",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        return answer == QMessageBox.StandardButton.Yes
+
     def _confirm_discard(self) -> bool:
+        if not self._confirm_web_exam_running():
+            return False
         if not self._dirty:
             return True
         ret = QMessageBox.question(
