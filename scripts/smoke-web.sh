@@ -3,7 +3,18 @@
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
-BIN="$ROOT/target/release"
+# 与 smoke-tls-cert / smoke-monitor 同口径：CI 的 release-preflight job 用
+# `--target x86_64-unknown-linux-gnu` 构建，产物在 target/<triple>/release，
+# 只认 target/release 会让门禁在 CI 上误报「缺少 exam-builder」。
+if [ -z "${BIN:-}" ]; then
+  for cand in "$ROOT/target/release" "$ROOT"/target/*/release; do
+    if [ -x "$cand/exam-server" ] || [ -x "$cand/exam-server.exe" ]; then
+      BIN=$cand
+      break
+    fi
+  done
+fi
+BIN=${BIN:-$ROOT/target/release}
 EXE=""
 [ -f "$BIN/exam-server.exe" ] && EXE=".exe"
 BUILDER="$BIN/exam-builder$EXE"; CLIENT="$BIN/exam-client$EXE"; SERVER="$BIN/exam-server$EXE"
