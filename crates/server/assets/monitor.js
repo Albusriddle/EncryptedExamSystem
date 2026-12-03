@@ -114,9 +114,17 @@
   // 计数区的七格。没给 `--roster` 时服务端只知道「包里有几个人」，不知道「是谁」，
   // 表格只能列出已登录的人——这时把「名单 / 未登录」两格标成「未提供」，别让监考
   // 把「名单 30 / 未登录 27」当成「27 人没来」。
-  function countItems(counts) {
+  //
+  // `rosterKnown` 由 `render` 从 stats **顶层**传进来（服务端契约：`stats.roster_known`）。
+  // 原来读的是 `counts.roster_known`——那个字段从来不存在，于是 `undefined !== false`
+  // 永远走「名单已知」分支，提示与横幅从来没出现过（真服务复现过）。
+  // 兼容旧服务端：没显式传时退回读 counts 里的同名字段；都缺省则视为「名单已知」。
+  function countItems(counts, rosterKnown) {
     const c = counts || {};
-    if (c.roster_known === false) {
+    const known = rosterKnown === undefined
+      ? c.roster_known !== false
+      : rosterKnown !== false;
+    if (!known) {
       return [
         ['名单未提供', '—', ''],
         ['已登录', c.logged_in, 'emphasis'],
@@ -139,12 +147,47 @@
   }
 
   // 把底层网络错误翻成老师能看懂的一句话（浏览器的 `Failed to fetch` 对现场毫无帮助）。
+  // 「本机断网」与「连不上服务器」必须分开：前者让学生查自己的网，后者让老师查服务端/地址。
   function netErrText(err) {
     const msg = String((err && err.message) || '');
     if (err && (err.name === 'TimeoutError' || err.name === 'AbortError')) return '请求超时';
-    if (!navigator.onLine) return '网络不可用';
-    if (/Failed to fetch|NetworkError|Load failed|network/i.test(msg)) return '网络不可用';
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) return '本机网络不可用';
+    if (/Failed to fetch|NetworkError|Load failed|network/i.test(msg)) return '无法连接服务器';
     return msg || '未知错误';
+  }
+
+  // 写操作可用性：**只认服务端契约 `stats.writes_allowed`**。
+  // 原来按 `stats.write_mode === 'tls-only'` 猜，但 tls-only 在 HTTPS 下服务端是允许写的
+  // （`writes_allowed = tls.is_some()`），页面却把所有按钮禁用 —— 老师收不了卷、终止不了人，
+  // tooltip 还错误地写着「当前为明文」。字段缺失时按「允许」处理，兼容旧服务端。
+  function writesAllowed(stats) {
+    return !stats || stats.writes_allowed !== false;
+  }
+
+  const WRITE_BLOCKED_HINT = '服务端已禁用写操作（明文或 tls-only 模式）';
+
+  // 单行三个按钮的可用性（纯函数，便于单测；DOM 只负责把它翻译成 attr/disabled）。
+  function opsAvailability(st, allowed, busyNow) {
+    const writeBlocked = !allowed;
+    if (st.state === 'blocked') {
+      return { unblock: !writeBlocked && !busyNow, writeBlocked };
+    }
+    if (st.state === 'not_logged_in') {
+      return { collect: false, block: false, writeBlocked };
+    }
+    return {
+      collect: !writeBlocked && !busyNow && st.state !== 'submitted',
+      block: !writeBlocked && !busyNow,
+      writeBlocked,
+    };
+  }
+
+  // 「批量收卷」按钮状态（纯函数）：禁用原因要能一句话说清，别让老师对着灰按钮猜。
+  function collectAllState(counts, allowed, busyNow) {
+    if (!allowed) return { disabled: true, title: WRITE_BLOCKED_HINT };
+    if (busyNow) return { disabled: true, title: '正在执行上一个操作，请稍候' };
+    if (pendingCount(counts) === 0) return { disabled: true, title: '没有未交卷的学生' };
+    return { disabled: false, title: '把尚未交卷的学生立刻封存（只含已保存的作答）' };
   }
 
   // ---------------------------------------------------------------- 令牌
@@ -293,10 +336,10 @@
   }
 
   // ---------------------------------------------------------------- 渲染
-  function renderCounts(counts) {
+  function renderCounts(counts, rosterKnown) {
     const box = $('counts');
     while (box.firstChild) box.removeChild(box.firstChild);
-    for (const [label, num, cls] of countItems(counts)) {
+    for (const [label, num, cls] of countItems(counts, rosterKnown)) {
       const cell = document.createElement('div');
       cell.className = 'cell' + (cls ? ' ' + cls : '');
       const n = document.createElement('div');
@@ -330,17 +373,21 @@
     return b;
   }
 
-  function rebuildOps(cell, st, tlsOnly) {
+  function rebuildOps(cell, st, allowed) {
     while (cell.firstChild) cell.removeChild(cell.firstChild);
-    const writeBlocked = tlsOnly
-      ? '当前为明文，写操作已被服务端禁用（--monitor-write-mode）'
-      : '';
+    const avail = opsAvailability(st, allowed, busy);
 
     if (st.state === 'blocked') {
       cell.appendChild(
-        opButton('解除', 'unblock', '恢复该生的登录资格（已封存的答题卡不变）', tlsOnly || busy, () => {
-          unblockOne(st);
-        }),
+        opButton(
+          '解除',
+          'unblock',
+          avail.writeBlocked ? WRITE_BLOCKED_HINT : '恢复该生的登录资格（已封存的答题卡不变）',
+          !avail.unblock,
+          () => {
+            unblockOne(st);
+          },
+        ),
       );
     } else if (st.state === 'not_logged_in') {
       // 未登录的人没有卡可封：按钮保持「不可点」，但点击时告诉老师原因（而不是静默）。
@@ -356,12 +403,12 @@
         opButton(
           '收卷',
           'secondary',
-          tlsOnly
-            ? writeBlocked
+          avail.writeBlocked
+            ? WRITE_BLOCKED_HINT
             : canCollect
               ? '立即封存该生的答题卡（只含已保存的作答）'
               : '该生已交卷，无需重复收卷',
-          tlsOnly || busy || !canCollect,
+          !avail.collect,
           () => {
             collectOne(st);
           },
@@ -371,8 +418,10 @@
         opButton(
           '终止',
           'danger',
-          tlsOnly ? writeBlocked : '封存并禁止该生重新登录（可在之后解除；封存不可撤销）',
-          tlsOnly || busy,
+          avail.writeBlocked
+            ? WRITE_BLOCKED_HINT
+            : '封存并禁止该生重新登录（可在之后解除；封存不可撤销）',
+          !avail.block,
           () => {
             blockOne(st);
           },
@@ -381,7 +430,7 @@
     }
   }
 
-  function buildRow(st, tlsOnly) {
+  function buildRow(st, allowed) {
     const tr = document.createElement('tr');
     tr.dataset.id = String(st.id);
 
@@ -406,11 +455,11 @@
     tr.appendChild(opsCell);
 
     const row = { tr, badge, stateCell, answered, seen, login, opsCell, opsKey: null };
-    updateRow(row, st, tlsOnly);
+    updateRow(row, st, allowed);
     return row;
   }
 
-  function updateRow(row, st, tlsOnly) {
+  function updateRow(row, st, allowed) {
     row.tr.className = 'row-' + st.state;
     row.badge.className = 'state state-' + st.state;
     row.badge.textContent = stateText(st.state);
@@ -421,9 +470,9 @@
     row.login.textContent = notLogged ? '—' : fmtClock(st.logged_in_at);
     // 操作列只在「会影响按钮可用性」的东西变化时重建：否则每 15 s 重建一批按钮，
     // 会把正在按 Tab 切换焦点的老师打断。
-    const opsKey = st.state + '|' + (tlsOnly ? 1 : 0) + '|' + (busy ? 1 : 0);
+    const opsKey = st.state + '|' + (allowed ? 1 : 0) + '|' + (busy ? 1 : 0);
     if (row.opsKey !== opsKey) {
-      rebuildOps(row.opsCell, st, tlsOnly);
+      rebuildOps(row.opsCell, st, allowed);
       row.opsKey = opsKey;
     }
   }
@@ -459,7 +508,7 @@
     const tbody = $('rows');
     const list = (stats.students || []).slice().sort((a, b) => a.id - b.id);
     $('empty').classList.toggle('hidden', list.length > 0);
-    const tlsOnly = stats.write_mode === 'tls-only';
+    const allowed = writesAllowed(stats);
     const focus = captureFocus();
 
     const alive = new Set();
@@ -469,10 +518,10 @@
       alive.add(st.id);
       let row = rowsById.get(st.id);
       if (!row) {
-        row = buildRow(st, tlsOnly);
+        row = buildRow(st, allowed);
         rowsById.set(st.id, row);
       } else {
-        updateRow(row, st, tlsOnly);
+        updateRow(row, st, allowed);
       }
       if (cursor === row.tr) {
         cursor = cursor.nextSibling;
@@ -501,22 +550,20 @@
   function render(stats) {
     $('session').textContent = stats.session_now ? '场次 #' + stats.session_now : '';
     const counts = stats.counts || {};
-    renderCounts(counts);
+    // 契约在**顶层**：`stats.roster_known`。传错了就会「计数说 30 人、表格 3 行」。
+    const rosterKnown = stats.roster_known !== false;
+    renderCounts(counts, rosterKnown);
     // 没给 --roster：表格只能列出已登录的人，顶上给一句解释（否则「名单 30 / 未登录 27」
     // 与表格 3 行对不上，监考会以为 27 人没来）。
-    $('rosterHint').classList.toggle('hidden', counts.roster_known !== false);
+    $('rosterHint').classList.toggle('hidden', rosterKnown);
     renderRows(stats);
 
-    const tlsOnly = stats.write_mode === 'tls-only';
-    const pending = pendingCount(counts);
+    const allowed = writesAllowed(stats);
     const btn = $('collectAllBtn');
     btn.textContent = batchBtnText(counts);
-    btn.disabled = busy || pending === 0 || tlsOnly;
-    btn.title = tlsOnly
-      ? '当前为明文，写操作已被服务端禁用（--monitor-write-mode）'
-      : pending === 0
-        ? '没有未交卷的学生'
-        : '把尚未交卷的学生立刻封存（只含已保存的作答）';
+    const state = collectAllState(counts, allowed, busy);
+    btn.disabled = state.disabled;
+    btn.title = state.title;
 
     $('plaintextWarn').classList.toggle('hidden', !stats.plaintext_warning);
     updateClock();
@@ -730,6 +777,10 @@
       // 一边显示「批量收卷（未交卷 0 人）」和空表，反而让人以为已经连上了。
       $('tokenMissing').classList.remove('hidden');
       for (const id of ['counts', 'actions', 'tableWrap']) $(id).classList.add('hidden');
+      // 没有令牌时「立即刷新」只会静默失败（原来点了没反应，老师以为页面卡死）。
+      const refreshBtn = $('refreshBtn');
+      refreshBtn.disabled = true;
+      refreshBtn.title = '缺少监考令牌，无法刷新：请从启动横幅重新复制完整地址';
       return;
     }
 
@@ -756,6 +807,9 @@
       remainText,
       countItems,
       netErrText,
+      writesAllowed,
+      opsAvailability,
+      collectAllState,
     };
   }
 

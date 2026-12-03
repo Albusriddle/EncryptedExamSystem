@@ -17,9 +17,12 @@
 </noscript>
 <!-- 断线/令牌失效横幅：常驻最外层，任何状态下都看得见 -->
 <div id="net" class="banner alert hidden" role="alert"><span id="netText"></span></div>
-<!-- 明文告警：由服务端 stats.plaintext_warning 决定显隐（默认藏） -->
+<!-- 明文告警：由服务端 stats.plaintext_warning 决定显隐（默认藏）。
+     默认 --monitor-write-mode allow 下明文**允许**写操作，所以这里不能写「请用 HTTPS」
+     让老师以为已被禁止；要说清「可被嗅探」并给出真正能禁写的开关。 -->
 <div id="plaintextWarn" class="banner danger hidden" role="alert">
-  ⚠ 当前是明文 HTTP：监考令牌可被同网段嗅探。收卷/终止操作请在 HTTPS 下使用。
+  ⚠ 当前是明文 HTTP：收卷/终止请求可被同网段嗅探。建议改用 HTTPS；
+  若必须禁用明文下的写操作，用 <code>--monitor-write-mode tls-only</code>。
 </div>
 
 <header class="bar">
@@ -38,7 +41,8 @@
     管理端「网页考试…」会自动生成。
   </p>
 
-  <section id="counts" class="counts" aria-label="总体进度"></section>
+  <!-- aria-live：15 s 轮询会改这些数字，读屏老师需要被告知「有变化」，而不是自己去查 -->
+  <section id="counts" class="counts" aria-label="总体进度" aria-live="polite"></section>
 
   <section id="actions" class="actions">
     <button id="collectAllBtn" class="danger" disabled

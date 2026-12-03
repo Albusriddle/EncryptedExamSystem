@@ -21,21 +21,52 @@ function toast(text) { const t = $('toast'); t.textContent = text; t.classList.a
 function fmt(sec) { if (sec <= 0) return '已结束'; const h = Math.floor(sec/3600), m = Math.floor(sec%3600/60), s = sec%60; return `${h? h+'时':''}${m}分${s}秒`; }
 function serverNow() { return Math.floor(Date.now()/1000 + serverOffset); }
 
+// 统一把底层网络错误翻成人话：浏览器原文 `Failed to fetch` 对学生/监考都没有信息量。
+// 「本机断网」与「连不上服务器」分开——前者让学生查自己的网，后者要举手找监考。
+const NETWORK_ERR_TEXT = new Set(['无法连接服务器', '请求超时', '本机网络不可用']);
+function netErrText(e) {
+  const msg = String((e && e.message) || '');
+  if (e && (e.name === 'TimeoutError' || e.name === 'AbortError')) return '请求超时';
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) return '本机网络不可用';
+  if (/Failed to fetch|NetworkError|Load failed|network/i.test(msg)) return '无法连接服务器';
+  return msg || '未知错误';
+}
+
+// 8 秒超时：网络黑洞/半开连接时 fetch 会挂几十秒，界面看起来「点了没反应」。
+// 老浏览器没有 `AbortSignal.timeout` 就不带 signal（退回原行为，不报错）。
+const API_TIMEOUT_MS = 8000;
+function timeoutSignal(ms) {
+  try {
+    if (typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function') return AbortSignal.timeout(ms);
+  } catch (_) { /* 不支持就不带超时 */ }
+  return undefined;
+}
+
 async function api(path, opts = {}) {
-  const res = await fetch(path, { credentials: 'same-origin', headers: { 'Content-Type': 'application/json', 'X-EES-CSRF': '1' }, ...opts });
+  const init = { credentials: 'same-origin', headers: { 'Content-Type': 'application/json', 'X-EES-CSRF': '1' }, ...opts };
+  if (!init.signal) { const sig = timeoutSignal(API_TIMEOUT_MS); if (sig) init.signal = sig; }
+  const res = await fetch(path, init);
   const data = await res.json().catch(() => ({}));
   if (!res.ok) { const e = new Error(data.error || ('HTTP ' + res.status)); e.status = res.status; throw e; }
   return data;
 }
 
 // ---------------------------------------------------------------- 断线感知
+// 交卷失败后横幅必须「常驻到重试成功」：原来失败只弹 2 秒 toast，学生不知道到底交上没交上，
+// 这是考场里最容易引发恐慌与重复操作的一步。
+let submitFailMsg = '';
+function showSubmitRetry(on) { $('submitRetryBtn').classList.toggle('hidden', !on); }
 function setNet(text) {
   const bar = $('net');
-  // 只改文本节点：直接写 bar.textContent 会把常驻的「重新登录」按钮一起抹掉，
+  // 交卷失败的原因没解决前，别被「保存成功」之类的 setNet('') 顺手抹掉横幅。
+  const next = text || submitFailMsg || '';
+  // 只改文本节点：直接写 bar.textContent 会把常驻的「重新登录/重试交卷」按钮一起抹掉，
   // 学生就失去了恢复入口（网络抖动一次就触发）。
-  $('netText').textContent = text || '';
-  bar.classList.toggle('show', !!text);
-  if (!text) $('reloginBtn').classList.add('hidden');
+  $('netText').textContent = next;
+  bar.classList.toggle('show', !!next);
+  // 底部横幅会盖住最后一行内容与 toast：给 body 让位（CSS 里 .has-net）。
+  document.body.classList.toggle('has-net', !!next);
+  if (!next) $('reloginBtn').classList.add('hidden');
 }
 window.addEventListener('online', () => { setNet(''); toast('网络已恢复'); retrySaveSoon(); });
 window.addEventListener('offline', () => setNet('网络已断开：作答暂存在本页，恢复后会自动保存。请不要关闭页面。'));
@@ -49,7 +80,11 @@ function needRelogin() {
   // 文案不能含糊成「答案都不会丢」。
   const lost = dirty.size;
   dirty.clear();
+  // 会话已失效时「重试交卷」没有意义：清掉失败记忆，避免横幅文案被它串台。
+  submitFailMsg = '';
+  showSubmitRetry(false);
   $('net').classList.add('show');
+  document.body.classList.add('has-net');
   $('netText').textContent = lost
     ? `登录已失效（教师机重启或会话过期）：已保存的答案不会丢；有 ${lost} 题还没同步，需要重新作答。`
     : '登录已失效（教师机重启或会话过期）：已保存的答案不会丢，请重新登录。';
@@ -59,14 +94,29 @@ function needRelogin() {
 // ---------------------------------------------------------------- 登录
 async function login() {
   $('loginMsg').textContent = '';
+  const btn = $('loginBtn');
+  const raw = $('sid').value.trim();
   try {
-    const student_id = Number($('sid').value.trim());
-    if (!student_id) throw new Error('请输入学号');
+    if (!raw) throw new Error('请输入学号');
+    const student_id = Number(raw);
+    // 全角数字 `Number('２０２１')` 是 NaN：只说「请输入学号」学生不知道错在哪。
+    if (!Number.isInteger(student_id) || student_id <= 0) {
+      throw new Error('学号应为数字，例如 2021001（全角数字请切半角）');
+    }
     const pin = $('pin').value.trim();
+    // 请求期间禁用：连点会发两次登录请求，第二次可能撞上服务端限速。
+    btn.disabled = true;
+    btn.textContent = '登录中…';
     await api('/api/login', { method: 'POST', body: JSON.stringify({ student_id, pin: pin || null }) });
     apply(await api('/api/paper'));
     $('login').classList.add('hidden');
-  } catch (e) { $('loginMsg').textContent = e.message; }
+  } catch (e) {
+    // 服务端校验错误（学号/PIN/时间窗）用原文；网络类错误翻成中文可行动提示。
+    $('loginMsg').textContent = e.status ? e.message : netErrText(e);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = '登录';
+  }
 }
 
 // 把 /api/paper 的结果落到界面上（登录、刷新、刚交卷都走这里）。
@@ -207,7 +257,9 @@ function render() {
   // CodeMirror 实例，长场次里会一直吃内存。
   editors.forEach(cm => { try { cm.toTextArea(); } catch (_) { /* 已经不在 DOM 里就算了 */ } });
   editors.clear();
-  const box = $('questions'); box.innerHTML = '';
+  // 不往 DOM 里塞 HTML 字符串（哪怕只是置空）：CSP 与「不拼 HTML」的规矩统一成一种写法，
+  // 也免得下次有人顺手往这里拼字符串。
+  const box = $('questions'); while (box.firstChild) box.removeChild(box.firstChild);
   let n = 0;
   for (const sec of paper.sections) {
     const h = document.createElement('h2'); h.textContent = sec.title; h.style.fontSize = '16px'; h.style.margin = '18px 0 6px'; box.appendChild(h);
@@ -373,7 +425,7 @@ async function doSaveDirty() {
   } catch (e) {
     // 失败就把这些题放回队列并退避重试；网络断时不要刷屏。
     items.forEach(q => dirty.add(q));
-    $('saveState').textContent = '保存失败：' + e.message;
+    $('saveState').textContent = '保存失败：' + netErrText(e);
     if (e.status === 401) { needRelogin(); return false; }
     if (e.status === 409) {
       // 服务端已到点自动收卷：这一批答案不会再被接受，直接切「已交卷」页并说明原因。
@@ -391,7 +443,7 @@ async function doSaveDirty() {
       return false;
     }
     // 服务端挂了与断网对学生的观感一样：必须显式告诉他「答案还在，正在重试」。
-    setNet('保存失败（' + e.message + '）：作答暂存在本页，正在自动重试；请不要关闭页面。');
+    setNet('保存失败（' + netErrText(e) + '）：作答暂存在本页，正在自动重试；请不要关闭页面。');
     retrySaveSoon();
     return false;
   }
@@ -436,9 +488,12 @@ function updateClock() {
   }
 }
 
+// 连续失败次数：偶发一次抖动不该打断学生，连续 2 次（约 30 s）才提示。
+let pollFails = 0;
 async function pollServer() {
   try {
     const t = await api('/api/time');
+    pollFails = 0;
     serverOffset = (t.server_time || serverNow()) - Math.floor(Date.now()/1000);
     if (t.end_unix) endUnix = t.end_unix;
     // 服务端字段缺失时保持现状（不要因为 undefined 就误判）。
@@ -461,7 +516,11 @@ async function pollServer() {
   } catch (e) {
     // 轮询失败不回退本地计时：断线时学生更需要看到剩余时间。
     if (e && e.status === 401) { needRelogin(); return; }
-    if (!navigator.onLine) setNet('网络已断开：作答暂存在本页，恢复后会自动保存。请不要关闭页面。');
+    pollFails += 1;
+    if (pollFails >= 2 && !dirty.size && !resubmitTimer && !reloginNeeded) {
+      // 与 navigator.onLine 的「本机断网」区分：这条是「本机有网、连不上服务器」。
+      setNet('与服务器断开，正在重试（作答还在本页，恢复后会自动保存）。请不要关闭页面。');
+    }
   }
 }
 
@@ -493,6 +552,9 @@ async function submit(auto = false, skipConfirm = false) {
   // 每 2–20 秒再弹一次「确定交卷吗」会让人以为页面出问题。
   if (!auto && !skipConfirm && !confirm('交卷后不可再修改，确定交卷吗？')) return;
   submitting = true;
+  const submitBtn = $('submitBtn');
+  submitBtn.disabled = true;
+  submitBtn.textContent = '正在交卷…';
   try {
     // 先把在途/未发的作答落地。保存失败时**不能默默拦死**：到点自动收卷仍会
     // 封存已保存的部分，学生如果坚持要交（比如断网且时间快到了），要给他一条路，
@@ -509,6 +571,9 @@ async function submit(auto = false, skipConfirm = false) {
     // 也要顺手清掉 503 退避状态（上一次 503 的定时器可能还挂着）。
     clearResubmit();
     submitted = true;
+    // 成功即解除「交卷失败」常驻态，否则「已交卷」页上还挂着重试提示。
+    submitFailMsg = '';
+    showSubmitRetry(false);
     toast('已交卷');
     showDone(me, 'submit');
     // 503 退避期间挂着的「正在封存…」横幅必须收掉：否则「已交卷」页上还写着
@@ -525,8 +590,18 @@ async function submit(auto = false, skipConfirm = false) {
     else if (e.status === 503) {
       // 正在封存：既不是成功也不是失败。置 submitted / showDone 都是错的（卡还没写盘）。
       scheduleResubmit(auto);
-    } else { toast('交卷失败：' + e.message); }
-  } finally { submitting = false; }
+    } else {
+      // 交卷失败是本页最需要「不消失」的提示：横幅常驻 + 提供重试按钮 + 明确叫学生举手。
+      submitFailMsg = '交卷失败（' + netErrText(e) + '）：答题卡尚未封存。请点「重试交卷」；若反复失败，请立即举手告诉监考。';
+      showSubmitRetry(true);
+      setNet(submitFailMsg);
+      toast('交卷失败，请重试或举手告诉监考');
+    }
+  } finally {
+    submitting = false;
+    // 成功时 showDone/lockAll 会保持禁用；失败要把按钮还给学生（他可能想重试）。
+    if (!submitted) { submitBtn.disabled = false; submitBtn.textContent = '交卷'; }
+  }
 }
 
 /// 收到 503（正在封存）后安排一次退避重试。
@@ -562,14 +637,34 @@ async function boot() {
   try {
     apply(await api('/api/paper'));
   } catch (e) {
-    if (e.status !== 401) setNet('无法连接服务器：' + e.message + '。请刷新页面重试。');
+    if (e.status !== 401) {
+      const why = netErrText(e);
+      setNet(NETWORK_ERR_TEXT.has(why)
+        ? '无法连接服务器（' + why + '）：请检查本机网络；若同学也打不开，请立即举手告诉监考。'
+        : '无法连接服务器：' + why + '。请刷新页面重试。');
+    }
   }
 }
 boot();
 
-$('loginBtn').addEventListener('click', login);
-$('pin').addEventListener('keydown', e => { if (e.key === 'Enter') login(); });
-$('sid').addEventListener('keydown', e => { if (e.key === 'Enter') login(); });
+// 用表单提交而不是 click/keydown：原生的「回车登录」由浏览器负责，
+// 也不会因为同时监听 click + keydown 而发两次登录请求。
+$('loginForm').addEventListener('submit', (ev) => { ev.preventDefault(); login(); });
+
+// 学生连不上时能报给监考的最有用信息：我打开的是哪个地址 + 浏览器错误码。
+$('loginAddr').textContent = '本页地址：' + location.origin +
+  '。若同学都能打开、只有你打不开，请把这行地址和浏览器错误码（ERR_…）告诉监考。';
+
+// 服务端按 http/https 注入提示：明文那条原文是第三人称、语气像在质疑考试是否正规。
+// 只改明文这一种（含「明文 HTTP」），https 的自签引导保持原样；提示已随登录卡片在登录后隐藏。
+(function softenPlaintextHint() {
+  const hint = document.querySelector('#login .note');
+  if (!hint) return;
+  if (!/明文\s*HTTP/.test(hint.textContent || '')) return;
+  hint.textContent = '本页未加密（HTTP）。如老师要求用 https 地址，请改用老师给的 https 地址打开；否则可以继续作答。';
+})();
+
+$('submitRetryBtn').addEventListener('click', () => { showSubmitRetry(false); submit(false, true); });
 // 关页/切后台时把还没发出去的作答冲掉（keepalive 能在页面卸载后继续发）。
 // 不做本地存储：服务端才是权威副本，这里只补「最后 0–600 ms」的缺口。
 function flushBeacon() {

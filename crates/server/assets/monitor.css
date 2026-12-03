@@ -192,6 +192,22 @@ thead th { background: #f0f2f5; font-weight: 600; font-size: 13px; }
 .col-login { width: 110px; }
 .col-ops { width: 210px; }
 
+/* 手机/平板：计数区 7 列在 375 宽下每格约 45px，标签会逐字折行；
+   表格保持横向滚动，但把「操作」列吸附在右侧，老师不用滚到最右才能点收卷/终止。 */
+@media (max-width: 720px) {
+  .counts { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .counts .num { font-size: 19px; }
+  table { min-width: 680px; }
+  .col-ops { width: 170px; }
+  th:last-child, td:last-child {
+    position: sticky;
+    right: 0;
+    background: #fff;
+    box-shadow: -4px 0 6px -4px rgba(0, 0, 0, .25);
+  }
+  thead th:last-child { background: #f0f2f5; }
+}
+
 /* 状态色：与文案配合，不只靠颜色（色弱也能读文案） */
 .state { display: inline-block; padding: 2px 8px; border-radius: 10px; font-size: 13px; }
 .state-not_logged_in { background: #f0f2f5; color: #777; }
@@ -249,6 +265,9 @@ dialog {
 dialog::backdrop { background: rgba(0, 0, 0, .35); }
 dialog h2 { font-size: 17px; margin: 0 0 10px; }
 dialog p { margin: 0 0 10px; line-height: 1.5; font-size: 14px; }
+/* 确认框正文用 `\n` 分行（学号 / 已答 / 后果各一行）：不保留换行会挤成一段，
+   破坏性操作的关键信息读起来像一坨文字。 */
+#confirmBody { white-space: pre-line; }
 dialog menu { display: flex; gap: 10px; justify-content: flex-end; margin: 14px 0 0; padding: 0; }
 
 dialog .hint { color: #777; font-size: 13px; }
@@ -287,6 +306,11 @@ code {
 }
 
 /* 深色主题必须放在最后：基础规则里的白底卡片/表格会覆盖前面同优先级的 @media。 */
+@media (max-width: 720px) and (prefers-color-scheme: dark) {
+  th:last-child, td:last-child { background: #1f2023; }
+  thead th:last-child { background: #232529; }
+}
+
 @media (prefers-color-scheme: dark) {
   body, .bar { background: #17181a; color: #e6e6e6; }
   .bar { border-bottom-color: #2e3034; }

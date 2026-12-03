@@ -23,7 +23,8 @@
   @media (prefers-color-scheme: dark) { pre.sample-box { background:#15161a; border-color:#2e3034; } }
   textarea { width:100%; box-sizing:border-box; min-height:120px; font-family: ui-monospace, "Cascadia Code", Consolas, monospace; font-size:14px; padding:10px; border:1px solid #c9ccd2; border-radius:6px; }
   textarea.code { min-height:220px; }
-  .bar { position:sticky; top:0; z-index:2; background:inherit; padding:10px 0; display:flex; gap:12px; align-items:center; }
+  /* 显式底色：`background:inherit` 在 .wrap 没有背景时等于透明，长卷滚动时题目会从顶栏下透出。 */
+  .bar { position:sticky; top:0; z-index:2; background:#f6f7f9; padding:10px 0; display:flex; gap:12px; align-items:center; }
   .ok { color:#1f8a4c; } .warn { color:#b03030; }
   button.plain { background:transparent; color:#777; border-color:transparent; font-size:13px; padding:6px 8px; }
   button.plain:hover { color:#b03030; }
@@ -32,8 +33,12 @@
      会话失效正是学生最需要点这个按钮的时刻，所以单独给一套白底红字。 */
   button.on-banner { background:#fff; color:#b03030; border:1px solid #fff; font-size:14px; padding:6px 12px; margin-left:12px; }
   button.on-banner:hover { background:#ffe8e8; color:#b03030; border-color:#ffd0d0; }
-  .toast { position:fixed; right:16px; bottom:16px; background:#222; color:#fff; padding:10px 14px; border-radius:6px; opacity:0; transition:opacity .2s; }
+  /* z-index 必须高于底部横幅（.net 是 5）：否则断线时红条会盖住 toast，重要提示读不全。 */
+  .toast { position:fixed; right:16px; bottom:16px; z-index:6; background:#222; color:#fff; padding:10px 14px; border-radius:6px; opacity:0; transition:opacity .2s; }
   .toast.show { opacity:.92; }
+  /* 横幅出现时给 body 让位：否则最后一行内容被红条压住，toast 也被挡。 */
+  body.has-net { padding-bottom: 96px; }
+  body.has-net .toast { bottom: 104px; }
   #login { max-width: 420px; margin: 12vh auto; }
   /* 断线横幅固定在底部：sticky 顶部会和 .bar 抢位置，把剩余时间挡住。 */
   .net { position:fixed; left:0; right:0; bottom:0; z-index:5; display:none; padding:10px 14px; background:#b03030; color:#fff; font-size:14px; box-shadow:0 -2px 8px rgba(0,0,0,.2); }
@@ -42,6 +47,13 @@
   .choice label { display:flex; gap:8px; align-items:flex-start; font-size:15px; line-height:1.45; }
   .choice input { margin-top:4px; }
   .note { background:#fff7e6; border:1px solid #f0d9a8; padding:10px 12px; border-radius:6px; margin:10px 0; color:#7a5b00; font-size:14px; }
+
+/* 手机/平板：顶栏元素合计超过屏宽时允许换行，不要把「交卷/退出」挤出屏幕。 */
+@media (max-width: 640px) {
+  .bar { flex-wrap: wrap; row-gap: 8px; }
+  .bar .ml-auto { margin-left: 0; }
+  .toast { left: 12px; right: 12px; }
+}
 
 /* 工具类：替代行内 style——CSP 的 style-src 用 'self' 时，`style=` 属性会被拦掉。
    （JS 里 `el.style.display = …` 属于 CSSOM 操作，不受 CSP 限制，所以元素显隐仍由脚本控制。） */
@@ -82,6 +94,7 @@
   .CodeMirror { background: #15161a; color: #e6e6e6; border-color: #3a3d42; }
   .CodeMirror-gutters { background: #1b1c20; border-right-color: #2e3034; }
   .CodeMirror-linenumber { color: #9aa0a8; }
+  .bar { background: #17181a; }
   .CodeMirror-selected { background: #2c3442; }
   .CodeMirror-focused .CodeMirror-selected { background: #34405a; }
   .cm-s-default .cm-keyword { color: #c792ea; }

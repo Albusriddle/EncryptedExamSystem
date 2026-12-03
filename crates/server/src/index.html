@@ -12,18 +12,33 @@
 <link rel="icon" href="data:,">
 </head>
 <body>
-<!-- 断线/登录失效横幅放在最外层：`#exam` 在登录页和「已交卷」页是隐藏的，
-     挂在里面的话「重新登录」按钮会跟它一起消失（学生失去恢复入口）。 -->
-<div id="net" class="net" role="alert"><span id="netText"></span><button id="reloginBtn" class="on-banner hidden">重新登录</button></div>
+<!-- JS 被禁用时至少告诉学生「不是页面坏了、该怎么办」；否则整页只有登录框却点不动。
+     放在最前面：它替代整个应用界面，不能等 .wrap 渲染完才提示。 -->
+<noscript>
+  <div class="wrap"><div class="card">
+    <h1>需要开启 JavaScript</h1>
+    <p>本页需要 JavaScript 才能作答。请用支持并开启 JavaScript 的浏览器（Chrome / Edge / Safari）重新打开；
+       若仍打不开，请举手告诉监考。</p>
+    <p class="muted">地址栏里的完整地址可直接报给监考（包含 http/https 与端口）。</p>
+  </div></div>
+</noscript>
+<!-- 断线/登录失效/交卷失败横幅放在最外层：`#exam` 在登录页和「已交卷」页是隐藏的，
+     挂在里面的话「重新登录 / 重试交卷」按钮会跟它一起消失（学生失去恢复入口）。 -->
+<div id="net" class="net" role="alert"><span id="netText"></span><button id="submitRetryBtn" class="on-banner hidden">重试交卷</button><button id="reloginBtn" class="on-banner hidden">重新登录</button></div>
 <div class="wrap">
-  <!--TLS_HINT-->
   <section id="login" class="card">
     <h1>保密考试系统</h1>
+    <!-- TLS 提示由服务端按 https/明文注入：只在登录页显示，登录后随登录卡片一起隐藏，
+         不再在整场考试里常驻占位。 -->
+    <!--TLS_HINT-->
     <p class="muted">请输入学号与 PIN（未启用 PIN 时留空）。</p>
-    <div class="row"><input id="sid" type="text" inputmode="numeric" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="学号"></div>
-    <div class="row mt-10"><input id="pin" type="password" inputmode="numeric" autocomplete="new-password" autocapitalize="off" spellcheck="false" placeholder="6 位 PIN（可留空）"></div>
-    <div class="row mt-14"><button id="loginBtn">登录</button><span id="loginMsg" class="warn" role="alert"></span></div>
-    <p class="muted mt-14">本页面只用于隔离局域网内的现场考试；请勿关闭标签页。</p>
+    <form id="loginForm" autocomplete="off">
+      <div class="row"><input id="sid" name="sid" type="text" inputmode="numeric" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="学号" aria-label="学号"></div>
+      <div class="row mt-10"><input id="pin" name="pin" type="password" inputmode="numeric" autocomplete="new-password" autocapitalize="off" spellcheck="false" placeholder="6 位 PIN（可留空）" aria-label="PIN（可留空）"></div>
+      <div class="row mt-14"><button id="loginBtn" type="submit">登录</button><span id="loginMsg" class="warn" role="alert"></span></div>
+    </form>
+    <p id="loginAddr" class="muted mt-14"></p>
+    <p class="muted mt-10">本页面只用于隔离局域网内的现场考试；请勿关闭标签页。</p>
   </section>
 
   <section id="exam" class="hidden">
