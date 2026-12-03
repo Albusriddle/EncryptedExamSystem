@@ -291,6 +291,15 @@ struct State {
     blocked: HashMap<u64, monitor::BlockedEntry>,
     /// 首次登录时刻（学号 → 秒）。重登沿用，不刷新——监考想看的是「他什么时候进来的」。
     first_login_at: HashMap<u64, u64>,
+    /// 按 `(学号, 场次)` 累计的切屏次数与最近一次计数时刻。
+    ///
+    /// 为什么放在 `State` 而不是 `Student`：`Student` 在退出 / 被第二台设备顶掉 /
+    /// 被监考终止时都会被删除，重登会新建一个 `Student`——计数放它上面等于
+    /// 「退出重登 = 清零」，学生刷新即可把监考页数字刷掉（v1.11 的真实缺陷）。
+    ///
+    /// 语义：**重登 / 换设备不清零，服务进程重启清零**（纯内存表）。
+    /// key 带 `session_id`：同一学生不同场次不串数据（监考看的是「本场累计」）。
+    switch_totals: HashMap<(u64, u32), (u32, u64)>,
 }
 
 struct Student {
@@ -307,7 +316,8 @@ struct Student {
     /// 封存时刻（0 = 未封存或重启后未知）。只用于监考页显示，不参与判定。
     submitted_at: u64,
     /// 切屏/离开页面次数：只统计 `blur`/`hidden` 事件（网页端上报，监考页展示）。
-    /// 不参与任何判定，纯粹给监考参考；重置发生在重新登录（新建 Student）时。
+    /// 不参与任何判定，纯粹给监考参考；**重登不清零**——新建 `Student` 时由
+    /// `State::switch_totals` 恢复（见那里的注释）。
     switches: u32,
     /// 最近一次切屏计数时刻：1 秒节流用（页面的 blur/focus 会成对抖动，
     /// 一次切屏可能连发两条事件，不节流会让监考页数字虚高）。
@@ -1662,6 +1672,15 @@ fn login(app: &App, req: &Request) -> Response {
                 .or_insert(student.logged_in_at);
             student.logged_in_at = first;
             let session_id = student.session_id;
+            // 切屏计数按 (学号, 场次) 累计在 `State` 里：重登 / 第二台设备登录必须
+            // 继承，否则学生「退出→重登」就能把监考页的数字刷回 0。节流时间戳一起
+            // 恢复，避免重登瞬间被当成一次新切屏。
+            if let Some(&(total, last_switch_at)) =
+                state.switch_totals.get(&(student_id, session_id))
+            {
+                student.switches = total;
+                student.last_switch_at = last_switch_at;
+            }
             if let Some(old) = state.tokens_by_student.insert(student_id, token.clone()) {
                 state.students.remove(&old);
             }
@@ -1825,6 +1844,13 @@ fn index_html(app: &App) -> String {
 }
 
 fn paper(app: &App, req: &Request) -> Response {
+    // 读接口也要 CSRF 头（v1.11.1）：学生把 `/api/paper` 直接敲进地址栏就能拿到
+    // 整卷题干/选项 JSON，绕过网页的防复制；而跨站页面拿不到 `X-EES-CSRF`
+    // （自定义头会触发 CORS 预检，本服务不发任何 CORS 头）。
+    //
+    // 顺序：先 Cookie/会话 401，再 CSRF 403。未登录与「token 已失效」都必须在
+    // 缺头时也返回 401——否则监考/退出后旧 token 的判定会被 403 盖住，既改了
+    // 既有语义，也把「会话是否还有效」混进 CSRF 分支。
     let Some(token) = cookie_token(req) else {
         return Response::error(401, "未登录");
     };
@@ -1832,6 +1858,9 @@ fn paper(app: &App, req: &Request) -> Response {
     let Some(st) = state.students.get_mut(&token) else {
         return Response::error(401, "登录已失效");
     };
+    if !csrf_ok(req) {
+        return Response::error(403, "缺少 CSRF 头");
+    }
     let now = app.now();
     st.last_seen = now;
     let (start, end) = session_window(app, st.session_id).unwrap_or((0, 0));
@@ -2525,6 +2554,7 @@ impl App {
 }
 
 fn time_info(app: &App, req: &Request) -> Response {
+    // 与 `/api/paper` 同序：先 Cookie/会话 401、再 CSRF 403（见 `paper` 的注释）。
     let Some(token) = cookie_token(req) else {
         return Response::error(401, "未登录");
     };
@@ -2532,6 +2562,9 @@ fn time_info(app: &App, req: &Request) -> Response {
     let Some(st) = state.students.get_mut(&token) else {
         return Response::error(401, "登录已失效");
     };
+    if !csrf_ok(req) {
+        return Response::error(403, "缺少 CSRF 头");
+    }
     // 监考页的「在线」判定就看这个时间戳：学生端每 15 s 轮询一次 `/api/time`，
     // 所以这里必须续期——只靠保存/取卷续期的话，正在答题但没改动的学生会显示成离线。
     st.last_seen = app.now();
@@ -2605,7 +2638,13 @@ fn web_event(app: &App, req: &Request) -> Response {
         student.switches += 1;
         student.last_switch_at = now;
     }
-    Response::json(200, json!({"ok": true, "switches": student.switches}))
+    let switches = student.switches;
+    // 同步累计表：`Student` 只是当前会话的视图，退出 / 被第二台设备顶掉后
+    // 重登要从这张表恢复（重登不清零；进程重启才清零）。
+    let key = (student.student_id, student.session_id);
+    let last_switch_at = student.last_switch_at;
+    state.switch_totals.insert(key, (switches, last_switch_at));
+    Response::json(200, json!({"ok": true, "switches": switches}))
 }
 
 /// 场次窗口是否开着：`[start, end)`，与客户端 `decide_session` 同口径。

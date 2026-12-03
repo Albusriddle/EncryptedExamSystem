@@ -195,7 +195,7 @@ impl Fixture {
     }
 
     fn paper_json(&self, token: &str) -> Value {
-        let resp = self.route(&get("/api/paper", peer(1)).token(token));
+        let resp = self.route(&get_csrf("/api/paper", peer(1)).token(token));
         assert_status(&resp, 200, "取卷应成功");
         json_body(&resp)
     }
@@ -326,6 +326,22 @@ impl Fixture {
         )
     }
 
+    /// 把切屏节流时间戳清零，模拟「过了一秒再切一次」（服务端有 1 秒节流）。
+    fn pass_switch_throttle(&self, token: &str) {
+        let mut state = self.app.state.lock().unwrap();
+        let st = state.students.get_mut(token).expect("会话应有效");
+        st.last_switch_at = 0;
+    }
+
+    /// 读 `/api/time` 里的切屏累计值。
+    fn switches_of(&self, token: &str) -> u64 {
+        let resp = self.route(&get_csrf("/api/time", peer(1)).token(token));
+        assert_status(&resp, 200, "取时应成功");
+        json_body(&resp)["switches"]
+            .as_u64()
+            .unwrap_or_else(|| panic!("/api/time 应报告 switches：{:?}", resp.body))
+    }
+
     fn monitor_stats(&self) -> Value {
         let resp = self.monitor_get("/api/monitor/stats");
         assert_status(&resp, 200, "带令牌取监考统计应成功");
@@ -370,6 +386,57 @@ impl Fixture {
         let (header, _) = container::parse_header(&app.payload, &app.k_manifest)
             .expect("解析新 payload 的 header");
         app.windows = session_windows_from(&header).expect("测试 payload 的场次时间必须带时区");
+    }
+
+    /// 换成「两个不重叠场次」的包，并设定当前时钟与强制登录场次。
+    ///
+    /// 场次 1 = [now - 1h, now + 1h)，场次 2 = [now + 1h, now + 2h)，两窗不重叠。
+    /// `offset_secs` 推进「现在」：0 → 场次 1 开着；3605 → 越过边界进入场次 2。
+    /// 用来验证「同一学生多场次不串数据」——只改 payload/windows/clock 不够，
+    /// 窗口是启动时缓存的，必须一起刷新（见 `set_window` 的注释）。
+    fn setup_two_sessions(&mut self, forced: u32, offset_secs: i64) {
+        let now = unix_now();
+        let exam = SessionExam {
+            file: BANK_FILE.into(),
+            pick: None,
+            difficulty_min: None,
+            difficulty_max: None,
+        };
+        let sessions = vec![
+            Session {
+                session_id: 1,
+                start: rfc3339(now.saturating_sub(3600)),
+                end: rfc3339(now + 3600),
+                students: vec![STUDENT],
+                exams: vec![exam.clone()],
+                sections: Vec::new(),
+            },
+            Session {
+                session_id: 2,
+                start: rfc3339(now + 3600),
+                end: rfc3339(now + 7200),
+                students: vec![STUDENT],
+                exams: vec![exam],
+                sections: Vec::new(),
+            },
+        ];
+        let payload = container::build_payload_with_pins(
+            &MASTER,
+            &self.banks,
+            &sessions,
+            &SALT,
+            KDF,
+            false,
+            self.pins.as_ref(),
+        )
+        .expect("构造双场次 payload 失败");
+        let app = Arc::get_mut(&mut self.app).expect("换 payload 时不应有其它 Arc 持有者");
+        app.payload = payload;
+        let (header, _) = container::parse_header(&app.payload, &app.k_manifest)
+            .expect("解析新 payload 的 header");
+        app.windows = session_windows_from(&header).expect("测试 payload 的场次时间必须带时区");
+        app.forced_session = Some(forced);
+        app.clock = clock::Clock::with_offset_secs(offset_secs);
     }
 
     /// 把场次窗口改成「已经结束」，模拟时间走过收卷时刻。
@@ -545,6 +612,15 @@ fn request(method: &str, path: &str, peer: IpAddr, body: Vec<u8>) -> Request {
 
 fn get(path: &str, peer: IpAddr) -> Request {
     request("GET", path, peer, Vec::new())
+}
+
+/// 带 `X-EES-CSRF: 1` 的 GET。
+///
+/// `/api/paper`、`/api/time` 自 v1.11.1 起也要求 CSRF 头：否则学生把地址栏
+/// 直接指向 `/api/paper` 就能拿到全卷 JSON，绕过网页端防复制。只读接口的业务
+/// 测试都应该用这个 helper，而不是裸 `get`。
+fn get_csrf(path: &str, peer: IpAddr) -> Request {
+    get(path, peer).csrf()
 }
 
 fn post_json(path: &str, body: Value, peer: IpAddr) -> Request {
@@ -1403,6 +1479,44 @@ fn unauthenticated_reads_and_index_page() {
     );
 }
 
+/// 只读接口也必须带 `X-EES-CSRF: 1`：否则学生把地址栏直接指向 `/api/paper`
+/// 就能拿到全卷题干/选项 JSON，绕过网页端防复制；`/api/time` 同理（会泄露
+/// 会话存活与切屏次数）。
+///
+/// 顺序固定为「先 cookie 401、再 CSRF 403」：未登录时即使不带头也返回 401，
+/// 不把「这个接口要用会话」与「有会话但缺头」两种失败混在一起。
+#[test]
+fn paper_and_time_require_csrf_header() {
+    let f = Fixture::new("read-csrf");
+    let token = f.login_ok(STUDENT);
+    for path in ["/api/paper", "/api/time"] {
+        // 未登录 + 无头：401（先验会话）。
+        let anon = f.route(&get(path, peer(1)));
+        assert_status(&anon, 401, &format!("未登录访问 {path} 必须 401"));
+
+        // 已登录 + 无头：403，且文案与既有 CSRF 失败一致。
+        let no_header = f.route(&get(path, peer(1)).token(&token));
+        assert_status(
+            &no_header,
+            403,
+            &format!("已登录但缺 CSRF 头访问 {path} 必须 403"),
+        );
+        assert_eq!(err_msg(&no_header), "缺少 CSRF 头");
+
+        // 已失效 token + 无头：仍是 401（会话优先级高于 CSRF，与既有测试语义一致）。
+        let stale = f.route(&get(path, peer(1)).token("deadbeef"));
+        assert_status(
+            &stale,
+            401,
+            &format!("失效会话访问 {path} 必须 401（不能被缺头 403 盖住）"),
+        );
+
+        // 已登录 + 带头：200。
+        let ok = f.route(&get_csrf(path, peer(1)).token(&token));
+        assert_status(&ok, 200, &format!("带 CSRF 头访问 {path} 应成功"));
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 8. 自动收卷不在锁内密封（v1.4.4 的锁分段回归）
 // ---------------------------------------------------------------------------
@@ -1948,7 +2062,7 @@ fn login_cookie_has_one_hour_ttl() {
 fn time_poll_refreshes_the_session_cookie() {
     let f = Fixture::new("cookie-slide");
     let token = f.login_ok(STUDENT);
-    let resp = f.route(&request("GET", "/api/time", peer(1), Vec::new()).token(&token));
+    let resp = f.route(&get_csrf("/api/time", peer(1)).token(&token));
     assert_status(&resp, 200, "取时应成功");
     let cookie = set_cookie(&resp);
     assert!(cookie.contains("Max-Age=3600"), "取时应续期：{cookie}");
@@ -2026,7 +2140,7 @@ fn logout_requires_csrf() {
     assert_status(&resp, 403, "没有 CSRF 头必须拒绝");
     // 会话仍然可用
     assert_status(
-        &f.route(&request("GET", "/api/paper", peer(1), Vec::new()).token(&token)),
+        &f.route(&get_csrf("/api/paper", peer(1)).token(&token)),
         200,
         "被拒的退出不应影响会话",
     );
@@ -2382,14 +2496,14 @@ fn plaintext_on_tls_port_is_rejected_without_panic() {
 fn time_info_reports_submitted() {
     let f = Fixture::new("time-submitted");
     let token = f.login_ok(STUDENT);
-    let before = f.route(&request("GET", "/api/time", peer(1), Vec::new()).token(&token));
+    let before = f.route(&get_csrf("/api/time", peer(1)).token(&token));
     assert_status(&before, 200, "取时应成功");
     assert_eq!(body_json(&before)["submitted"], false);
 
     assert_status(&f.save(&token, "q-single", "B"), 200, "保存应成功");
     assert_status(&f.submit(&token), 200, "交卷应成功");
 
-    let after = f.route(&request("GET", "/api/time", peer(1), Vec::new()).token(&token));
+    let after = f.route(&get_csrf("/api/time", peer(1)).token(&token));
     assert_status(&after, 200, "交卷后取时仍应成功");
     assert_eq!(
         body_json(&after)["submitted"],
@@ -2794,7 +2908,7 @@ fn monitor_collect_seals_a_valid_sheet() {
     assert!(in_sheet, "已保存的答案应进卡：{:?}", sheet.answers);
 
     // 学生侧立刻表现为「已交卷」。
-    let paper = fx.route(&get("/api/paper", peer(1)).token(&token));
+    let paper = fx.route(&get_csrf("/api/paper", peer(1)).token(&token));
     assert_status(&paper, 200, "取卷仍应成功");
     assert_eq!(json_body(&paper)["submitted"], true);
 
@@ -3569,6 +3683,161 @@ fn web_event_is_capped_per_student() {
     );
 }
 
+/// 重登不清零：切屏计数按 (学号, 场次) 累计在 `State` 上，退出后重登必须继承。
+///
+/// 为什么重要：v1.11 的计数放在 `Student` 上，退出→重登就新建一个 `Student`，
+/// 数字归零——学生只要点一下「退出」再登录，就能把监考页的切屏次数刷掉。
+#[test]
+fn switch_count_survives_logout_and_relogin() {
+    let fx = Fixture::new("switch-survives-relogin");
+    let token = fx.login_ok(STUDENT);
+    assert_status(&fx.web_event(&token, "blur"), 200, "第一次切屏应成功");
+    fx.pass_switch_throttle(&token);
+    assert_eq!(
+        json_body(&fx.web_event(&token, "hidden"))["switches"].as_u64(),
+        Some(2),
+        "第二次切屏应累计到 2"
+    );
+
+    // 主动退出：会话与 Student 都会被删掉，计数只能留在 State 的累计表里。
+    let out = fx.route(
+        &post_json("/api/logout", json!({}), peer(1))
+            .csrf()
+            .token(&token),
+    );
+    assert_status(&out, 200, "退出应成功");
+    assert_status(
+        &fx.route(&get_csrf("/api/paper", peer(1)).token(&token)),
+        401,
+        "退出后旧 token 应失效",
+    );
+
+    // 重登：计数必须继承（否则退出→重登即可刷零）。
+    let again = fx.login_ok(STUDENT);
+    assert_eq!(fx.switches_of(&again), 2, "重登后切屏计数必须保留");
+    fx.pass_switch_throttle(&again);
+    assert_eq!(
+        json_body(&fx.web_event(&again, "blur"))["switches"].as_u64(),
+        Some(3),
+        "重登后再切一次应为 3"
+    );
+
+    // 监考页行数据也必须显示累计值，而不是 0。
+    let stats = fx.monitor_stats();
+    let row = stats["students"]
+        .as_array()
+        .expect("students")
+        .iter()
+        .find(|row| row["id"].as_u64() == Some(STUDENT))
+        .expect("表格里应有该学生");
+    assert_eq!(row["switches"].as_u64(), Some(3), "监考页应看到累计 3 次");
+}
+
+/// 第二台设备登录：旧会话被顶掉，但累计计数保留（换设备不能成为刷零手段）。
+#[test]
+fn switch_count_survives_second_device_login() {
+    let fx = Fixture::new("switch-second-device");
+    let device_a = fx.login_ok(STUDENT);
+    assert_status(&fx.web_event(&device_a, "blur"), 200, "A 设备切屏");
+    fx.pass_switch_throttle(&device_a);
+    assert_status(&fx.web_event(&device_a, "hidden"), 200, "A 设备再切一次");
+    assert_eq!(fx.switches_of(&device_a), 2);
+
+    // 同一学号在第二台设备登录：单会话语义下旧 token 必须失效。
+    let device_b = fx.login_ok(STUDENT);
+    assert_status(
+        &fx.route(&get_csrf("/api/paper", peer(1)).token(&device_a)),
+        401,
+        "旧会话应被第二台设备顶掉",
+    );
+    assert_eq!(fx.switches_of(&device_b), 2, "第二台设备登录后累计保留");
+    fx.pass_switch_throttle(&device_b);
+    assert_eq!(
+        json_body(&fx.web_event(&device_b, "blur"))["switches"].as_u64(),
+        Some(3),
+        "第二台设备继续累计"
+    );
+}
+
+/// 被监考终止（会话被删 + 封禁）也不丢累计：解除封禁后重登，计数仍在。
+///
+/// 现场语义：监考「终止」是惩罚而不是清零手段；学生不能靠被终止再解除把数字洗掉。
+#[test]
+fn switch_count_survives_monitor_block_and_unblock() {
+    let fx = Fixture::new("switch-block");
+    let token = fx.login_ok(STUDENT);
+    assert_status(&fx.web_event(&token, "blur"), 200, "第一次切屏");
+    fx.pass_switch_throttle(&token);
+    assert_status(&fx.web_event(&token, "hidden"), 200, "第二次切屏");
+
+    let block = fx.monitor_post("/api/monitor/block", json!({"student_id": STUDENT}));
+    assert_status(&block, 200, "监考终止应成功");
+    assert_status(
+        &fx.route(&get_csrf("/api/paper", peer(1)).token(&token)),
+        401,
+        "被终止后旧 token 必须立即失效",
+    );
+
+    let unblock = fx.monitor_post("/api/monitor/unblock", json!({"student_id": STUDENT}));
+    assert_status(&unblock, 200, "解除封禁应成功");
+    let again = fx.login_ok(STUDENT);
+    assert_eq!(
+        fx.switches_of(&again),
+        2,
+        "被终止/解除后重登，切屏累计必须保留"
+    );
+}
+
+/// 同一学生多场次不串数据：场次 1 的切屏累计不能出现在不重叠的场次 2。
+///
+/// 累计表的键必须是 `(学号, 场次)`。**变异判定**：把键里的 `session_id` 去掉后，
+/// 本用例必须变红（场次 2 会读到场次 1 的 2 次）。
+#[test]
+fn switch_count_does_not_leak_across_sessions() {
+    let mut fx = Fixture::new("switch-cross-session");
+    fx.setup_two_sessions(1, 0);
+    let token1 = fx.login_ok(STUDENT);
+    assert_status(&fx.web_event(&token1, "blur"), 200, "场次 1 第一次切屏");
+    fx.pass_switch_throttle(&token1);
+    assert_status(&fx.web_event(&token1, "hidden"), 200, "场次 1 第二次切屏");
+    assert_eq!(fx.switches_of(&token1), 2, "场次 1 应累计 2 次");
+
+    // 时钟推进 1h+5s，进入场次 2（与场次 1 不重叠）：新场次必须从 0 开始。
+    fx.setup_two_sessions(2, 3605);
+    let token2 = fx.login_ok(STUDENT);
+    assert_eq!(
+        fx.switches_of(&token2),
+        0,
+        "场次 2 不能继承场次 1 的切屏数（键必须带 session_id）"
+    );
+
+    // 场次 1 自己的累计仍在：换场次不是清零，只是不串。
+    fx.setup_two_sessions(1, 0);
+    let token1b = fx.login_ok(STUDENT);
+    assert_eq!(
+        fx.switches_of(&token1b),
+        2,
+        "切回场次 1 后，它自己的累计应保留"
+    );
+}
+
+/// 服务进程重启后累计清零（纯内存表）：跨场次/跨重启不落盘，与文档语义一致。
+#[test]
+fn switch_count_clears_on_server_restart() {
+    let mut fx = Fixture::new("switch-restart");
+    let token = fx.login_ok(STUDENT);
+    assert_status(&fx.web_event(&token, "blur"), 200, "第一次切屏");
+
+    fx.restart();
+    // 重启后旧 cookie 失效（内存状态全清），必须重登。
+    let again = fx.login_ok(STUDENT);
+    assert_eq!(
+        fx.switches_of(&again),
+        0,
+        "服务进程重启后切屏累计清零（不落盘）"
+    );
+}
+
 /// 登录与 `/api/time` 要给页面水印提供 student_id / session_id（旧页面忽略无影响）。
 #[test]
 fn login_and_time_expose_watermark_fields() {
@@ -3585,8 +3854,7 @@ fn login_and_time_expose_watermark_fields() {
     );
 
     let token = token_from_cookie(&fx.login(STUDENT));
-    let time =
-        json_body(&fx.route(&request("GET", "/api/time", peer(1), Vec::new()).token(&token)));
+    let time = json_body(&fx.route(&get_csrf("/api/time", peer(1)).token(&token)));
     assert_eq!(
         time["student_id"].as_u64(),
         Some(STUDENT),

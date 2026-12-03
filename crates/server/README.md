@@ -1,6 +1,6 @@
 # exam-server（网页考试）
 
-- 适用版本：**v1.11.0**
+- 适用版本：**v1.11.1**
 - 定位：**可选**的网页作答服务端。教师在**隔离局域网 + 现场监考**下启动它，学生用浏览器打开 `https://<教师机 IP>:8443/`，输入学号（可选 PIN）后作答；教师另开一个浏览器看监考页。
 
 > 它不是「在线考试平台」：没有账号体系、没有云端、不做作弊防控。安全边界见[安全边界与威胁模型](../../docs/安全边界与威胁模型.md)，已接受的风险（R-05 / R-06）见[风险接受记录](../../docs/风险接受记录.md)。
@@ -109,18 +109,18 @@ master 只能通过环境变量 `EXAM_MASTER` 或 `--master-file` 传递（文�
 
 ## 3. 接口
 
-学生接口（登录 / 作答 / 交卷这类 `POST` / `PUT` 要求 `X-EES-CSRF: 1`；只读的 `/api/paper`、`/api/time` 不要求）：
+学生接口（登录 / 作答 / 交卷这类 `POST` / `PUT` 要求 `X-EES-CSRF: 1`；`/api/paper`、`/api/time` 这两个 GET **也要求**该头——否则学生把地址栏直接指向 `/api/paper` 就能拿到整卷 JSON，绕过网页防复制；缺头返回 403「缺少 CSRF 头」，未登录仍是先 401）：
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | `GET` | `/` | 登录页 + 作答页（含 CSP，脚本 / 样式走 `/assets/`） |
 | `GET` | `/assets/*` | `app.js` / `app.css` / `monitor.js` / `monitor.css` / `codemirror.*`，内嵌进二进制；页面与监考资源 `no-store` |
 | `POST` | `/api/login` | `{student_id, pin?}`，成功返回 HttpOnly cookie 与 `{ok, student_id, session_id}`（页面水印用）；失败 401 / 403 / 429；按 IP / 学号限速 |
-| `GET` | `/api/paper` | 本人试卷 + 已保存答案（不含标准答案）；另给 `answer_text`、`review`。已交卷且策略不允许回看时 `paper` / `answers` / `answer_text` 都是 `null` |
+| `GET` | `/api/paper` | 本人试卷 + 已保存答案（不含标准答案）；另给 `answer_text`、`review`。已交卷且策略不允许回看时 `paper` / `answers` / `answer_text` 都是 `null`。**要求 `X-EES-CSRF: 1`**（未登录先 401，缺头 403） |
 | `PUT` | `/api/answer` | `{qid, value}`，单题 ≤1 MiB，整卡 ≤16 MiB |
 | `POST` | `/api/submit` | 冻结并写出 `.eea`；默认策略下同时让会话立即失效 |
 | `POST` | `/api/logout` | 主动退出：清 cookie 并从内存删 token（旧 cookie 立刻 401） |
-| `GET` | `/api/time` | 服务器时间与剩余秒数；附 `student_id` / `session_id` / `switches`（切屏累计）与 `time_mode` / `clock_offset_secs` |
+| `GET` | `/api/time` | 服务器时间与剩余秒数；附 `student_id` / `session_id` / `switches`（切屏累计）与 `time_mode` / `clock_offset_secs`。**要求 `X-EES-CSRF: 1`**（未登录先 401，缺头 403） |
 | `POST` | `/api/monitor/event` | **学生端**切屏上报：`{kind:"blur"\|"focus"\|"hidden"\|"visible"}`；学生 cookie + `X-EES-CSRF: 1`；返回 `{ok, switches}`。只记累计次数，**不记录任何题目/答案内容** |
 
 监考接口（要求 `X-Monitor-Token`；写操作另要 `X-EES-CSRF: 1`）：
@@ -239,7 +239,7 @@ X-EES-CSRF: 1
 - `writes_allowed` 是**服务端算好的**「现在能不能写」：`tls-only` 只禁明文写，HTTPS 下仍为 `true`。前端必须用它而不是自己从 `write_mode` 推断（v1.10.x 曾因此在 HTTPS 下禁用全部写按钮）；
 - `rejected_conns` 是因并发超过 256 被拒绝的连接累计数（用于区分「上限撞了」与「网络问题」）；
 - `roster_known=false` 时 `counts.roster` 是「信封数」而不是「名单人数」，页面显示「名单未提供」；
-- `switches` 是该生「离开页面/切换标签页」的累计次数（网页端上报；未登录与 0 次由页面显示成 `—`）。它**只做参考，不参与任何判定**；
+- `switches` 是该生「离开页面/切换标签页」的累计次数（网页端上报；未登录显示 `—`，已登录 0 次显示 `0`）。**重登 / 换设备登录不清零**（按 `(学号, 场次)` 存在服务端内存里，登录时恢复），**服务进程重启清零**；它**只做参考，不参与任何判定**；
 - `last_seen` 是**距今秒数**，未登录为 `null`；要绝对时间用 `last_seen_unix`；
 - `state` 的优先级是 `blocked > sealing > submitted > offline/answering`；
 - 这个接口**绝不下发答案与题干**，只有计数与状态。
@@ -261,6 +261,8 @@ X-EES-CSRF: 1
 - **切屏上报**：页面 `visibilitychange` / `blur` 触发 `POST /api/monitor/event`，服务端按学生累计
   （1 秒节流、单生上限 1000），监考页表格多一列「切屏」；页面顶栏也会显示「离开页面 N 次」。
   **只统计、不阻断、不记录内容**；离线桌面端没有服务器可上报，那边写本地审计日志。
+  语义：**重登 / 第二台设备登录不清零，服务进程重启清零**（纯内存累计表）；只记录窗口失焦，
+  看手机 / 第二显示器不触发，且可被技术手段抑制——**只作考务参考，不自动判罚**。
 
 调试提示：`/api/monitor/event` 是学生会话接口（不是监考令牌），用浏览器 DevTools 或
 `curl -b <cookie> -H 'X-EES-CSRF: 1' -d '{"kind":"blur"}'` 即可自测。
@@ -300,7 +302,8 @@ X-EES-CSRF: 1
 - **网页端防不住截图/录屏**：水印、防复制、防打印都只是威慑与追溯（DevTools、另存为 PDF、
   系统截图都能绕过）；真正的截图防护在 Windows 桌面学生端（窗口捕获排除）；
 - 切屏上报**只统计不阻断**：浏览器切到别的标签页、锁屏、系统弹窗都可能计入；监考页数字应作为
-  参考线索而不是处罚依据（且它不记录任何题目/答案内容）；
+  参考线索而不是处罚依据（且它不记录任何题目/答案内容）。计数**重登不清零、服务进程重启清零**；
+  只记录窗口失焦——看手机、第二显示器不触发，也可被技术手段抑制；
 - 静态资源缓存分级：第三方 vendored 资源（CodeMirror 及语言模式）带 `Cache-Control: public, max-age=3600`；自己的 `app.js` / `app.css` / `monitor.*` 是 `no-store`；
 - **每个静态资源仍是单独建连**（`Connection: close`，未做 keep-alive）：一次页面加载约 6–7 次 TLS 握手。局域网下可以接受；50 人同时开考时握手数会 ×7；
 - 服务端没有实现 h2 / WebSocket，也没有秒级推送。
