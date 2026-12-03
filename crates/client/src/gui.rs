@@ -186,6 +186,14 @@ pub struct ExamApp {
     /// 包策略为 free、已交卷且未到结束时的只读回看模式。
     review_mode: bool,
 
+    /// 防截屏/录屏：是否已尝试过（只尝试一次；窗口句柄首帧之后才稳定）。
+    capture_guard_done: bool,
+    /// 防截屏的实际结果（失败要在界面告警，不能假装成功）。
+    capture_guard_outcome: Option<crate::capture_guard::AffinityOutcome>,
+    /// 切屏审计（本地 JSONL；离线环境没有服务器可上报）。
+    focus_audit: crate::focus_audit::FocusAudit,
+    /// 切屏审计落盘路径是否已按当前答题卡设置过。
+    focus_audit_ready: bool,
     /// 是否需要在下一帧把焦点交给学号输入框。
     ///
     /// 只在**首次启动**与**从错误返回 Idle** 时置 `true`。
@@ -229,6 +237,10 @@ impl ExamApp {
             last_locked_dump: None,
             clock: None,
             expired: false,
+            capture_guard_done: false,
+            capture_guard_outcome: None,
+            focus_audit: crate::focus_audit::FocusAudit::new(),
+            focus_audit_ready: false,
             focus_pending: true,
         }
     }
@@ -437,6 +449,14 @@ impl eframe::App for ExamApp {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // 切屏审计：只在试卷阶段计数（登录页/欢迎页的焦点变化不是"切屏"）。
+        // 第一帧只记状态、不写事件（见 FocusAudit::update）。
+        if matches!(self.stage, Stage::Paper(_)) {
+            let focused = ctx.input(|i| i.viewport().focused).unwrap_or(true);
+            self.focus_audit
+                .update(focused, crate::focus_audit::now_unix());
+        }
+
         // 欢迎弹窗置顶绘制；关闭时把焦点还给学号输入框
         if self.welcome.show(ctx) {
             self.focus_pending = true;
@@ -474,10 +494,46 @@ impl eframe::App for ExamApp {
             ui.add_space(2.0);
         });
 
+        // 顶部状态：试卷阶段显示「学号/场次/离开窗口次数」与截屏防护结果。
+        // 放在固定 header 面板里（随试卷滚动的那一行不适合放"切屏次数"）。
+        let paper_status: Option<(u64, u32, u32, Option<crate::capture_guard::AffinityOutcome>)> =
+            match &self.stage {
+                Stage::Paper(unlocked) => Some((
+                    unlocked.student_id,
+                    unlocked.session_id,
+                    self.focus_audit.blur_count(),
+                    self.capture_guard_outcome,
+                )),
+                _ => None,
+            };
         egui::TopBottomPanel::top("header").show(ctx, |ui| {
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 ui.heading(common::branding().display_name());
+                if let Some((student_id, session_id, blur_count, guard)) = paper_status {
+                    ui.separator();
+                    ui.label(format!("学号 {student_id}"));
+                    ui.separator();
+                    ui.label(format!("场次 #{session_id}"));
+                    if blur_count > 0 {
+                        ui.separator();
+                        ui.colored_label(
+                            egui::Color32::from_rgb(190, 120, 0),
+                            format!("离开窗口 {blur_count} 次"),
+                        );
+                    }
+                    if let Some(outcome) = guard
+                        && outcome != crate::capture_guard::AffinityOutcome::ExcludedFromCapture
+                    {
+                        ui.separator();
+                        let color = if outcome == crate::capture_guard::AffinityOutcome::Failed {
+                            egui::Color32::from_rgb(200, 60, 60)
+                        } else {
+                            egui::Color32::from_rgb(190, 120, 0)
+                        };
+                        ui.colored_label(color, outcome.describe());
+                    }
+                }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     // 只有在"需要学生自己出密钥"时才提示开发模式；
                     // 包内嵌/编译期内嵌都是正式分发形态，不该吓学生。
@@ -604,7 +660,40 @@ impl eframe::App for ExamApp {
             // 没有这一行，界面只会在鼠标动的时候刷新，时间看起来是冻住的。
             ctx.request_repaint_after(std::time::Duration::from_secs(1));
 
+            // 切屏审计文件与答题卡同目录；答题卡路径就绪后设置一次。
+            if !self.focus_audit_ready {
+                self.focus_audit_ready = true;
+                if let Some(sheet) = &self.sheet_path {
+                    self.focus_audit
+                        .set_path(Some(crate::capture_guard::focus_log_path(
+                            sheet,
+                            unlocked.student_id,
+                            unlocked.session_id,
+                        )));
+                }
+            }
+
+            // 防截屏/录屏：窗口句柄首帧之后才稳定，只尝试一次。
+            if !self.capture_guard_done {
+                self.capture_guard_done = true;
+                if crate::capture_guard::guard_enabled(unlocked.capture_guard) {
+                    let outcome = crate::capture_guard::apply_own_window();
+                    eprintln!("{}", outcome.describe());
+                    self.capture_guard_outcome = Some(outcome);
+                }
+            }
+
             let now = self.clock.as_ref().map(|c| c.now_unix());
+            // 考生水印：学号 + 场次 + 实时时间，画在前景层（不拦截输入）。
+            // 手机拍照挡不住，但照片会带上可追溯的学号。
+            crate::capture_guard::paint_watermark(
+                ctx,
+                &crate::capture_guard::watermark_text(
+                    unlocked.student_id,
+                    unlocked.session_id,
+                    &crate::capture_guard::now_hhmmss(),
+                ),
+            );
             if !self.expired && now.is_some_and(|n| workflow::is_expired(n, unlocked.end_unix)) {
                 self.expired = true;
                 if let Some(sheet) = self.sheet.as_mut()
@@ -2749,6 +2838,7 @@ mod tests {
             key_source: workflow::KeySource::Package,
             k_manifest: [0u8; 32],
             student_review: common::model::StudentReviewPolicy::None,
+            capture_guard: true,
         };
         let mut nav = crate::nav::NavState::default();
         let mut confirm_at: Option<Instant> = None;
@@ -2868,6 +2958,7 @@ mod tests {
             key_source: workflow::KeySource::Package,
             k_manifest: [0u8; 32],
             student_review: common::model::StudentReviewPolicy::None,
+            capture_guard: true,
         };
         let mut nav = crate::nav::NavState::default();
         let mut confirm_at: Option<Instant> = None;

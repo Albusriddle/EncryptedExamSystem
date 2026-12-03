@@ -71,6 +71,11 @@ pub struct Unlocked {
     pub k_manifest: [u8; 32],
     /// 学生交卷后是否可免授权回看（教师端始终可 review-paper）。
     pub student_review: common::model::StudentReviewPolicy,
+    /// 包策略：是否启用「窗口捕获排除」（防截屏/录屏）。
+    ///
+    /// 旧包没有该字段时按 true 解析（见 `container::Header`）；学生端需 v1.11+
+    /// 才真正生效——旧学生端会忽略它。
+    pub capture_guard: bool,
 }
 
 /// 完整解锁流程。
@@ -234,6 +239,7 @@ pub fn unlock_with_pin(student_id: u64, pin: Option<&str>, opts: &UnlockOpts) ->
         key_source,
         k_manifest,
         student_review: header.student_review,
+        capture_guard: header.capture_guard,
     })
 }
 

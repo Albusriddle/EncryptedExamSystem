@@ -170,6 +170,12 @@ pub struct Header {
     /// 签名时间令牌配置（阶段 4.2；旧包默认 off）。
     #[serde(default)]
     pub time: crate::model::TimeConfig,
+    /// 学生端是否启用「窗口捕获排除」（防截屏/录屏）。
+    ///
+    /// `serde(default)` 在本结构里是**必需的**：v1.11 之前的包没有这个字段，
+    /// 解析时按 true 处理——安全选项默认开，不能因为升级客户端就把老包的保护关掉。
+    #[serde(default = "crate::model::default_true")]
+    pub capture_guard: bool,
 }
 
 /// 题库元信息（解锁后可见）。
@@ -260,6 +266,7 @@ pub fn build_payload_with_pins(
         pins,
         None,
         crate::model::StudentReviewPolicy::None,
+        true,
     )
 }
 
@@ -304,6 +311,7 @@ pub fn build_payload_with_options(
     pins: Option<&PinMap>,
     time: Option<&crate::model::TimeConfig>,
     student_review: crate::model::StudentReviewPolicy,
+    capture_guard: bool,
 ) -> Result<Vec<u8>, ContainerError> {
     // 0. 题库内容校验。
     //
@@ -586,6 +594,7 @@ pub fn build_payload_with_options(
         pins_ct,
         time: time.cloned().unwrap_or_default(),
         student_review,
+        capture_guard,
     };
     let header_plain = serde_json::to_vec(&header)?;
     let header_ct = crypto::encrypt(&k_manifest, &header_plain, b"header-v3")?;
@@ -1527,11 +1536,54 @@ mod tests {
             None,
             Some(&time),
             crate::model::StudentReviewPolicy::None,
+            true,
         )
         .unwrap();
         assert_eq!(u32::from_le_bytes(payload[8..12].try_into().unwrap()), 5);
         let (header, _) = parse_header(&payload, &k_manifest()).unwrap();
         assert_eq!(header.time.mode, "require");
+        assert!(header.capture_guard, "默认应开启截屏防护");
+    }
+
+    /// 截屏防护策略必须真的写进 header，且显式关闭能被解析回来。
+    #[test]
+    fn capture_guard_policy_round_trips_in_header() {
+        let banks = vec![bank("math", 10)];
+        let sessions = vec![session(1, vec![2021001])];
+        let payload = build_payload_with_options(
+            &master(),
+            &banks,
+            &sessions,
+            SALT,
+            kdf(),
+            true,
+            None,
+            None,
+            crate::model::StudentReviewPolicy::None,
+            false,
+        )
+        .unwrap();
+        let (header, _) = parse_header(&payload, &k_manifest()).unwrap();
+        assert!(!header.capture_guard, "显式关闭必须写进 header");
+    }
+
+    /// v1.11 之前的 header 没有 `capture_guard` 字段：必须解析为 true。
+    #[test]
+    fn legacy_header_without_capture_guard_defaults_to_true() {
+        let header = Header {
+            version: 4,
+            salt: "00".repeat(16),
+            kdf: kdf(),
+            sessions: Vec::new(),
+            student_review: crate::model::StudentReviewPolicy::None,
+            pins_ct: None,
+            time: crate::model::TimeConfig::default(),
+            capture_guard: true,
+        };
+        let mut json: serde_json::Value = serde_json::to_value(&header).unwrap();
+        json.as_object_mut().unwrap().remove("capture_guard");
+        let parsed: Header = serde_json::from_value(json).unwrap();
+        assert!(parsed.capture_guard, "旧包缺字段必须按「开启」处理");
     }
 
     #[test]

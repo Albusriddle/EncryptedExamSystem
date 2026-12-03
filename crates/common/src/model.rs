@@ -465,6 +465,14 @@ impl StudentReviewPolicy {
     }
 }
 
+/// serde 默认值：策略字段缺失时按「开启」处理。
+///
+/// 旧包/旧清单没有这些字段；安全选项必须是「默认开、显式关」，
+/// 否则升级学生端反而把老包的保护关掉了。
+pub fn default_true() -> bool {
+    true
+}
+
 /// 顶层构建清单（管理端产出，builder 消费）。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Manifest {
@@ -483,6 +491,12 @@ pub struct Manifest {
     pub time: TimeConfig,
     #[serde(default)]
     pub student_review: StudentReviewPolicy,
+    /// 学生端是否启用「窗口捕获排除」（Windows 10 2004+ 上截屏/录屏里窗口变黑）。
+    ///
+    /// 默认开启；旧清单没有这个字段，解析为 true。
+    /// 学校若需要远程录屏巡考，可在管理端显式关闭（会二次确认）。
+    #[serde(default = "default_true")]
+    pub capture_guard: bool,
 }
 
 /// 模型校验错误。
@@ -549,6 +563,43 @@ pub enum ModelError {
         qid: String,
         language: String,
     },
+}
+
+#[cfg(test)]
+mod capture_guard_policy_tests {
+    use super::*;
+
+    fn minimal_manifest_json() -> serde_json::Value {
+        serde_json::json!({
+            "version": 2,
+            "salt": "00".repeat(16),
+            "sessions": [{
+                "session_id": 1,
+                "start": "2026-12-03T09:00:00+08:00",
+                "end": "2026-12-03T11:00:00+08:00",
+                "students": [2021001],
+                "exams": [{"file": "demo/math.json", "pick": 1}]
+            }]
+        })
+    }
+
+    /// 旧清单没有 `capture_guard` 字段 → 必须按「开启」解析。
+    #[test]
+    fn legacy_manifest_without_capture_guard_defaults_to_true() {
+        let manifest: Manifest = serde_json::from_value(minimal_manifest_json()).unwrap();
+        assert!(manifest.capture_guard);
+    }
+
+    /// 显式关闭必须能序列化/反序列化（管理端勾掉开关后 builder 读到的就是 false）。
+    #[test]
+    fn capture_guard_round_trips() {
+        let mut json = minimal_manifest_json();
+        json["capture_guard"] = serde_json::json!(false);
+        let manifest: Manifest = serde_json::from_value(json).unwrap();
+        assert!(!manifest.capture_guard);
+        let back: serde_json::Value = serde_json::to_value(&manifest).unwrap();
+        assert_eq!(back["capture_guard"], serde_json::json!(false));
+    }
 }
 
 #[cfg(test)]

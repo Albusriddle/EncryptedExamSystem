@@ -3,7 +3,7 @@
 //! 用法：
 //!   exam-builder build --manifest manifest.json --banks banks/ --stub stub.exe --out StudentClient.exe
 //!   exam-builder keygen                          # 生成 64-hex 主密钥
-//!   EXAM_MASTER=<hex> exam-builder verify --package StudentClient.exe   # 校验包可解
+//!   `EXAM_MASTER=<hex>` exam-builder verify --package StudentClient.exe   # 校验包可解
 
 use std::path::PathBuf;
 
@@ -51,6 +51,15 @@ enum Cmd {
         /// PIN 导出 CSV（pin_login 时必填，教师发给学生）。
         #[arg(long, requires = "pin_login")]
         emit_pins: Option<PathBuf>,
+        /// 启用学生端「窗口捕获排除」（Win10 2004+ 截屏/录屏里窗口变黑）。
+        ///
+        /// 不写则取 manifest 里的 `capture_guard`（默认 true）。与
+        /// `--no-capture-guard` 互斥；两个都给时后者优先（显式关闭更明确）。
+        #[arg(long, conflicts_with = "no_capture_guard")]
+        capture_guard: bool,
+        /// 关闭学生端截屏防护（仅学校需要远程录屏巡考时使用）。
+        #[arg(long)]
+        no_capture_guard: bool,
         /// 允许覆盖已存在的输出文件。
         ///
         /// 默认拒绝：旧实现直接覆盖，教师可能把上一次的包（连同上一场数据）
@@ -522,8 +531,18 @@ fn main() -> Result<()> {
             no_embed_key,
             pin_login,
             emit_pins,
+            capture_guard,
+            no_capture_guard,
         } => {
             let key = resolve_master(master_file)?;
+            // 三态：显式开 / 显式关 / 未指定（取 manifest）。
+            let capture_guard = if no_capture_guard {
+                Some(false)
+            } else if capture_guard {
+                Some(true)
+            } else {
+                None
+            };
             build(BuildRequest {
                 manifest_path: manifest,
                 banks_dir: banks,
@@ -536,6 +555,7 @@ fn main() -> Result<()> {
                 embed_key: !no_embed_key,
                 pin_login,
                 emit_pins,
+                capture_guard,
             })?;
         }
         Cmd::ExportPins {
@@ -600,6 +620,8 @@ struct BuildRequest {
     embed_key: bool,
     pin_login: bool,
     emit_pins: Option<PathBuf>,
+    /// `Some(true/false)` = 命令行显式指定；`None` = 取 manifest。
+    capture_guard: Option<bool>,
 }
 
 fn write_private(path: &std::path::Path, data: &[u8]) -> Result<()> {
@@ -619,6 +641,15 @@ fn write_private(path: &std::path::Path, data: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// 命令行三态与 manifest 的合并规则。
+///
+/// `Some(true/false)` = 命令行显式指定（`--capture-guard` / `--no-capture-guard`）；
+/// `None` = 没给，沿用 manifest（管理端勾选框）。单独抽出来是为了能单测，
+/// 不必真的打一个包。
+fn effective_capture_guard(manifest_value: bool, flag: Option<bool>) -> bool {
+    flag.unwrap_or(manifest_value)
+}
+
 fn build(req: BuildRequest) -> Result<()> {
     let BuildRequest {
         manifest_path,
@@ -632,6 +663,7 @@ fn build(req: BuildRequest) -> Result<()> {
         embed_key,
         pin_login,
         emit_pins,
+        capture_guard,
     } = req;
 
     // 输出/输入路径冲突保护：否则 `--emit-pins` 可以覆盖 exe，或 `--out`
@@ -839,6 +871,7 @@ fn build(req: BuildRequest) -> Result<()> {
         pins.as_ref(),
         Some(&manifest.time),
         manifest.student_review,
+        effective_capture_guard(manifest.capture_guard, capture_guard),
     )
     .context("构建 payload")?;
     let stub =
@@ -1031,9 +1064,120 @@ fn verify(package: PathBuf, master_hex: &str) -> Result<()> {
 }
 
 #[cfg(test)]
+mod capture_guard_tests {
+    use super::*;
+
+    /// 命令行显式开关必须压过 manifest；没给时沿用 manifest。
+    #[test]
+    fn cli_flag_overrides_manifest() {
+        assert!(
+            !effective_capture_guard(true, Some(false)),
+            "--no-capture-guard 必须能关掉默认开启"
+        );
+        assert!(
+            effective_capture_guard(false, Some(true)),
+            "--capture-guard 必须能强行开启"
+        );
+        assert!(
+            effective_capture_guard(true, None),
+            "未指定时沿用 manifest（true）"
+        );
+        assert!(
+            !effective_capture_guard(false, None),
+            "未指定时沿用 manifest（false）"
+        );
+    }
+
+    /// 两个开关都能从命令行解析出来，且同时给出会被 clap 拒绝。
+    #[test]
+    fn cli_parses_capture_guard_flags() {
+        let base = [
+            "exam-builder",
+            "build",
+            "--manifest",
+            "m.json",
+            "--banks",
+            "b",
+            "--stub",
+            "s",
+            "--out",
+            "o",
+        ];
+        let on = Cli::try_parse_from(base.iter().copied().chain(["--capture-guard"]))
+            .expect("--capture-guard 应可解析");
+        assert!(matches!(
+            on.cmd,
+            Cmd::Build {
+                capture_guard: true,
+                ..
+            }
+        ));
+
+        let off = Cli::try_parse_from(base.iter().copied().chain(["--no-capture-guard"]))
+            .expect("--no-capture-guard 应可解析");
+        assert!(matches!(
+            off.cmd,
+            Cmd::Build {
+                no_capture_guard: true,
+                ..
+            }
+        ));
+
+        assert!(
+            Cli::try_parse_from(
+                base.iter()
+                    .copied()
+                    .chain(["--capture-guard", "--no-capture-guard"])
+            )
+            .is_err(),
+            "两个开关同时出现应报错，避免语义含糊"
+        );
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use common::answer_sheet::{AnswerSheet, seal, write_atomic};
+    /// 打包策略必须真的写进 header：默认开、CLI 可关、CLI 显式开能压过 manifest。
+    #[test]
+    fn capture_guard_override_reaches_header() {
+        fn header_of(pkg: &std::path::Path, k: &[u8; 32]) -> common::container::Header {
+            let bytes = std::fs::read(pkg).unwrap();
+            let payload = container::extract_payload(&bytes).unwrap();
+            container::parse_header(payload, k).unwrap().0
+        }
+
+        let dir = tmpdir("capture-guard-policy");
+        let salt = "00112233445566778899aabbccddeeff";
+
+        // 默认：manifest 没写字段、CLI 没给 → 开启（安全选项默认开）。
+        let (pkg, k) =
+            make_package_with_policy(&dir, &master_hex(), "default.exe", salt, None, None);
+        assert!(header_of(&pkg, &k).capture_guard, "默认应为开启");
+
+        // CLI --no-capture-guard → header 里是 false。
+        let (pkg, k) =
+            make_package_with_policy(&dir, &master_hex(), "off.exe", salt, None, Some(false));
+        assert!(
+            !header_of(&pkg, &k).capture_guard,
+            "--no-capture-guard 必须写进 header"
+        );
+
+        // manifest 显式关闭、CLI 显式开启 → CLI 优先。
+        let (pkg, k) = make_package_with_policy(
+            &dir,
+            &master_hex(),
+            "force-on.exe",
+            salt,
+            Some(false),
+            Some(true),
+        );
+        assert!(
+            header_of(&pkg, &k).capture_guard,
+            "--capture-guard 必须能压过 manifest 的关闭"
+        );
+    }
 
     fn tmpdir(name: &str) -> PathBuf {
         let dir = std::path::Path::new("target")
@@ -1081,6 +1225,19 @@ mod tests {
         out_name: &str,
         salt: &str,
     ) -> (PathBuf, [u8; 32]) {
+        make_package_with_policy(dir, master, out_name, salt, None, None)
+    }
+
+    /// 同 `make_package_with_salt`，但可指定 manifest 里的 `capture_guard`
+    /// 与命令行覆盖值，用来断言「策略真的写进了 header」。
+    fn make_package_with_policy(
+        dir: &std::path::Path,
+        master: &str,
+        out_name: &str,
+        salt: &str,
+        manifest_guard: Option<bool>,
+        flag: Option<bool>,
+    ) -> (PathBuf, [u8; 32]) {
         let banks = dir.join("banks");
         std::fs::create_dir_all(&banks).unwrap();
         std::fs::write(
@@ -1091,6 +1248,10 @@ mod tests {
         )
         .unwrap();
 
+        let extra = match manifest_guard {
+            Some(value) => format!(r#","capture_guard":{value}"#),
+            None => String::new(),
+        };
         let manifest = dir.join("manifest.json");
         std::fs::write(
             &manifest,
@@ -1099,7 +1260,7 @@ mod tests {
                 "kdf":{{"m_cost":8,"t_cost":1,"p_cost":1}},
                 "sessions":[{{"session_id":1,"start":"2026-01-01T00:00:00+08:00",
                              "end":"2026-12-31T23:59:59+08:00","students":[2021001],
-                             "exams":[{{"file":"m.json","pick":2}}]}}]}}"#
+                             "exams":[{{"file":"m.json","pick":2}}]}}]{extra}}}"#
             ),
         )
         .unwrap();
@@ -1120,6 +1281,7 @@ mod tests {
             embed_key: true,
             pin_login: false,
             emit_pins: None,
+            capture_guard: flag,
         })
         .unwrap();
 
