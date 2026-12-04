@@ -281,10 +281,9 @@ fn ledger_file_stem(student: u64, session: u32, fingerprint: &str) -> String {
 /// 文件名（stem）是否属于这个学生/场次（可选限定指纹前 8 位）。
 ///
 /// 只在测试与旧接口兼容里使用；生产代码的 `lookup` 用 [`stem_short`] 取指纹段。
-// 生产代码里只在 Windows（注册表枚举）用到；Linux 的测试构建会把它编进来但没有调用点，
-// 因此非 Windows 下显式允许 dead_code，避免 CI 的 -D warnings 误红。
-#[cfg(any(test, windows))]
-#[cfg_attr(not(windows), allow(dead_code))]
+// 生产代码里只在 Windows（注册表枚举）用到；测试构建会把它编进来但没有调用点，
+// 因此显式允许 dead_code，避免 clippy -D warnings 误红（曾导致 Linux CI 红）。
+#[allow(dead_code)]
 fn stem_matches(stem: &str, student: u64, session: u32, expected_short: Option<&str>) -> bool {
     let prefix = format!("submitted-{student}-{session}-");
     let Some(short) = stem.strip_prefix(&prefix) else {
