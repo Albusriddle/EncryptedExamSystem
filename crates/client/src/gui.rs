@@ -13,6 +13,7 @@
 //! egui 默认只在有输入事件时重绘。后台线程完成时没有输入事件，
 //! 不主动请求重绘的话界面会一直停在"正在获取时间…"，看起来像卡死。
 
+use std::path::Path;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
@@ -64,6 +65,17 @@ enum Stage {
     },
     /// 已解锁，展示试卷
     Paper(Box<Unlocked>),
+    /// 本机已交过这一场：拒绝再次进入答题（#4「一机一次提交」）。
+    ///
+    /// 拦截发生在**创建新空卡之前**：命中提交账本时学生端不能生成一张可作答的卡。
+    Blocked {
+        student_id: u64,
+        session_id: u32,
+        /// 账本记录的提交时间；`None` = 账本损坏无法读出。
+        at: Option<u64>,
+        /// 账本存在但解不开（fail-closed）。
+        corrupted: bool,
+    },
 }
 
 /// 用单调时钟推进的"网络时间"。
@@ -179,6 +191,13 @@ pub struct ExamApp {
     confirm_submit_at: Option<Instant>,
     /// 上一帧试卷滚动位置（用于「滚动即取消交卷确认」）。
     last_scroll_y: f32,
+    /// 「打开答题卡所在文件夹」失败时的提示（只显示在已交卷/已结束页里，不 panic）。
+    folder_error: Option<String>,
+    /// 交卷/到点收卷已冻结、但还没成功写提交账本（#4）。
+    ///
+    /// 只在**交卷成功落盘后**写账本：账本用来拦住"删卡重考"，若卡都没写成功就
+    /// 先写账本，会把一个没真正交成的学生永久拦在门外。
+    ledger_pending: bool,
     /// 网络时间时钟（解锁成功后才有；debug 跳过门禁时为 None）
     clock: Option<SyncedClock>,
     /// 是否已到结束时刻（到点后锁定试卷）
@@ -237,6 +256,8 @@ impl ExamApp {
             save_error: None,
             confirm_submit_at: None,
             last_scroll_y: 0.0,
+            folder_error: None,
+            ledger_pending: false,
             review_mode: false,
             last_state_dump: None,
             #[cfg(debug_assertions)]
@@ -382,6 +403,43 @@ impl ExamApp {
                         );
                     }
                 }
+                // #4「一机一次提交」：只有在**没有恢复出答题卡**时才查提交账本。
+                // 必须放在创建新空卡之前：命中就停在拦截页，绝不能再生成一张可作答的卡。
+                // 已有卡（含已交卷卡）不查：那是学生自己的卡，走正常的已交卷/回看页。
+                if restored.is_none() {
+                    let ledger_sheet_dir = save_path
+                        .as_deref()
+                        .or(sheet_path.as_deref())
+                        .and_then(std::path::Path::parent);
+                    let ledger_paths =
+                        crate::submission_ledger::LedgerPaths::for_machine(ledger_sheet_dir);
+                    let state = crate::submission_ledger::lookup(
+                        &unlocked.k_manifest,
+                        unlocked.student_id,
+                        unlocked.session_id,
+                        &ledger_paths,
+                    );
+                    if should_block_new_sheet(restored.is_some(), &state) {
+                        let (at, corrupted) = match &state {
+                            crate::submission_ledger::LedgerState::Found(rec) => {
+                                (Some(rec.at), false)
+                            }
+                            _ => (None, true),
+                        };
+                        self.sheet = None;
+                        self.sheet_path = None;
+                        self.clock = None;
+                        self.expired = false;
+                        self.ledger_pending = false;
+                        self.stage = Stage::Blocked {
+                            student_id: unlocked.student_id,
+                            session_id: unlocked.session_id,
+                            at,
+                            corrupted,
+                        };
+                        return true;
+                    }
+                }
                 self.sheet = Some(match restored {
                     Some(s) => s,
                     None => common::answer_sheet::AnswerSheet::from_paper(
@@ -422,6 +480,8 @@ impl ExamApp {
                 // 不要无条件清空：备份失败/损坏提示必须保留到学生看到。
                 self.confirm_submit_at = None;
                 self.review_mode = false;
+                self.folder_error = None;
+                self.ledger_pending = false;
                 self.stage = Stage::Paper(Box::new(unlocked));
                 true
             }
@@ -458,7 +518,13 @@ impl eframe::App for ExamApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         // 切屏审计：只在试卷阶段计数（登录页/欢迎页的焦点变化不是"切屏"）。
         // 第一帧只记状态、不写事件（见 FocusAudit::update）。
-        if matches!(self.stage, Stage::Paper(_)) {
+        // **交卷/到点收卷后不再计数**：冻结进答题卡的 `focus_lost` 必须等于
+        // 交卷那一刻的累计值，否则「卡里的次数」与「界面上的次数」对不上。
+        if should_count_focus(
+            matches!(self.stage, Stage::Paper(_)),
+            self.expired,
+            self.sheet.as_ref().is_some_and(|s| s.submitted),
+        ) {
             let focused = ctx.input(|i| i.viewport().focused).unwrap_or(true);
             self.focus_audit
                 .update(focused, crate::focus_audit::now_unix());
@@ -677,6 +743,62 @@ impl eframe::App for ExamApp {
                 });
             }
 
+            // #4「一机一次提交」：本机已交过这一场，拒绝再次作答。
+            // 这是**学生可见**的拦截页：不能给"重新开始"之类的按钮，只能联系监考。
+            Stage::Blocked {
+                student_id,
+                session_id,
+                at,
+                corrupted,
+            } => {
+                ui.add_space(60.0);
+                ui.vertical_centered(|ui| {
+                    ui.label(
+                        egui::RichText::new("本机已交卷，不能再次作答")
+                            .size(30.0)
+                            .strong()
+                            .color(egui::Color32::from_rgb(200, 60, 60)),
+                    );
+                    ui.add_space(16.0);
+                    ui.label(
+                        egui::RichText::new(format!("学号 {student_id} · 场次 #{session_id}"))
+                            .size(16.0),
+                    );
+                    if let Some(at) = at {
+                        ui.label(format!(
+                            "本机提交时间：{}",
+                            common::timegate::format_unix_local_zoned(*at)
+                        ));
+                    }
+                    if *corrupted {
+                        ui.add_space(10.0);
+                        ui.colored_label(
+                            egui::Color32::from_rgb(200, 120, 40),
+                            "检测到本机的提交记录，但记录无法校验（可能被改动）。\
+                             为避免重复作答，已按已交卷处理。",
+                        );
+                    }
+                    ui.add_space(14.0);
+                    ui.label(
+                        egui::RichText::new(
+                            "本机已经提交过本场答题卡，为防止重复作答，本场不能再次进入。",
+                        )
+                        .size(16.0),
+                    );
+                    ui.add_space(10.0);
+                    ui.label(
+                        egui::RichText::new("如确需重考，请联系监考执行重置。")
+                            .size(18.0)
+                            .strong(),
+                    );
+                    ui.add_space(20.0);
+                    ui.label(
+                        egui::RichText::new("如需帮助，请举手联系监考老师。")
+                            .color(egui::Color32::GRAY),
+                    );
+                });
+            }
+
             Stage::Paper(_) => {}
         });
 
@@ -722,13 +844,17 @@ impl eframe::App for ExamApp {
             );
             if !self.expired && now.is_some_and(|n| workflow::is_expired(n, unlocked.end_unix)) {
                 self.expired = true;
+                // 到点收卷与手动交卷共用同一个冻结入口：切屏次数在冻结那一刻写进卡。
+                let focus_count = self.focus_audit.count();
                 if let Some(sheet) = self.sheet.as_mut()
                     && !sheet.submitted
                 {
                     let (should_freeze, note) = expiry_action(sheet);
                     if should_freeze {
-                        sheet.freeze(now_or_wall_clock(now));
+                        freeze_sheet(sheet, now_or_wall_clock(now), focus_count);
                         self.sheet_dirty = true;
+                        // 卡落盘成功后再写提交账本（见 `flush_submission_ledger`）。
+                        self.ledger_pending = true;
                     } else {
                         // 超限：不冻结，把「需监考处理」常驻在顶部错误条里。
                         self.save_error = note;
@@ -762,6 +888,12 @@ impl eframe::App for ExamApp {
                 let mut card_rect = egui::Rect::NOTHING;
                 let mut panel_rect = egui::Rect::NOTHING;
                 let mut no_review = false;
+                // 答题卡路径与冻结后的切屏次数都要在收卷页醒目展示（#2/#3）。
+                // 路径用 clone：闭包里还要 `&mut self.folder_error`，避免和 `self` 的
+                // 其它字段借用打架。
+                let sheet_path = self.sheet_path.clone();
+                let focus_lost = self.sheet.as_ref().map_or(0, |s| s.focus_lost);
+                let frozen = self.sheet.as_ref().is_some_and(|s| s.submitted);
                 egui::CentralPanel::default().show(ctx, |ui| {
                     panel_rect = ui.max_rect();
                     card_rect = render_locked(
@@ -771,6 +903,10 @@ impl eframe::App for ExamApp {
                         LockedMode::Expired,
                         false,
                         &mut no_review,
+                        sheet_path.as_deref(),
+                        focus_lost,
+                        frozen,
+                        &mut self.folder_error,
                     );
                 });
                 // 布局自检：卡片必须水平居中、且落在下半屏、且不被裁掉。
@@ -840,6 +976,8 @@ impl eframe::App for ExamApp {
             {
                 if !self.review_mode {
                     let mut review_requested = false;
+                    let sheet_path = self.sheet_path.clone();
+                    let focus_lost = self.sheet.as_ref().map_or(0, |s| s.focus_lost);
                     egui::CentralPanel::default().show(ctx, |ui| {
                         render_locked(
                             ui,
@@ -848,6 +986,10 @@ impl eframe::App for ExamApp {
                             LockedMode::Submitted { at },
                             review_available,
                             &mut review_requested,
+                            sheet_path.as_deref(),
+                            focus_lost,
+                            true,
+                            &mut self.folder_error,
                         );
                     });
                     if review_requested {
@@ -893,15 +1035,18 @@ impl eframe::App for ExamApp {
             );
             #[allow(clippy::collapsible_if)]
             if self.nav.take_submit_requested() {
+                // 交卷那一刻把切屏次数一起冻结进卡（#3）；先取计数再借 `self.sheet`。
+                let focus_count = self.focus_audit.count();
                 if let Some(sheet) = self.sheet.as_mut() {
                     if !sheet.submitted && !self.expired {
                         if confirm_is_active(self.confirm_submit_at, now_instant) {
                             // 与页内按钮同一套判定：超限时绝不冻结（冻结后改不回来）。
-                            match try_submit(sheet, now_or_wall_clock(now)) {
+                            match try_submit(sheet, now_or_wall_clock(now), focus_count) {
                                 Ok(()) => {
                                     self.confirm_submit_at = None;
                                     self.sheet_dirty = true;
                                     self.last_edit = Instant::now();
+                                    self.ledger_pending = true;
                                 }
                                 Err(reason) => self.save_error = Some(reason),
                             }
@@ -917,11 +1062,16 @@ impl eframe::App for ExamApp {
             let mut scroll_offset = egui::Vec2::ZERO;
             let mut sheet_changed = false;
             let mut paper_notice: Option<String> = None;
+            // 页内「交卷」按钮会冻结答题卡（#3）：冻结要把切屏次数写进卡，
+            // 冻结后要写提交账本（#4）。两个都用"本次是否发生了冻结跳变"判断。
+            let focus_count = self.focus_audit.count();
+            let mut frozen_now = false;
             egui::CentralPanel::default().show(ctx, |ui| {
                 if let Some(sheet) = self.sheet.as_mut() {
                     // 已交卷的卡即便还没到结束时间也不能改——界面要看起来也不可改，
                     // 否则监考会以为"点了没反应"是程序坏了。
                     let editable = !self.expired && !sheet.submitted;
+                    let was_submitted = sheet.submitted;
                     let (off, ch, notice) = render_paper(
                         ui,
                         unlocked,
@@ -932,8 +1082,12 @@ impl eframe::App for ExamApp {
                         &mut self.confirm_submit_at,
                         now_instant,
                         now_or_wall_clock(now),
+                        focus_count,
                     );
                     scroll_offset = off;
+                    if !was_submitted && sheet.submitted {
+                        frozen_now = true;
+                    }
                     if ch {
                         sheet_changed = true;
                     }
@@ -942,6 +1096,9 @@ impl eframe::App for ExamApp {
                     }
                 }
             });
+            if frozen_now {
+                self.ledger_pending = true;
+            }
 
             if sheet_changed {
                 // 改动只标记脏；真正写盘由 update() 里的 400ms 防抖统一处理
@@ -1030,6 +1187,138 @@ enum LockedMode {
     Submitted { at: u64 },
 }
 
+/// 锁定页里「答题卡路径」提示的行文本（纯函数，便于单测）。
+///
+/// 返回：
+/// - 有路径：`[大字标题, 完整路径, 处置要求]`；
+/// - 无路径：`[红色告警]`——学生必须立刻举手，不能以为已经交上去了。
+fn submitted_path_notice(sheet_path: Option<&Path>) -> Vec<String> {
+    match sheet_path {
+        Some(path) => vec![
+            "答题卡已保存到：".to_string(),
+            path.display().to_string(),
+            "请立即把该文件交给监考老师（拷贝到老师指定的共享目录/移动硬盘）；\
+             删除它会导致无法再次提交。"
+                .to_string(),
+        ],
+        None => vec!["⚠ 答题卡未落盘！请立即举手联系监考".to_string()],
+    }
+}
+
+/// 冻结后的切屏次数提示（纯函数：0 次不显示，避免"本场切屏 0 次"多余占位）。
+fn frozen_switch_notice(count: u32) -> Option<String> {
+    (count > 0).then(|| format!("本场切屏 {count} 次（已冻结）"))
+}
+
+/// 锁定页的答题卡路径区块：大字标题 + 等宽可换行完整路径 + 两个操作按钮。
+///
+/// `folder_error` 由调用方持有：打开文件夹失败只把文字提示留在页面上，不 panic，
+/// 也不能让提示只活一帧（下一帧就没了的提示等于没提示）。
+fn render_submitted_path_block(
+    ui: &mut egui::Ui,
+    sheet_path: Option<&Path>,
+    folder_error: &mut Option<String>,
+) {
+    let lines = submitted_path_notice(sheet_path);
+    let Some(path) = sheet_path else {
+        // 最严重状态：卡没落盘。红色大字，不给按钮（没有东西可复制/打开）。
+        ui.colored_label(
+            egui::Color32::from_rgb(220, 40, 40),
+            egui::RichText::new(&lines[0]).size(22.0).strong(),
+        );
+        return;
+    };
+    let frame = egui::Frame::none()
+        .rounding(egui::Rounding::same(10.0))
+        .inner_margin(egui::Margin::same(16.0))
+        .fill(ui.visuals().extreme_bg_color)
+        .stroke(egui::Stroke::new(
+            2.0_f32,
+            egui::Color32::from_rgb(200, 150, 40),
+        ));
+    frame.show(ui, |ui| {
+        ui.set_max_width(760.0);
+        // 大字标题 + 完整路径（等宽、自动换行，长路径不能撑出横向滚动条）。
+        ui.label(egui::RichText::new(&lines[0]).size(24.0).strong());
+        ui.add_space(6.0);
+        ui.add(egui::Label::new(egui::RichText::new(&lines[1]).monospace().size(16.0)).wrap());
+        ui.add_space(10.0);
+        ui.label(
+            egui::RichText::new(&lines[2])
+                .size(16.0)
+                .strong()
+                .color(egui::Color32::from_rgb(200, 90, 40)),
+        );
+        ui.add_space(10.0);
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("复制路径").clicked() {
+                ui.ctx().copy_text(lines[1].clone());
+                *folder_error = None;
+            }
+            if ui.button("打开所在文件夹").clicked() {
+                match reveal_in_file_manager(path) {
+                    Ok(()) => *folder_error = None,
+                    Err(e) => *folder_error = Some(e),
+                }
+            }
+        });
+        if let Some(err) = folder_error.as_deref() {
+            ui.add_space(6.0);
+            ui.colored_label(egui::Color32::from_rgb(200, 60, 60), err);
+        }
+    });
+}
+
+/// 「打开所在文件夹」要执行的程序与参数（纯函数，便于单测）。
+///
+/// Windows 用 `explorer /select,<文件>`（打开文件夹并选中答题卡）；
+/// Linux 没有通用的"选中文件"参数，退化为 `xdg-open <目录>`。
+fn reveal_invocation(path: &Path) -> (&'static str, String) {
+    #[cfg(target_os = "windows")]
+    {
+        ("explorer.exe", format!("/select,{}", path.display()))
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let dir = path
+            .parent()
+            .filter(|dir| !dir.as_os_str().is_empty())
+            .unwrap_or(path);
+        ("xdg-open", dir.display().to_string())
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    {
+        ("", path.display().to_string())
+    }
+}
+
+/// 在文件管理器里定位答题卡。失败只返回可展示的文案，不 panic（考场里不能崩）。
+fn reveal_in_file_manager(path: &Path) -> Result<(), String> {
+    let (program, arg) = reveal_invocation(path);
+    if program.is_empty() {
+        return Err("当前平台不支持自动打开文件夹，请手动复制路径".to_string());
+    }
+    std::process::Command::new(program)
+        .arg(arg)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("打开文件夹失败：{e}；请手动复制路径"))
+}
+
+/// 到点后的锁定页：不再渲染任何题目。
+///
+/// 页面下半部放一块圆角小卡片，内容与启动欢迎弹窗一致（版本/作者/许可证等）。
+/// 用 `Frame` 而不是浮层：它在流式布局里，天然不会盖住上面的"已结束"信息。
+///
+/// #2：已交卷 / 已结束且已冻结时，必须醒目展示答题卡的**完整路径**并给出
+/// "立即交给监考"的处置要求——旧页面只写"已交卷"，学生关掉程序后根本不知道
+/// 盘上的卡在哪，老师也收不到卡。
+///
+/// 返回卡片矩形（供 debug 自检）。
+#[allow(clippy::too_many_arguments)]
 fn render_locked(
     ui: &mut egui::Ui,
     unlocked: &Unlocked,
@@ -1037,6 +1326,10 @@ fn render_locked(
     mode: LockedMode,
     review_available: bool,
     review_requested: &mut bool,
+    sheet_path: Option<&Path>,
+    focus_lost: u32,
+    frozen: bool,
+    folder_error: &mut Option<String>,
 ) -> egui::Rect {
     /// 卡片内容宽度的上限（不含内边距）
     const CARD_MAX_W: f32 = 380.0;
@@ -1058,6 +1351,19 @@ fn render_locked(
             ui.heading(title);
             ui.add_space(6.0);
             ui.label(egui::RichText::new(tip).size(13.0));
+            // #2/#3：交卷或「已结束且已冻结」时，路径与冻结的切屏次数放在
+            // 最醒目的位置（标题正下方），而不是埋在品牌卡片里。
+            if frozen {
+                ui.add_space(14.0);
+                render_submitted_path_block(ui, sheet_path, folder_error);
+                if let Some(text) = frozen_switch_notice(focus_lost) {
+                    ui.add_space(8.0);
+                    ui.colored_label(
+                        egui::Color32::from_rgb(190, 120, 0),
+                        egui::RichText::new(text).size(16.0).strong(),
+                    );
+                }
+            }
             ui.add_space(14.0);
             ui.label(format!("场次 #{}", unlocked.session_id));
             ui.label(format!("结束时间：{}", unlocked.end));
@@ -1496,15 +1802,53 @@ fn submit_blocked_reason(sheet: &common::answer_sheet::AnswerSheet) -> Option<St
     }
 }
 
+/// 冻结答题卡：交卷/到点收卷共用入口。
+///
+/// **只写一次**：`freeze` 本身幂等，这里也先判 `submitted`——已经交卷的卡不能再
+/// 覆盖 `focus_lost`（否则交卷后界面上的累计值会继续漂移，与卡里冻结的值对不上）。
+fn freeze_sheet(sheet: &mut common::answer_sheet::AnswerSheet, now_unix: u64, focus_lost: u32) {
+    if sheet.submitted {
+        return;
+    }
+    // 先写切屏次数再冻结：冻结后 `set_answer` 等写入口全部关闭，字段只能在这里定稿。
+    sheet.focus_lost = focus_lost;
+    sheet.freeze(now_unix);
+}
+
+/// 交卷是否仍需要计数切屏（纯函数，便于单测）。
+///
+/// 已交卷 / 已到结束时间后**不再累计**：`focus_lost` 必须冻结在交卷那一刻，
+/// 否则学生交卷后继续切屏会让卡里的取证值与监考看到的数字对不上。
+fn should_count_focus(stage_is_paper: bool, expired: bool, submitted: bool) -> bool {
+    stage_is_paper && !expired && !submitted
+}
+
+/// 启动时是否要拦截（纯函数，便于单测）。
+///
+/// 只有「本次没有恢复出答题卡」且账本可读/损坏时才拦；已有卡（含已交卷卡）
+/// 走正常已交卷/回看页——那是学生自己的卡，不能因为本机有旧账本把人挡在外面。
+fn should_block_new_sheet(
+    has_restored_card: bool,
+    state: &crate::submission_ledger::LedgerState,
+) -> bool {
+    !has_restored_card && !matches!(state, crate::submission_ledger::LedgerState::None)
+}
+
 /// 尝试交卷：整卡超限时**不冻结**并返回原因。
 ///
 /// 题号卡与页内按钮都走这里，保证两条路径的判定完全一致；抽成函数也便于单测
 /// 「被拒绝时 `submitted` 仍为 false」——冻结是不可逆的，一旦置位学生就改不回来。
-fn try_submit(sheet: &mut common::answer_sheet::AnswerSheet, now_unix: u64) -> Result<(), String> {
+///
+/// `focus_lost` 是交卷那一刻的切屏累计（#3），与冻结一起写进答题卡。
+fn try_submit(
+    sheet: &mut common::answer_sheet::AnswerSheet,
+    now_unix: u64,
+    focus_lost: u32,
+) -> Result<(), String> {
     if let Some(reason) = submit_blocked_reason(sheet) {
         return Err(reason);
     }
-    sheet.freeze(now_unix);
+    freeze_sheet(sheet, now_unix, focus_lost);
     Ok(())
 }
 
@@ -2072,6 +2416,7 @@ fn render_paper(
     confirm_at: &mut Option<Instant>,
     now_instant: Instant,
     now_unix: u64,
+    focus_lost: u32,
 ) -> (egui::Vec2, bool, Option<String>) {
     let mut changed = false;
     let mut notice: Option<String> = None;
@@ -2147,7 +2492,8 @@ fn render_paper(
                     if confirm_active {
                         // 交卷前硬校验：整卡超限时**不冻结**（冻结就改不回来了，
                         // 而且 seal 会失败 → 学生「已交卷」却没有答题卡）。
-                        match try_submit(sheet, now_unix) {
+                        // #3：切屏次数随冻结写进卡；#4：调用方据此写提交账本。
+                        match try_submit(sheet, now_unix, focus_lost) {
                             Ok(()) => {
                                 *confirm_at = None;
                                 changed = true;
@@ -2600,6 +2946,9 @@ impl ExamApp {
                 // 没有可写目录（见 `answer_sheet_path`）：已经提示过，别再每帧重试，
                 // 否则界面会无限重绘、CPU 一直转。
                 self.sheet_dirty = false;
+                // 即使卡没写成功，交卷这件事也发生了：仍尝试写提交账本，
+                // 让"本机已交卷"的拦截尽量生效（账本三处里用户目录/注册表不依赖卡路径）。
+                self.flush_submission_ledger();
                 return;
             }
         };
@@ -2618,11 +2967,66 @@ impl ExamApp {
             Ok(()) => {
                 self.sheet_dirty = false;
                 self.save_error = None;
+                // #4：答题卡落盘成功之后才写提交账本——账本用来拦"删卡重考"，
+                // 若卡都没写成功就先写账本，会把没真正交成的学生永久拦在门外。
+                self.flush_submission_ledger();
             }
             Err(e) => {
                 // 保存失败必须让学生/监考看见：静默失败等于答题卡丢了
                 self.save_error = Some(format!("保存答题卡失败：{e}\n路径：{}", path.display()));
             }
+        }
+    }
+
+    /// 交卷成功后写提交账本（#4「一机一次提交」）。best-effort，不阻断交卷。
+    ///
+    /// 三处位置全失败时写 `save_error`（常驻顶部提示）：老师必须知道
+    /// "重启后本机可能还能再考"——否则会以为拦截生效了。
+    fn flush_submission_ledger(&mut self) {
+        if !self.ledger_pending {
+            return;
+        }
+        let Some((k_manifest, student, session, fingerprint, at)) = ({
+            match (&self.stage, &self.sheet) {
+                (Stage::Paper(u), Some(sheet)) if sheet.submitted => Some((
+                    u.k_manifest,
+                    u.student_id,
+                    u.session_id,
+                    u.paper.fingerprint(),
+                    sheet
+                        .submitted_unix
+                        .unwrap_or_else(|| now_or_wall_clock(None)),
+                )),
+                _ => None,
+            }
+        }) else {
+            return;
+        };
+        // 只尝试一次：失败也置回 false，避免每帧重复写盘/重复告警。
+        self.ledger_pending = false;
+        let paths = crate::submission_ledger::LedgerPaths::for_machine(
+            self.sheet_path.as_deref().and_then(std::path::Path::parent),
+        );
+        let record =
+            crate::submission_ledger::SubmissionRecord::new(student, session, &fingerprint, at);
+        let report = crate::submission_ledger::write_record(&k_manifest, &record, &paths);
+        if report.any_written() {
+            eprintln!(
+                "提交账本已写入 {} 处：{}",
+                report.written.len(),
+                report.written.join("；")
+            );
+        } else {
+            let msg = format!(
+                "⚠ 提交账本写入失败（不影响已交卷，但重启后本机可能还能再次作答，\
+                 请告知监考）：{}",
+                report.errors.join("；")
+            );
+            // 已有告警（如损坏卡备份失败）不能被覆盖掉。
+            self.save_error = Some(match self.save_error.take() {
+                Some(prev) => format!("{prev}\n{msg}"),
+                None => msg,
+            });
         }
     }
 }
@@ -2695,6 +3099,7 @@ mod tests {
             submitted: false,
             submitted_unix: None,
             chosen_code_languages: Default::default(),
+            focus_lost: 0,
         };
         let ctx = egui::Context::default();
         let input = egui::RawInput {
@@ -2890,6 +3295,7 @@ mod tests {
                     &mut confirm_at,
                     Instant::now(),
                     0,
+                    0,
                 );
             });
         });
@@ -3007,6 +3413,7 @@ mod tests {
                     true,
                     &mut confirm_at,
                     Instant::now(),
+                    0,
                     0,
                 );
             });
@@ -3132,6 +3539,7 @@ mod tests {
             submitted: false,
             submitted_unix: None,
             chosen_code_languages: Default::default(),
+            focus_lost: 0,
         };
         let ctx = egui::Context::default();
         let input = || egui::RawInput {
@@ -3175,6 +3583,7 @@ mod tests {
             submitted: false,
             submitted_unix: None,
             chosen_code_languages: Default::default(),
+            focus_lost: 0,
         };
         assert!(sheet.set_answer(0, essay_value("第一行\n第二行"), 100));
         assert_eq!(sheet.answers[0].as_deref(), Some("第一行\n第二行"));
@@ -3197,6 +3606,7 @@ mod tests {
             submitted: false,
             submitted_unix: None,
             chosen_code_languages: Default::default(),
+            focus_lost: 0,
         }
     }
 
@@ -3310,18 +3720,120 @@ mod tests {
         const LIMIT: usize = common::answer_sheet::MAX_TOTAL_ANSWER_BYTES;
 
         let mut over = answer_sheet_with(&[LIMIT + 1]);
-        let err = try_submit(&mut over, 123).expect_err("超限必须拒绝交卷");
+        let err = try_submit(&mut over, 123, 0).expect_err("超限必须拒绝交卷");
         assert!(err.contains("未交卷"));
         assert!(
             !over.submitted,
             "被拒绝时绝不能置 submitted（否则学生改不回来、也没有卡）"
         );
         assert_eq!(over.submitted_unix, None);
+        assert_eq!(over.focus_lost, 0, "被拒绝时也不能写切屏次数");
 
         let mut fit = answer_sheet_with(&[LIMIT]);
-        try_submit(&mut fit, 123).expect("恰好 16 MiB 可以交卷");
+        try_submit(&mut fit, 123, 0).expect("恰好 16 MiB 可以交卷");
         assert!(fit.submitted);
         assert_eq!(fit.submitted_unix, Some(123), "交卷时间必须一并写入");
+    }
+
+    /// 交卷/到点收卷：切屏累计随冻结写进卡，交卷后不再覆盖（#3）。
+    #[test]
+    fn submit_freezes_focus_count_once() {
+        let mut sheet = answer_sheet_with(&[2]);
+        try_submit(&mut sheet, 123, 4).expect("正常卡可以交卷");
+        assert!(sheet.submitted);
+        assert_eq!(sheet.focus_lost, 4, "冻结时写入交卷那一刻的切屏次数");
+
+        // 交卷后再触发冻结（例如到点收卷晚到一帧）不得改掉已冻结的值。
+        freeze_sheet(&mut sheet, 999, 9);
+        assert_eq!(sheet.submitted_unix, Some(123), "首次交卷时间不可被改写");
+        assert_eq!(sheet.focus_lost, 4, "交卷后切屏次数不能再变");
+
+        // 提交后不再计数（纯逻辑级：GUI 用 should_count_focus 当门闩）。
+        let mut count = sheet.focus_lost;
+        for focused in [false, true, false, true] {
+            if should_count_focus(true, false, sheet.submitted) {
+                count += u32::from(!focused);
+            }
+        }
+        assert_eq!(count, 4, "提交后计数不得增长");
+        assert!(!should_count_focus(true, false, true), "已交卷必须停止计数");
+        assert!(!should_count_focus(true, true, false), "已结束必须停止计数");
+        assert!(should_count_focus(true, false, false), "作答中必须计数");
+        assert!(!should_count_focus(false, false, false), "非试卷阶段不计数");
+    }
+
+    /// 提交账本命中/损坏且本次没有恢复出答题卡 → 拦截；已有卡 → 正常放行。
+    #[test]
+    fn blocked_page_only_when_no_sheet_restored() {
+        use crate::submission_ledger::{LedgerState, SubmissionRecord};
+        let found = LedgerState::Found(SubmissionRecord::new(1, 1, "ab", 5));
+        assert!(
+            should_block_new_sheet(false, &found),
+            "无卡 + 有账本 → 拦截"
+        );
+        assert!(
+            should_block_new_sheet(false, &LedgerState::Corrupted),
+            "无卡 + 账本损坏 → 按 fail-closed 拦截"
+        );
+        assert!(
+            !should_block_new_sheet(false, &LedgerState::None),
+            "无卡 + 无账本 → 正常开考"
+        );
+        assert!(
+            !should_block_new_sheet(true, &found),
+            "已有答题卡（含已交卷卡）→ 走正常已交卷/回看页"
+        );
+    }
+
+    /// 锁定页路径提示：有路径显示完整路径 + 处置要求；无路径显示红色告警。
+    #[test]
+    fn submitted_path_notice_shows_path_or_red_warning() {
+        let path = std::path::Path::new("D:/考试/answers-2021001-1-ab12cd34.eea");
+        let lines = submitted_path_notice(Some(path));
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        assert_eq!(lines[0], "答题卡已保存到：");
+        assert_eq!(lines[1], path.display().to_string(), "必须给完整路径");
+        assert!(
+            lines[2].contains("监考老师") && lines[2].contains("删除它会导致无法再次提交"),
+            "处置要求要写清交给监考、删除后果：{}",
+            lines[2]
+        );
+
+        let none = submitted_path_notice(None);
+        assert_eq!(none.len(), 1);
+        assert!(
+            none[0].contains("答题卡未落盘") && none[0].contains("监考"),
+            "未落盘必须红字告警：{}",
+            none[0]
+        );
+    }
+
+    /// 「本场切屏 N 次（已冻结）」只在 N>0 时显示。
+    #[test]
+    fn frozen_switch_notice_only_when_positive() {
+        assert_eq!(frozen_switch_notice(0), None);
+        let text = frozen_switch_notice(3).expect("3 次应显示");
+        assert!(text.contains("本场切屏 3 次"), "{text}");
+        assert!(text.contains("已冻结"), "{text}");
+    }
+
+    /// 「打开所在文件夹」的参数：Windows 必须选中文件，Linux 打开目录。
+    #[test]
+    fn reveal_invocation_targets_the_answer_sheet() {
+        let path = std::path::Path::new("D:/考试/answers-2021001-1-ab12cd34.eea");
+        let (program, arg) = reveal_invocation(path);
+        #[cfg(target_os = "windows")]
+        {
+            assert_eq!(program, "explorer.exe");
+            assert!(arg.starts_with("/select,"), "Windows 要选中文件：{arg}");
+            assert!(arg.ends_with("answers-2021001-1-ab12cd34.eea"), "{arg}");
+        }
+        #[cfg(target_os = "linux")]
+        {
+            assert_eq!(program, "xdg-open");
+            assert_eq!(arg, "D:/考试");
+        }
+        let _ = (program, arg);
     }
 
     /// 交卷确认只在 5 秒内有效。
@@ -3401,6 +3913,139 @@ mod tests {
         assert_eq!(recovered_seq("a.eea.recovered.bak", prefix), None);
         assert_eq!(recovered_seq("a.eea.recovered.", prefix), None);
         assert_eq!(recovered_seq("other", prefix), None);
+    }
+
+    /// 造一个只用于锁定页渲染测试的 `Unlocked`（空试卷，锁定页不需要题目）。
+    fn locked_page_unlocked() -> workflow::Unlocked {
+        let paper = divider_test_paper(0, 0);
+        workflow::Unlocked {
+            student_id: 2021001,
+            session_id: 1,
+            start: "2026-01-01T09:00:00+08:00".to_string(),
+            end: "2026-01-01T11:00:00+08:00".to_string(),
+            end_unix: 0,
+            net: None,
+            paper,
+            key_source: workflow::KeySource::Package,
+            k_manifest: [0u8; 32],
+            student_review: common::model::StudentReviewPolicy::None,
+            capture_guard: true,
+        }
+    }
+
+    /// 收集一帧里 egui 真正提交的文本（程序自报，不依赖截图）。
+    fn frame_texts(output: egui::FullOutput) -> Vec<String> {
+        output
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) => Some(text.galley.text().to_string()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn render_locked_frame(
+        sheet_path: Option<&std::path::Path>,
+        focus_lost: u32,
+        frozen: bool,
+    ) -> Vec<String> {
+        let unlocked = locked_page_unlocked();
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1200.0, 1000.0),
+            )),
+            ..Default::default()
+        };
+        let mut review_requested = false;
+        let mut folder_error: Option<String> = None;
+        let output = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let _ = render_locked(
+                    ui,
+                    &unlocked,
+                    None,
+                    LockedMode::Submitted { at: 1_700_000_000 },
+                    false,
+                    &mut review_requested,
+                    sheet_path,
+                    focus_lost,
+                    frozen,
+                    &mut folder_error,
+                );
+            });
+        });
+        frame_texts(output)
+    }
+
+    /// #2：已交卷页必须真的画出「答题卡已保存到：」+ 完整路径 + 处置要求 + 两个按钮。
+    ///
+    /// 用 egui 自报的文本 shapes 断言（AGENTS.md 禁止用截图判断 GUI 布局）。
+    #[test]
+    fn locked_page_renders_path_and_buttons() {
+        let path = std::path::Path::new("D:/考试/answers-2021001-1-ab12cd34.eea");
+        let texts = render_locked_frame(Some(path), 3, true);
+        let joined = texts.join("\n");
+        let path_text = path.display().to_string();
+        assert!(joined.contains("答题卡已保存到："), "缺大字标题：{joined}");
+        assert!(joined.contains(&path_text), "必须给完整路径：{joined}");
+        assert!(
+            joined.contains("请立即把该文件交给监考老师"),
+            "必须写清交给监考：{joined}"
+        );
+        assert!(
+            joined.contains("删除它会导致无法再次提交"),
+            "必须写清删除后果：{joined}"
+        );
+        assert!(
+            texts.iter().any(|t| t == "复制路径"),
+            "缺「复制路径」按钮：{texts:?}"
+        );
+        assert!(
+            texts.iter().any(|t| t == "打开所在文件夹"),
+            "缺「打开所在文件夹」按钮：{texts:?}"
+        );
+    }
+
+    /// #2：路径缺失时必须红字告警（而不是静默显示"已交卷"）。
+    #[test]
+    fn locked_page_without_path_warns() {
+        let texts = render_locked_frame(None, 0, true);
+        let joined = texts.join("\n");
+        assert!(
+            joined.contains("答题卡未落盘") && joined.contains("监考"),
+            "未落盘必须醒目告警：{joined}"
+        );
+    }
+
+    /// #3：冻结后的切屏次数显示在锁定页；0 次不显示。
+    #[test]
+    fn locked_page_shows_frozen_switch_count() {
+        let path = std::path::Path::new("D:/考试/answers-2021001-1-ab12cd34.eea");
+        let texts = render_locked_frame(Some(path), 3, true);
+        assert!(
+            texts.iter().any(|t| t == "本场切屏 3 次（已冻结）"),
+            "{texts:?}"
+        );
+        let zero = render_locked_frame(Some(path), 0, true);
+        assert!(
+            !zero.iter().any(|t| t.contains("本场切屏")),
+            "0 次不应显示切屏提示：{zero:?}"
+        );
+    }
+
+    /// 未冻结（例如超限拒绝冻结的到点页面）不应显示"已保存到"提示。
+    #[test]
+    fn locked_page_without_freeze_has_no_path_notice() {
+        let path = std::path::Path::new("D:/考试/answers-2021001-1-ab12cd34.eea");
+        let texts = render_locked_frame(Some(path), 0, false);
+        let joined = texts.join("\n");
+        assert!(
+            !joined.contains("答题卡已保存到："),
+            "卡没冻结就不该声称已保存：{joined}"
+        );
     }
 }
 

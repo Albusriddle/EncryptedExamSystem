@@ -59,6 +59,14 @@ impl FocusAudit {
         self.blur_count
     }
 
+    /// 本场「离开窗口」次数（交卷时写进答题卡的 `focus_lost`）。
+    ///
+    /// 与 `blur_count` 是同一个值；单独暴露 `count()` 是为了让"写卡"与"界面显示"
+    /// 用同一个入口，避免以后新增计数口径时两处对不上。
+    pub fn count(&self) -> u32 {
+        self.blur_count
+    }
+
     /// 喂入当前焦点状态。返回是否发生了跳变。
     ///
     /// `now_unix` 用本机时间：审计是本地记录，与网络时间门禁无关。

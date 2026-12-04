@@ -59,6 +59,12 @@ pub enum AnswerSheetError {
     Io(#[from] std::io::Error),
 }
 
+/// serde 跳过零值的辅助函数：旧版工具不认识 `focus_lost` 字段，
+/// 零值不写盘可以让"没有切屏记录"的卡与旧格式**逐字节一致**。
+fn is_zero(v: &u32) -> bool {
+    *v == 0
+}
+
 /// 一名学生的答题卡。
 ///
 /// `answers` 与 `qids` 等长同序：`None` 表示未作答，`Some("")` 表示作答但留空。
@@ -86,6 +92,17 @@ pub struct AnswerSheet {
     /// 不参与判分，也不影响试卷指纹。旧 v1 答题卡没有该字段。
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub chosen_code_languages: std::collections::BTreeMap<String, String>,
+    /// 本场考试学生「离开窗口」的次数（交卷/到点收卷时冻结写入）。
+    ///
+    /// 为什么要写进答题卡：切屏审计是**同目录的另一个 JSONL 文件**，老师收卡时
+    /// 可能只拿走 `.eea`；把次数写进卡里并随交卷冻结，学生事后删改审计文件也
+    /// 影响不了这一项。仅作考务参考，不参与判分，不影响试卷指纹。
+    ///
+    /// 兼容性：字段是新加的，**旧卡没有它时 serde default 为 0**（旧版本学生端
+    /// 不记录切屏，视为零次）；旧版 builder/校验工具反序列化时会忽略未知字段，
+    /// 所以文件版本号保持 2 不变，不需要同步升级两边。
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub focus_lost: u32,
 }
 
 impl AnswerSheet {
@@ -111,6 +128,7 @@ impl AnswerSheet {
             submitted: false,
             submitted_unix: None,
             chosen_code_languages: std::collections::BTreeMap::new(),
+            focus_lost: 0,
         }
     }
 
@@ -537,10 +555,12 @@ mod tests {
     fn v1_card_without_language_field_is_readable() {
         let mut s = sheet();
         s.set_answer(0, Some("B".into()), 1001);
-        // 手工构造 v1 落盘字节：旧魔数、版本 1、JSON 里没有 chosen_code_languages。
+        // 手工构造 v1 落盘字节：旧魔数、版本 1、JSON 里没有 chosen_code_languages，
+        // 也没有切屏次数（v1 学生端不记录切屏）。
         let mut v1 = serde_json::to_value(&s).unwrap();
         v1["version"] = serde_json::json!(1);
         v1.as_object_mut().unwrap().remove("chosen_code_languages");
+        v1.as_object_mut().unwrap().remove("focus_lost");
         let plaintext = serde_json::to_vec(&v1).unwrap();
         let key = answer_key(&[12u8; 32], &s.paper_fingerprint).unwrap();
         let ct = crypto::encrypt(
@@ -559,7 +579,42 @@ mod tests {
         let back = open(&[12u8; 32], &bytes).expect("旧 v1 卡必须仍可读");
         assert_eq!(back.version, VERSION, "读入后统一升为当前版本");
         assert!(back.chosen_code_languages.is_empty());
+        assert_eq!(back.focus_lost, 0, "旧卡没有切屏次数字段时默认 0");
         assert_eq!(back.answers[0].as_deref(), Some("B"));
+    }
+
+    /// 切屏次数必须随答题卡加解密往返，且冻结后不可再改。
+    #[test]
+    fn focus_lost_roundtrip_and_frozen() {
+        let mut s = sheet();
+        s.focus_lost = 3;
+        s.freeze(1234);
+        let k = [13u8; 32];
+        let bytes = seal(&k, &s).unwrap();
+        let back = open(&k, &bytes).unwrap();
+        assert_eq!(back.focus_lost, 3, "切屏次数必须随卡往返");
+        assert_eq!(back.submitted_unix, Some(1234));
+    }
+
+    /// 零次切屏不写字段：旧版工具看到的 JSON 与旧格式一致（兼容性）。
+    #[test]
+    fn zero_focus_lost_is_omitted_from_json() {
+        let mut s = sheet();
+        let value = serde_json::to_value(&s).unwrap();
+        assert!(
+            value.get("focus_lost").is_none(),
+            "0 次不应写盘（旧工具不认识该字段）：{value}"
+        );
+
+        s.focus_lost = 2;
+        let value = serde_json::to_value(&s).unwrap();
+        assert_eq!(value["focus_lost"], serde_json::json!(2));
+
+        // 反过来：缺字段的 JSON 读回来是 0（旧卡兼容）。
+        let mut stripped = serde_json::to_value(&s).unwrap();
+        stripped.as_object_mut().unwrap().remove("focus_lost");
+        let back: AnswerSheet = serde_json::from_value(stripped).unwrap();
+        assert_eq!(back.focus_lost, 0);
     }
 
     #[test]
