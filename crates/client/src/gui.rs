@@ -561,16 +561,6 @@ impl ExamApp {
     }
 }
 
-/// 题干**不可选中复制**（与网页端的 `user-select: none` 对齐）。
-///
-/// egui 的 `Label` 默认 `selectable_labels = true`：学生可以拖选或三击选中整段
-/// 题干，再 `Ctrl+C` 原样带出考场——「防截屏」挡得住截图，却挡不住这条捷径。
-/// 这里在每帧开头全局关掉选中；代码题的答案框是 `TextEdit`，选区由它自己维护，
-/// 不受这个开关影响，学生照样能改答案。
-fn forbid_label_selection(ctx: &egui::Context) {
-    ctx.style_mut(|style| style.interaction.selectable_labels = false);
-}
-
 impl eframe::App for ExamApp {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         // 关窗前立即落盘，避免丢掉最后 400ms 的输入
@@ -578,8 +568,6 @@ impl eframe::App for ExamApp {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        // 题干不可选中：先关掉 egui 的 label 选中，下面的文案才不会被 Ctrl+A 带走。
-        forbid_label_selection(ctx);
         // 切屏审计：只在试卷阶段计数（登录页/欢迎页的焦点变化不是"切屏"）。
         // 第一帧只记状态、不写事件（见 FocusAudit::update）。
         // **交卷/到点收卷后不再计数**：冻结进答题卡的 `focus_lost` 必须等于
@@ -2686,6 +2674,22 @@ fn question_divider(ui: &mut egui::Ui) {
     ui.add_space(13.0);
 }
 
+/// 试卷子树**不可选中复制**（与网页端的 `user-select: none` 对齐）。
+///
+/// egui 的 `Label` 默认 `selectable_labels = true`：学生可以拖选或三击选中整段
+/// 题干，再 `Ctrl+C` 原样带出考场——「防截屏」挡得住截图，却挡不住这条捷径。
+///
+/// **只在 [`render_paper`] 入口调用**：`Ui::style_mut` 只影响该 `Ui` 及其子 `Ui`，
+/// 不碰 `Context` 的全局样式。早先是每帧在 [`eframe::App::update`] 里用
+/// `ctx.style_mut(...)` 全局关掉的，结果把 `Stage::Blocked` 拦截页的期望路径、
+/// 顶部保存失败 / 账本失败错误条也一起关进了不可复制——那些恰恰是学生要发给
+/// 监考排障的信息（路径要复制给老师找卡）。只读回看页同样走 `render_paper`，
+/// 也一并受保护。代码题的答案框是 `TextEdit`，选区由它自己维护，不受这个开关
+/// 影响，学生照样能改 / 复制自己的答案。
+fn lock_paper_text_selection(ui: &mut egui::Ui) {
+    ui.style_mut().interaction.selectable_labels = false;
+}
+
 /// 渲染试卷。返回（滚动偏移, 是否有改动, 需要显示给学生的一条提示）。
 #[allow(clippy::too_many_arguments)]
 fn render_paper(
@@ -2700,6 +2704,8 @@ fn render_paper(
     now_unix: u64,
     focus_lost: u32,
 ) -> (egui::Vec2, bool, Option<String>) {
+    // 入口第一行：只锁本子树（试卷）的 label 选中；调用方之后不再往同一个 Ui 画别的内容。
+    lock_paper_text_selection(ui);
     let mut changed = false;
     let mut notice: Option<String> = None;
     let mut qidx = 0usize;
@@ -4604,6 +4610,330 @@ mod tests {
         frame_texts(output)
     }
 
+    /// 跑一帧无头 egui：固定视口，把 `CentralPanel` 的根 Ui 交给 `ui_build` 画内容。
+    ///
+    /// 拖选 / 复制必须**分帧**模拟：egui 的 label 选中状态在 `begin_pass` / `end_pass`
+    /// 之间维护，把「按下」和「松开」放进同一帧时 `is_pointer_button_down_on()` 为
+    /// false，拖动根本不会生效——那样测出来的「复制不到」是假阴性。
+    fn run_ui_frame(
+        ctx: &egui::Context,
+        events: Vec<egui::Event>,
+        ui_build: &mut dyn FnMut(&mut egui::Ui),
+    ) -> egui::FullOutput {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1200.0, 1000.0),
+            )),
+            events,
+            ..Default::default()
+        };
+        ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| ui_build(ui));
+        })
+    }
+
+    /// 收集一帧里所有文本 shape 的（文本, 矩形）：label 的拖选区域就是它。
+    fn text_shape_rects(output: &egui::FullOutput) -> Vec<(String, egui::Rect)> {
+        fn walk(shape: &egui::Shape, out: &mut Vec<(String, egui::Rect)>) {
+            match shape {
+                egui::Shape::Text(text) => {
+                    let rect = egui::Rect::from_min_size(text.pos, text.galley.size());
+                    out.push((text.galley.text().to_owned(), rect));
+                }
+                egui::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        walk(shape, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut rects = Vec::new();
+        for clipped in &output.shapes {
+            walk(&clipped.shape, &mut rects);
+        }
+        rects
+    }
+
+    /// 找本帧里第一个包含 `needle` 的文本 shape 的矩形（找不到直接失败：拖选坐标不可瞎猜）。
+    fn find_text_rect(output: &egui::FullOutput, needle: &str) -> egui::Rect {
+        text_shape_rects(output)
+            .into_iter()
+            .find(|(text, _)| text.contains(needle))
+            .unwrap_or_else(|| panic!("本帧没有画出「{needle}」，无法定位拖选区域"))
+            .1
+    }
+
+    /// 模拟「按下 → 拖动 → 松开 → Ctrl+C」，返回 egui 这一帧交给系统的剪贴板文本。
+    fn drag_copy_text(
+        ctx: &egui::Context,
+        ui_build: &mut dyn FnMut(&mut egui::Ui),
+        from: egui::Pos2,
+        to: egui::Pos2,
+    ) -> String {
+        let modifiers = egui::Modifiers::default();
+        // 第 1 帧：按下起点，egui 在这里创建选区（此时 primary = secondary）。
+        run_ui_frame(
+            ctx,
+            vec![
+                egui::Event::PointerMoved(from),
+                egui::Event::PointerButton {
+                    pos: from,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers,
+                },
+            ],
+            ui_build,
+        );
+        // 第 2 帧：按钮保持按下、多次移动，primary 光标才会移到终点。
+        let halfway = from + (to - from) * 0.5;
+        run_ui_frame(
+            ctx,
+            vec![
+                egui::Event::PointerMoved(halfway),
+                egui::Event::PointerMoved(egui::pos2(halfway.x, to.y)),
+                egui::Event::PointerMoved(to),
+            ],
+            ui_build,
+        );
+        // 第 3 帧：松开。
+        run_ui_frame(
+            ctx,
+            vec![egui::Event::PointerButton {
+                pos: to,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers,
+            }],
+            ui_build,
+        );
+        // 第 4 帧：Ctrl+C；egui 在 label 的 on_label / TextEdit 的 events 里处理。
+        run_ui_frame(ctx, vec![egui::Event::Copy], ui_build)
+            .platform_output
+            .copied_text
+    }
+
+    /// 造一份只含一道题干的最小试卷（题干用真实 Markdown，可含围栏代码块）。
+    fn paper_with_stem(stem: &str) -> (workflow::Unlocked, common::answer_sheet::AnswerSheet) {
+        let mut item = divider_test_item("stem1");
+        item.stem = stem.to_string();
+        let mut paper = common::picker::Paper {
+            student_id: 1,
+            session_id: 1,
+            sections: Vec::new(),
+        };
+        paper.sections.push(common::picker::PaperSection {
+            exam_id: "sec1".to_string(),
+            title: "第1大题".to_string(),
+            items: vec![item],
+            parts: Vec::new(),
+        });
+        let sheet = common::answer_sheet::AnswerSheet::from_paper(&paper, 1, 1, 0);
+        let unlocked = workflow::Unlocked {
+            student_id: 1,
+            session_id: 1,
+            start: "2026-01-01T09:00:00+08:00".to_string(),
+            end: "2026-01-01T11:00:00+08:00".to_string(),
+            end_unix: 0,
+            net: None,
+            paper,
+            key_source: workflow::KeySource::Package,
+            k_manifest: [0u8; 32],
+            student_review: common::model::StudentReviewPolicy::None,
+            capture_guard: true,
+        };
+        (unlocked, sheet)
+    }
+
+    /// 题干（含围栏代码块）在**真实试卷入口** `render_paper` 里复制不到。
+    ///
+    /// 只断言 `style` 字段属于自证（旧测试就栽在这里）：这里走完整的
+    /// 「按下 → 拖动 → 松开 → Ctrl+C」事件序列，断言最终交给剪贴板的内容。
+    /// 带**正向对照**：同一条渲染路径不关选中时必须能复制到，否则负向断言是空转。
+    #[test]
+    fn paper_stem_text_cannot_be_selected_copied() {
+        let stem = "机密题干 ABC\n```\ncode_secret\n```";
+
+        // 正向对照：不调用 lock_paper_text_selection 时，拖选 + Ctrl+C 能带走题干与代码块。
+        let ctx = egui::Context::default();
+        let mut plain = |ui: &mut egui::Ui| render_stem(ui, stem);
+        let layout = run_ui_frame(&ctx, vec![], &mut plain);
+        let paragraph = find_text_rect(&layout, "机密题干 ABC");
+        let code = find_text_rect(&layout, "code_secret");
+        // 从题干行首拖到代码块行尾（多 label 选区），覆盖整段题干 + 代码块。
+        let from = paragraph.left_center() + egui::vec2(2.0, 0.0);
+        let to = code.right_center() - egui::vec2(2.0, 0.0);
+        let copied = drag_copy_text(&ctx, &mut plain, from, to);
+        assert!(
+            copied.contains("机密题干 ABC"),
+            "正向对照没选中题干（事件序列或坐标有问题）：{copied:?}"
+        );
+        assert!(
+            copied.contains("code_secret"),
+            "正向对照没选中代码块：{copied:?}"
+        );
+
+        // 负向：同一份题干走真实 render_paper（入口第一行已 lock），复制不到任何内容。
+        let ctx = egui::Context::default();
+        let (unlocked, mut sheet) = paper_with_stem(stem);
+        let mut nav = crate::nav::NavState::default();
+        let mut confirm_at: Option<Instant> = None;
+        let mut paper = |ui: &mut egui::Ui| {
+            let _ = render_paper(
+                ui,
+                &unlocked,
+                &mut nav,
+                None,
+                &mut sheet,
+                true,
+                &mut confirm_at,
+                Instant::now(),
+                0,
+                0,
+            );
+        };
+        let layout = run_ui_frame(&ctx, vec![], &mut paper);
+        // 先确认内容真的画出来了：否则「复制不到」可能只是题干根本没渲染。
+        let paragraph = find_text_rect(&layout, "机密题干 ABC");
+        let code = find_text_rect(&layout, "code_secret");
+        // 从题干行首拖到代码块行尾（多 label 选区），覆盖整段题干 + 代码块。
+        let from = paragraph.left_center() + egui::vec2(2.0, 0.0);
+        let to = code.right_center() - egui::vec2(2.0, 0.0);
+        let copied = drag_copy_text(&ctx, &mut paper, from, to);
+        assert!(
+            copied.is_empty(),
+            "试卷子树必须复制不到题干，实际剪贴板：{copied:?}"
+        );
+    }
+
+    /// 防复制只作用于试卷子树，不能泄漏成全局：Blocked 拦截页的路径 / 顶部错误条要能复制。
+    #[test]
+    fn paper_text_selection_lock_is_scoped_to_paper() {
+        let ctx = egui::Context::default();
+        // `Cell` 避免「闭包还在用 → 外部变量仍被可变借用」的冲突（闭包要跨帧复用）。
+        let in_ui = std::cell::Cell::new(true);
+        let in_ctx = std::cell::Cell::new(false);
+        let mut locked = |ui: &mut egui::Ui| {
+            lock_paper_text_selection(ui);
+            in_ui.set(ui.style().interaction.selectable_labels);
+            in_ctx.set(ui.ctx().style().interaction.selectable_labels);
+            ui.label("机密题干 ABC");
+        };
+        let layout = run_ui_frame(&ctx, vec![], &mut locked);
+        assert!(!in_ui.get(), "试卷子树必须关掉 label 选中");
+        assert!(in_ctx.get(), "锁不能写回 Context 全局样式");
+        // 关掉之后真的复制不到（不是只改了个布尔字段）。
+        let rect = find_text_rect(&layout, "机密题干 ABC");
+        let copied_locked = drag_copy_text(
+            &ctx,
+            &mut locked,
+            rect.left_center() + egui::vec2(2.0, 0.0),
+            rect.right_center() - egui::vec2(2.0, 0.0),
+        );
+        assert!(
+            copied_locked.is_empty(),
+            "关掉选中后拖选 + Ctrl+C 必须复制不到：{copied_locked:?}"
+        );
+
+        // 正向对照：同一个 label、同样的拖选/复制事件，不调用 lock 时必须能整段复制；
+        // 否则上一条「复制不到」可能只是事件序列/坐标不对（egui 升级时会假绿）。
+        let mut plain = |ui: &mut egui::Ui| {
+            ui.label("机密题干 ABC");
+        };
+        let layout = run_ui_frame(&ctx, vec![], &mut plain);
+        let rect = find_text_rect(&layout, "机密题干 ABC");
+        let copied = drag_copy_text(
+            &ctx,
+            &mut plain,
+            rect.left_center() + egui::vec2(2.0, 0.0),
+            rect.right_center() - egui::vec2(2.0, 0.0),
+        );
+        assert_eq!(
+            copied, "机密题干 ABC",
+            "正向对照：不关选中时同样操作必须能复制整段题干"
+        );
+
+        // 另起一帧渲染普通 label（模拟 Stage::Blocked 拦截页的路径/错误条）：
+        // 同一个 ctx、不调用 lock，拖选 + Ctrl+C 必须能复制。
+        let mut blocked_page = |ui: &mut egui::Ui| {
+            ui.label("本机已交卷，不能再次作答");
+        };
+        let layout = run_ui_frame(&ctx, vec![], &mut blocked_page);
+        let rect = find_text_rect(&layout, "本机已交卷");
+        let copied = drag_copy_text(
+            &ctx,
+            &mut blocked_page,
+            rect.left_center() + egui::vec2(2.0, 0.0),
+            rect.right_center() - egui::vec2(2.0, 0.0),
+        );
+        assert_eq!(
+            copied, "本机已交卷，不能再次作答",
+            "Blocked 页文案必须仍可选中复制（学生要能发给监考）"
+        );
+    }
+
+    /// 题干锁不能连带锁住作答框：代码题 `TextEdit` 在试卷子树里仍可全选复制自己的答案。
+    #[test]
+    fn code_answer_text_edit_still_copies_under_paper_lock() {
+        let item = common::picker::PaperItem {
+            id: "c1".into(),
+            qtype: "code".into(),
+            stem: "请实现".into(),
+            options: vec![],
+            code_languages: Vec::new(),
+            samples: Vec::new(),
+            body: common::model::QuestionBody::Text,
+            score: 10,
+        };
+        let code = "def f():\n\treturn 1  \n";
+        let mut sheet = common::answer_sheet::AnswerSheet {
+            version: 1,
+            student_id: 1,
+            session_id: 1,
+            paper_fingerprint: "0".repeat(64),
+            qids: vec!["c1".into()],
+            answers: vec![Some(code.to_string())],
+            updated_unix: 0,
+            submitted: false,
+            submitted_unix: None,
+            chosen_code_languages: Default::default(),
+            focus_lost: 0,
+        };
+        let ctx = egui::Context::default();
+        let editor_id = egui::Id::new(("answer_editor", 0));
+        let mut build = |ui: &mut egui::Ui| {
+            lock_paper_text_selection(ui);
+            ui.memory_mut(|m| m.request_focus(editor_id));
+            let _ = render_answer_inputs(ui, &item, &mut sheet, 0, true, 0);
+        };
+        // 帧 1：聚焦作答框（代码题答案框是 TextEdit）。
+        run_ui_frame(&ctx, vec![], &mut build);
+        // 帧 2：Ctrl+A 全选答案。
+        run_ui_frame(
+            &ctx,
+            vec![egui::Event::Key {
+                key: egui::Key::A,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers {
+                    ctrl: true,
+                    command: true,
+                    ..Default::default()
+                },
+            }],
+            &mut build,
+        );
+        // 帧 3：Ctrl+C，剪贴板必须是学生自己的答案。
+        let output = run_ui_frame(&ctx, vec![egui::Event::Copy], &mut build);
+        assert_eq!(
+            output.platform_output.copied_text, code,
+            "作答框（TextEdit）不受题干防复制影响：Ctrl+A + Ctrl+C 应能复制答案"
+        );
+    }
+
     /// #2：已交卷页必须真的画出「答题卡已保存到：」+ 完整路径 + 处置要求 + 两个按钮。
     ///
     /// 用 egui 自报的文本 shapes 断言（AGENTS.md 禁止用截图判断 GUI 布局）。
@@ -4634,22 +4964,6 @@ mod tests {
     }
 
     /// #2：路径缺失时必须红字告警（而不是静默显示"已交卷"）。
-    /// 题干不可选中：egui 默认允许选中 `Label`，学生拖选后 `Ctrl+C` 就能把
-    /// 整段题干带出考场。防护必须是显式关掉的，不能靠「没加 selectable()」。
-    #[test]
-    fn labels_are_not_selectable() {
-        let ctx = egui::Context::default();
-        assert!(
-            ctx.style().interaction.selectable_labels,
-            "egui 默认值变了：原先是 true（可选中），关闸的前提要重新确认"
-        );
-        forbid_label_selection(&ctx);
-        assert!(
-            !ctx.style().interaction.selectable_labels,
-            "题干必须不可选中，否则 Ctrl+C 就能把题目带走"
-        );
-    }
-
     #[test]
     fn locked_page_without_path_warns() {
         let texts = render_locked_frame(None, 0, true, false);
