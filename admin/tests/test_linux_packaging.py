@@ -53,7 +53,7 @@ def test_linux_release_zip_contains_native_tools(tmp_path: Path) -> None:
         put(f"banks/demo/{name}.json", json.dumps({"questions": []}).encode())
 
     result = subprocess.run(
-        ["bash", "-x", str(zip_script), "test"],
+        ["bash", str(zip_script), "test"],
         capture_output=True,
         text=True,
         encoding="utf-8",
@@ -61,10 +61,11 @@ def test_linux_release_zip_contains_native_tools(tmp_path: Path) -> None:
         timeout=60,
     )
     assert result.returncode == 0, result.stdout + result.stderr
-    archive = root / "dist" / "ExamAdmin-test-linux.zip"
+    # make-release-zip 从 v1.13.4 起统一把版本号归一化为带 v 的文件名（P3-9）。
+    archive = root / "dist" / "ExamAdmin-vtest-linux.zip"
     assert archive.is_file()
     with zipfile.ZipFile(archive) as bundle:
-        base = "ExamAdmin-test/ExamAdmin/"
+        base = "ExamAdmin-vtest/ExamAdmin/"
         for name in ("ExamAdmin", "exam-builder", "exam-server", "stub-template"):
             item = bundle.getinfo(base + name)
             assert (item.external_attr >> 16) & 0o111, f"{name} 缺少执行权限"
