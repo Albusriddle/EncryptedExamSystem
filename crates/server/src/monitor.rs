@@ -563,6 +563,9 @@ fn collect_one(app: &App, student_id: u64) -> CollectOutcome {
         snapshot.session_id,
         &snapshot.paper,
         &snapshot.answers,
+        // 监考强制收卷同样把封存时刻的切屏次数写进答题卡（#3）；快照里的值是在
+        // 第一段持锁克隆时取的，锁外再做别的操作不会让它漂移。
+        snapshot.switches,
         now,
     );
 
@@ -619,6 +622,7 @@ fn claim_for_collect(state: &mut crate::State, token: &str) -> CollectClaim {
         token: token.to_string(),
         student_id: student.student_id,
         session_id: student.session_id,
+        switches: student.switches,
         paper: student.paper.clone(),
         answers: student.answers.clone(),
     })

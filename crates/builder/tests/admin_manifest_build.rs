@@ -141,3 +141,98 @@ fn admin_manifest_can_disable_capture_guard() {
         "管理端显式关闭（capture_guard=false）必须原样写进包 header"
     );
 }
+
+// ---------------------------------------------------------------- #3：切屏次数取证
+
+/// 用包内数据重算这名学生的试卷，造一张切屏次数为 `focus_lost` 的答题卡（密封后字节）。
+///
+/// 与单测里的 `make_sheet` 同一构造方式：答题卡的试卷指纹必须与本包一致，
+/// 否则 `verify-answer-sheet` 会先死在绑定校验上，测不到文本输出。
+fn sealed_sheet_with_focus_lost(pkg: &Path, k_manifest: &[u8; 32], focus_lost: u32) -> Vec<u8> {
+    let bytes = std::fs::read(pkg).expect("读包");
+    let payload = container::extract_payload(&bytes).expect("提取 payload");
+    let (header, blob) = container::parse_header(payload, k_manifest).expect("解 header");
+    let salt = hex::decode(&header.salt).expect("salt 应是 hex");
+    let session = &header.sessions[0];
+    let unlocked = container::try_unlock_session(session, &header, blob, 2021001, &salt)
+        .expect("解锁信封")
+        .expect("学号应在名单里");
+    let data = container::decrypt_data(&unlocked.session_secret, &salt, &unlocked.data_ct)
+        .expect("解密题库");
+    let paper =
+        common::picker::generate_paper(2021001, 1, &salt, &data.banks, |e, f| data.pick_for(e, f))
+            .expect("重算试卷");
+    let mut sheet =
+        common::answer_sheet::AnswerSheet::from_paper(&paper, 2021001, 1, 1_700_000_000);
+    sheet.set_answer(0, Some("B".into()), 1_700_000_100);
+    sheet.focus_lost = focus_lost;
+    sheet.freeze(1_700_000_200);
+    common::answer_sheet::seal(k_manifest, &sheet).expect("密封答题卡")
+}
+
+/// 跑真实 `exam-builder verify-answer-sheet`（文本模式），返回进程输出。
+fn run_verify_answer_sheet(file: &Path, pkg: &Path, master_file: &Path) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_exam-builder"))
+        .args([
+            "verify-answer-sheet",
+            file.to_str().expect("路径应为 UTF-8"),
+            "--package",
+            pkg.to_str().expect("路径应为 UTF-8"),
+            "--master-file",
+            master_file.to_str().expect("路径应为 UTF-8"),
+        ])
+        .output()
+        .expect("应能启动 exam-builder")
+}
+
+/// `verify-answer-sheet` 文本输出必须显示切屏次数（>0 时），0 时不显示。
+///
+/// 走真实 CLI（而不是只测格式化函数）：文本输出是教师实际看到的东西，
+/// 参数解析 / 摘要拼装 / 退出码任一处漏掉都会在这里变红。
+#[test]
+fn verify_answer_sheet_shows_focus_lost_in_text_output() {
+    let (pkg, k_manifest) = build_package("focus-lost", true);
+    let dir = pkg.parent().expect("包路径应有父目录").to_path_buf();
+    let master_file = dir.join("master.txt");
+    // 与 `build_package` 使用的 master 相同（该用例只用 --master-file 传密钥）。
+    std::fs::write(&master_file, "11".repeat(32)).expect("写密钥文件");
+
+    // focus_lost=3：文本里必须能看到，且位置在「已答/未答」之后。
+    let sheet_path = dir.join("answers-2021001-1-focus3.eea");
+    std::fs::write(
+        &sheet_path,
+        sealed_sheet_with_focus_lost(&pkg, &k_manifest, 3),
+    )
+    .expect("写答题卡");
+    let output = run_verify_answer_sheet(&sheet_path, &pkg, &master_file);
+    assert!(
+        output.status.success(),
+        "带切屏次数的卡应当校验通过：stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        text.contains("切屏次数：3（考试期间离开窗口/页面）"),
+        "文本输出必须显示切屏次数，实际：{text}"
+    );
+
+    // focus_lost=0（旧卡 / 没切过屏）：不显示该行，不打扰教师。
+    let zero_path = dir.join("answers-2021001-1-focus0.eea");
+    std::fs::write(
+        &zero_path,
+        sealed_sheet_with_focus_lost(&pkg, &k_manifest, 0),
+    )
+    .expect("写答题卡");
+    let output = run_verify_answer_sheet(&zero_path, &pkg, &master_file);
+    assert!(
+        output.status.success(),
+        "没切过屏的卡同样应校验通过：stdout={}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        !text.contains("切屏次数"),
+        "focus_lost=0 时不应显示切屏行，实际：{text}"
+    );
+}

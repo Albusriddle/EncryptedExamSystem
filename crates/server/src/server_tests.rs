@@ -1663,6 +1663,8 @@ fn sheet_file_validity_requires_magic() {
         updated_unix: unix_now(),
         submitted: false,
         submitted_unix: None,
+        // 旧卡没有该字段时 serde 默认 0；这里的全字段字面量必须显式给（#3）。
+        focus_lost: 0,
         chosen_code_languages: Default::default(),
     };
     let sealed = common::answer_sheet::seal(&f.app.k_manifest, &sheet).expect("密封测试卡");
@@ -3882,6 +3884,150 @@ fn stats_reports_zero_switches_for_silent_clients() {
         .find(|row| row["id"].as_u64() == Some(STUDENT))
         .expect("名单里应有该学生");
     assert_eq!(row["switches"].as_u64(), Some(0), "没上报应是 0");
+}
+
+// ---------------------------------------------------------------- 切屏冻结与封存取证（#3）
+
+/// 读取并解密答题卡文件（封存路径的共同断言工具）。
+fn open_sheet_file(fx: &Fixture, path: &Path) -> answer_sheet::AnswerSheet {
+    let bytes =
+        std::fs::read(path).unwrap_or_else(|e| panic!("读取答题卡 {} 失败：{e}", path.display()));
+    answer_sheet::open(&fx.app.k_manifest, &bytes).expect("答题卡应可校验")
+}
+
+/// 从交卷 / 收卷响应里的 `file` 打开封存的答题卡。
+fn open_sheet_from_response(fx: &Fixture, resp: &Response) -> answer_sheet::AnswerSheet {
+    let name = body_json(resp)["file"]
+        .as_str()
+        .unwrap_or_else(|| panic!("响应里应有 file：{:?}", resp.body))
+        .to_string();
+    open_sheet_file(fx, &fx.app.answers_dir.join(&name))
+}
+
+/// 学生交卷：答题卡 `focus_lost` 必须等于交卷那一刻的切屏累计；交卷后再上报不增长。
+///
+/// 为什么用 `review=free`：默认策略下交卷时浏览器的 cookie 被清掉，学生根本发不出
+/// 后续上报；允许回看时会话保留，学生交完卷还会在页面上停留——这正是「封存后监考页
+/// 数字继续涨、与卡里的取证值对不上」的真实场景。
+#[test]
+fn submit_seals_and_freezes_switch_count() {
+    let mut fx = Fixture::new("focus-lost-submit");
+    fx.set_review(common::model::StudentReviewPolicy::Free);
+    let token = fx.login_ok(STUDENT);
+    assert_status(&fx.web_event(&token, "blur"), 200, "第一次切屏");
+    fx.pass_switch_throttle(&token);
+    assert_status(&fx.web_event(&token, "hidden"), 200, "第二次切屏");
+    assert_eq!(fx.switches_of(&token), 2, "交卷前应累计 2 次");
+
+    let resp = fx.submit(&token);
+    assert_status(&resp, 200, "交卷应成功");
+    let sheet = open_sheet_from_response(&fx, &resp);
+    assert_eq!(sheet.focus_lost, 2, "封存的答题卡必须带上切屏次数");
+
+    // 交卷后再上报：接口仍 200（前端不该以为上报链路坏了），但计数已冻结。
+    fx.pass_switch_throttle(&token); // 清掉节流时间戳，确保不是被 1 秒节流挡掉
+    let after = fx.web_event(&token, "blur");
+    assert_status(&after, 200, "交卷后上报仍应返回 200");
+    assert_eq!(
+        json_body(&after)["switches"].as_u64(),
+        Some(2),
+        "交卷后切屏计数必须冻结"
+    );
+    assert_eq!(fx.switches_of(&token), 2, "/api/time 也必须报告冻结值");
+
+    // 监考页同样不能再变：否则老师看到的数字与答题卡（以及收据）对不上。
+    let stats = fx.monitor_stats();
+    let row = stats["students"]
+        .as_array()
+        .expect("students")
+        .iter()
+        .find(|row| row["id"].as_u64() == Some(STUDENT))
+        .expect("名单里应有该学生");
+    assert_eq!(
+        row["switches"].as_u64(),
+        Some(2),
+        "监考页数字不得在封存后继续变"
+    );
+}
+
+/// 场次结束后即使自动收卷还没跑（`submitted` 仍为 false），上报也不再增长。
+///
+/// 为什么单独测：冻结不能依赖 sweep 的时序——sweep 有退避重试，可能滞后；而
+/// 「考试结束后次数固定」必须从 end 那一刻起成立。
+#[test]
+fn switch_count_freezes_after_window_end_even_before_sweep() {
+    let mut fx = Fixture::new("switch-freeze-after-end");
+    let token = fx.login_ok(STUDENT);
+    assert_status(&fx.web_event(&token, "blur"), 200, "第一次切屏");
+    fx.pass_switch_throttle(&token);
+    assert_status(&fx.web_event(&token, "hidden"), 200, "第二次切屏");
+    assert_eq!(fx.switches_of(&token), 2);
+
+    fx.expire_session();
+    // 这里刻意不跑 sweep_tick：内存里仍是「未交卷」。
+    fx.pass_switch_throttle(&token);
+    let after = fx.web_event(&token, "blur");
+    assert_status(&after, 200, "结束后上报仍应返回 200");
+    assert_eq!(
+        json_body(&after)["switches"].as_u64(),
+        Some(2),
+        "场次结束后计数必须冻结（不依赖自动收卷是否已跑）"
+    );
+}
+
+/// 自动收卷（学生忘了交卷）封存的卡也带切屏次数。
+#[test]
+fn sweep_seals_switch_count_into_sheet() {
+    let mut fx = Fixture::new("focus-lost-sweep");
+    let token = fx.login_ok(STUDENT);
+    assert_status(&fx.web_event(&token, "blur"), 200, "第一次切屏");
+    fx.pass_switch_throttle(&token);
+    assert_status(&fx.web_event(&token, "hidden"), 200, "第二次切屏");
+
+    fx.expire_session();
+    sweep_tick(&fx.app);
+
+    let files = fx.eea_files();
+    assert_eq!(
+        files.len(),
+        1,
+        "到点应收走 1 份答题卡，实际 {:?}",
+        file_names(&files)
+    );
+    let sheet = open_sheet_file(&fx, &files[0]);
+    assert_eq!(
+        sheet.focus_lost, 2,
+        "自动收卷的答题卡也要带上封存时的切屏次数"
+    );
+}
+
+/// 监考强制收卷封存的卡也带切屏次数（三条封存路径不能有一条漏）。
+#[test]
+fn monitor_collect_seals_switch_count_into_sheet() {
+    let fx = Fixture::new("focus-lost-monitor");
+    let token = fx.login_ok(STUDENT);
+    assert_status(&fx.web_event(&token, "blur"), 200, "第一次切屏");
+    fx.pass_switch_throttle(&token);
+    assert_status(&fx.web_event(&token, "hidden"), 200, "第二次切屏");
+
+    let resp = fx.monitor_post("/api/monitor/collect", json!({"student_id": STUDENT}));
+    assert_status(&resp, 200, "收卷应成功");
+    let sheet = open_sheet_from_response(&fx, &resp);
+    assert_eq!(
+        sheet.focus_lost, 2,
+        "监考收卷的答题卡也要带上封存时的切屏次数"
+    );
+}
+
+/// 没切过屏的学生交卷：卡里 `focus_lost` 为 0（`verify-answer-sheet` 不显示该行）。
+#[test]
+fn submit_seals_zero_switch_count_for_silent_student() {
+    let fx = Fixture::new("focus-lost-zero");
+    let token = fx.login_ok(STUDENT);
+    let resp = fx.submit(&token);
+    assert_status(&resp, 200, "交卷应成功");
+    let sheet = open_sheet_from_response(&fx, &resp);
+    assert_eq!(sheet.focus_lost, 0, "没切过屏就是 0，不能凭空变成 1");
 }
 
 // ---------------------------------------------------------------- 答题卡收据（B2）

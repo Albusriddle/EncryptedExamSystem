@@ -260,14 +260,25 @@ fn verify_answer_sheet(
         }
     };
 
+    // 切屏次数只在 >0 时显示：旧卡 / 没切过屏不打扰教师；>0 时紧跟「已答 / 未答」，
+    // 方便与监考页「切屏」列对读（#3 的取证值已随卡封存，之后计数冻结）。
+    let focus_line = if sheet.focus_lost > 0 {
+        format!(
+            "\n  切屏次数：{}（考试期间离开窗口/页面）",
+            sheet.focus_lost
+        )
+    } else {
+        String::new()
+    };
     let summary = format!(
-        "答题卡 {}\n  学号 {}\n  场次 {}\n  题目 {}（已答 {}，未答 {}）\n  试卷指纹 {}\n  交卷 {}\n  解密 ✓  结构 ✓{}",
+        "答题卡 {}\n  学号 {}\n  场次 {}\n  题目 {}（已答 {}，未答 {}）{}\n  试卷指纹 {}\n  交卷 {}\n  解密 ✓  结构 ✓{}",
         file.display(),
         sheet.student_id,
         sheet.session_id,
         sheet.qids.len(),
         sheet.answered(),
         sheet.qids.len() - sheet.answered(),
+        focus_line,
         sheet.paper_fingerprint,
         match sheet.submitted_unix {
             Some(t) => format!("{} 已冻结", common::timegate::format_unix_local_zoned(t)),

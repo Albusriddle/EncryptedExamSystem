@@ -321,6 +321,8 @@ struct Student {
     /// 封存时刻（0 = 未封存或重启后未知）。只用于监考页显示，不参与判定。
     submitted_at: u64,
     /// 切屏/离开页面次数：只统计 `blur`/`hidden` 事件（网页端上报，监考页展示）。
+    /// **交卷 / 场次结束后冻结**，封存时写进答题卡 `focus_lost`（#3，见
+    /// `seal_and_export`），之后监考页数字与卡里的值一致。
     /// 不参与任何判定，纯粹给监考参考；**重登不清零**——新建 `Student` 时由
     /// `State::switch_totals` 恢复（见那里的注释）。
     switches: u32,
@@ -2158,6 +2160,7 @@ fn submit(app: &App, req: &Request) -> Response {
         snapshot.session_id,
         &snapshot.paper,
         &snapshot.answers,
+        snapshot.switches,
         now,
     );
 
@@ -2234,17 +2237,24 @@ fn backoff_secs(failures: u32) -> u64 {
 /// 交卷接口与自动收卷都走这里：加密答题卡（AES-GCM）、写 `.eea`、加密写状态文件、
 /// 收紧文件 ACL，几十毫秒量级。攥着全局状态锁做的话（v1.4.3 及以前），这期间**所有
 /// 学生**的每次请求都堵在锁上，表现为「页面点了没反应」且日志里什么都没有。
+///
+/// `focus_lost`：封存时刻的切屏累计，写进答题卡的 `focus_lost` 字段——封存之后
+/// `web_event` 会冻结计数，因此卡里的值就是这场考试最终的切屏次数（#3）。
 fn seal_and_export(
     app: &App,
     student_id: u64,
     session_id: u32,
     paper: &picker::Paper,
     answers: &BTreeMap<String, String>,
+    focus_lost: u32,
     now: u64,
 ) -> Result<String, String> {
     #[cfg(test)]
     seal_hook::notify(true);
     let mut sheet = answer_sheet::AnswerSheet::from_paper(paper, student_id, session_id, now);
+    // 先写入快照值再 `freeze`：无论学生交卷、自动收卷还是监考收卷，三条路径
+    // 都经由本函数，答题卡与监考页看到的次数因此不会漂。
+    sheet.focus_lost = focus_lost;
     let qids: Vec<String> = paper
         .sections
         .iter()
@@ -2337,6 +2347,7 @@ fn claim_for_export(state: &mut State, token: &str) -> SubmitClaim {
         token: token.to_string(),
         student_id: student.student_id,
         session_id: student.session_id,
+        switches: student.switches,
         paper: student.paper.clone(),
         answers: student.answers.clone(),
     })
@@ -2365,6 +2376,9 @@ struct FreezeSnapshot {
     token: String,
     student_id: u64,
     session_id: u32,
+    /// 封存时刻的切屏累计。必须在**持锁克隆快照时**取值（#3）：锁外再读 `Student`
+    /// 可能已被另一条路径改掉，写进答题卡的就不是「封存那一刻」的次数。
+    switches: u32,
     paper: picker::Paper,
     answers: BTreeMap<String, String>,
 }
@@ -2619,7 +2633,10 @@ const SWITCH_EVENT_MAX: u32 = 1000;
 /// - 鉴权用学生会话 cookie（这是学生自己的行为数据），不用监考令牌；
 /// - 只接受四个固定值：拼错/伪造的值直接 400，避免把未知事件当切屏让数字虚高；
 /// - **不记录任何题目/答案内容**，也不记录时间序列（只记累计次数），隐私面最小；
-/// - 桌面端离线运行没有服务器可上报，那边是写本地审计日志（见 client）。
+/// - 桌面端离线运行没有服务器可上报，那边是写本地审计日志（见 client）；
+/// - **交卷 / 场次结束后冻结**：只回当前值、不再累加。答题卡封存时已带走切屏快照
+///   （`focus_lost`），若交卷后（`review=free` 回看）还继续计数，监考页数字会与卡
+///   对不上，等于事后篡改了这份取证值。
 fn web_event(app: &App, req: &Request) -> Response {
     if !csrf_ok(req) {
         return Response::error(403, "缺少 CSRF 头");
@@ -2642,6 +2659,15 @@ fn web_event(app: &App, req: &Request) -> Response {
     let Some(student) = state.students.get_mut(&token) else {
         return Response::error(401, "登录已失效");
     };
+    // 封存后冻结计数（#3）：交卷（含自动收卷 / 监考收卷）或场次已结束之后，切屏次数
+    // 不再增长。答题卡里的 `focus_lost` 是**封存那一刻**的快照；若交卷后仍持 cookie
+    //（`review=free` 允许回看），继续计数会让监考页数字与已封存的卡对不上，也会把
+    // 「封存后回看时的失焦」误记成考试期间的切屏。返回 200 + 当前值：前端上报链路
+    // 照常工作（页面不需要区分「已冻结」与「已计数」，旧页面也不会因为 4xx 而报错）。
+    let session_ended = session_window(app, student.session_id).is_some_and(|(_, end)| now >= end);
+    if student.submitted || session_ended {
+        return Response::json(200, json!({"ok": true, "switches": student.switches}));
+    }
     // 只有「离开页面」计数；回来（focus/visible）只用于前端确认上报链路正常。
     if matches!(kind, "blur" | "hidden")
         && now.saturating_sub(student.last_switch_at) >= SWITCH_EVENT_THROTTLE_SECS
@@ -2702,6 +2728,9 @@ fn sweep_tick(app: &App) {
                     token: token.clone(),
                     student_id: st.student_id,
                     session_id: st.session_id,
+                    // 自动收卷也要把「到点那一刻」的切屏次数封进卡（#3）：
+                    // 到点后计数会冻结，卡里的值与监考页最终显示一致。
+                    switches: st.switches,
                     paper: st.paper.clone(),
                     answers: st.answers.clone(),
                 });
@@ -2742,6 +2771,7 @@ fn sweep_tick(app: &App) {
             snap.session_id,
             &snap.paper,
             &snap.answers,
+            snap.switches,
             now,
         );
         let mut state = app.lock_state();
