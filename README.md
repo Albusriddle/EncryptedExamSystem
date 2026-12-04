@@ -9,7 +9,7 @@
 > **不要把它宣传成「防作弊系统」**：本系统失效的正是作弊面（同场题干可解），不是机密性。
 > 需要**题干保密 / 防伪造答题卡 / 可举证提交**时请用**网页模式**（学生不拿考试包，服务端封存答题卡并写收据）；坚持离线模式则按 R-01～R-04 接受相应边界。
 >
-> 当前版本：**1.13.1**（已发布；`VERSION` / `Cargo.toml` / `admin/pyproject.toml` 三处一致；锁文件与各文档
+> 当前版本：**1.13.2**（已发布；`VERSION` / `Cargo.toml` / `admin/pyproject.toml` 三处一致；锁文件与各文档
 > 「适用版本」标记由 `scripts/bump-version.sh` 派生）。
 
 | 组件 | 技术形态 | 职责 |
@@ -327,11 +327,11 @@ worker/              Cloudflare Worker 时间服务（只有空的 `worker/src`�
 
 ---
 
-## 8. 测试与验证基线（v1.13.1）
+## 8. 测试与验证基线（v1.13.2）
 
 | 项 | 基线 |
 |---|---|
-| Rust | 数量以当次 `cargo test` 输出为准；v1.13.0 基线：Windows **529 passed**（本机实测；common 165 / builder 24 / client 179 / server 161），Linux 以 CI 输出为准 |
+| Rust | 数量以当次 `cargo test` 输出为准；v1.13.2 基线：Windows **559 passed**（本机实测；common 165 / builder 29 / client 201 / server 164），Linux 以 CI 输出为准 |
 | Python | 数量以当次 `pytest` 输出为准；v1.13.0 基线：Windows **567 passed + 9 skipped**（PySide6 offscreen；跳过项为 Linux 专属/权限语义用例） |
 | 密钥嵌入端到端 | `scripts/verify-embed.sh` 17 项 |
 | 发布预检 | `scripts/preflight-release.sh` 20 项（非 `--full`；含网页冒烟、监考页冒烟与第 13 节前端自测） |
