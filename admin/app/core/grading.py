@@ -219,11 +219,19 @@ def grade_question(q: Question, raw: str | None, policy: Policy) -> tuple[int, s
 
 
 def grade_sheet(
-    bank_by_qid: dict[str, Question],
+    bank_by_qid: dict,
     sheet: dict[str, Any],
     policy: Policy,
 ) -> list[ItemResult]:
-    """判一张答题卡（sheet 为 verify-answer-sheet 的 JSON）。"""
+    """判一张答题卡（sheet 为 verify-answer-sheet 的 JSON）。
+
+    `bank_by_qid` 支持两种键：
+    - `(session_id, qid)`：管理端按场次解析题库后的映射（推荐）；
+    - `qid`：兼容旧调用/单场次测试的扁平映射。
+
+    为什么必须优先按场次：跨场次同 qid 是合法配置（Rust 只要求同一场次内唯一），
+    用全局 qid 字典会让场次 1 的卡按场次 2 的标准答案判分（A-P1-1）。
+    """
     student_id = int(sheet.get("student_id") or 0)
     session_id = int(sheet.get("session_id") or 0)
     qids = sheet.get("qids") or []
@@ -232,7 +240,9 @@ def grade_sheet(
     results: list[ItemResult] = []
     for idx, qid in enumerate(qids):
         raw = answers[idx] if idx < len(answers) else None
-        q = bank_by_qid.get(str(qid))
+        q = bank_by_qid.get((session_id, str(qid)))
+        if q is None:
+            q = bank_by_qid.get(str(qid))
         if q is None:
             # 题库里找不到这道题：可能是换错了工程，明确标成 unknown
             results.append(

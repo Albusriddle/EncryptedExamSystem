@@ -203,6 +203,26 @@ def _safe_load(path: Path) -> Any:
 # ---------------------------------------------------------------- 转换
 
 
+def _as_int(value: Any, where: str, field: str) -> int:
+    """外部题库里的数字字段可能是字符串/布尔/对象：统一转 int 并给出可行动错误。"""
+    if isinstance(value, bool):
+        raise BankImportError(f"{where}: {field} 必须是整数，实际是布尔值 {value!r}")
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        raise BankImportError(f"{where}: {field} 必须是整数，实际 {value!r}") from None
+
+
+def _require_dicts(items: list[Any], where: str, field: str) -> None:
+    """外部题库数组里的元素必须是 JSON 对象；否则后续 `.get` 会抛 AttributeError。"""
+    for idx, item in enumerate(items, 1):
+        if not isinstance(item, dict):
+            raise BankImportError(
+                f"{where} 第 {idx} 条不是对象（{field} 数组里应为 JSON 对象，"
+                f"实际是 {type(item).__name__}）"
+            )
+
+
 def convert_pair(
     questions_payload: dict,
     answers_payload: dict,
@@ -229,6 +249,8 @@ def convert_pair(
     ans = answers_payload.get("answers")
     if not isinstance(qs, list) or not isinstance(ans, list):
         raise BankImportError(f"{q_name}: 缺少 questions/answers 数组")
+    _require_dicts(qs, q_name, "questions")
+    _require_dicts(ans, a_name, "answers")
 
     _check_count(q_name, questions_payload.get("count"), len(qs), "questions")
     _check_count(a_name, answers_payload.get("count"), len(ans), "answers")
@@ -275,7 +297,12 @@ def convert_pair(
 
 
 def _check_count(name: str, declared: Any, actual: int, field_name: str) -> None:
-    if declared is not None and int(declared) != actual:
+    if declared is None:
+        return
+    # 外部 JSON 的 count 可能是 "abc" 之类的脏数据；旧实现直接 int() 抛
+    # ValueError，未被任何 except 接住 → 整批导入中断 + 原始 traceback 弹窗。
+    value = _as_int(declared, name or "题库", "count")
+    if value != actual:
         raise BankImportError(f"{name}: count={declared}，实际 {field_name} 有 {actual} 条")
 
 
@@ -295,8 +322,12 @@ def _convert_one(
         raise BankImportError(f"{where}: 题干为空")
 
     content = raw.get("content") or {}
+    if not isinstance(content, dict):
+        raise BankImportError(f"{where}: content 必须是 JSON 对象，实际是 {type(content).__name__}")
     kind = content.get("kind")
     verdict = ans.get("verdict") or {}
+    if not isinstance(verdict, dict):
+        raise BankImportError(f"{where}: verdict 必须是 JSON 对象，实际是 {type(verdict).__name__}")
     vkind = verdict.get("kind")
     if vkind not in _VERDICT_KINDS[qtype]:
         allowed = sorted(_VERDICT_KINDS[qtype])
@@ -389,7 +420,7 @@ def _build_body(
         if kind != "template":
             raise BankImportError(f"{where}: 补全题的 content.kind 应为 template，实际 {kind!r}")
         template = str(content.get("template", ""))
-        blanks = int(content.get("blank_count", 0))
+        blanks = _as_int(content.get("blank_count", 0), where, "blank_count")
         found = len(_BLANK_RE.findall(template))
         if blanks <= 0:
             raise BankImportError(f"{where}: blank_count 必须 ≥ 1")
@@ -409,7 +440,7 @@ def _build_body(
     code = content.get("code")
     if not isinstance(code, list) or not code:
         raise BankImportError(f"{where}: content.code 必须是非空数组")
-    blanks = int(content.get("blank_count", 0))
+    blanks = _as_int(content.get("blank_count", 0), where, "blank_count")
     if blanks <= 0:
         raise BankImportError(f"{where}: blank_count 必须 ≥ 1")
 
@@ -525,13 +556,27 @@ def load_paths(paths: list[Path]) -> tuple[list[ImportedBank], list[str], list[s
         except BankImportError as e:
             errors.append(str(e))
             continue
+        except Exception as e:  # noqa: BLE001 - 畸形外部数据兜底，绝不能整批 traceback
+            errors.append(
+                f"{q_path.name}: 解析失败（{type(e).__name__}: {e}）。\n"
+                "  该题库不是本程序支持的结构，请用题库格式检查工具或联系题库提供方。"
+            )
+            continue
         item.source = q_path
         loaded.append(item)
         warnings.extend(item.warnings)
 
     for p in natives:
         try:
-            bank = ExamBank.model_validate_json(p.read_text(encoding="utf-8-sig"))
+            text = p.read_text(encoding="utf-8-sig")
+        except (OSError, UnicodeDecodeError) as e:
+            errors.append(
+                f"{p.name}: 读取失败（{type(e).__name__}: {e}）。\n"
+                "  请确认文件存在、且有权限，并用 UTF-8 编码保存。"
+            )
+            continue
+        try:
+            bank = ExamBank.model_validate_json(text)
         except Exception as e:  # noqa: BLE001 - pydantic 的 ValidationError
             errors.append(f"{p.name}:\n{e}")
             continue
@@ -559,7 +604,10 @@ def load_bank_from_path(path: Path) -> ExamBank:
 
     fmt = detect(payload)
     if fmt == "native":
-        return ExamBank.model_validate(payload)
+        try:
+            return ExamBank.model_validate(payload)
+        except Exception as e:  # noqa: BLE001 - 统一转成可展示的导入错误
+            raise BankImportError(f"{path.name}: 题库内容不合法：{e}") from e
 
     if fmt == "exam_v2_answers":
         raise BankImportError(f"{path.name}: 这是答案文件，工程里应记录题目文件")
@@ -572,12 +620,17 @@ def load_bank_from_path(path: Path) -> ExamBank:
         raise BankImportError(f"{path.name}: 找不到同名答案文件（{base_name(path)}.answers.json）")
 
     base = base_name(path)
-    item = convert_pair(
-        payload,
-        _safe_load(answers) or {},
-        exam_id=validate_exam_id(base),
-        title=base,
-        q_name=path.name,
-        a_name=answers.name,
-    )
+    try:
+        item = convert_pair(
+            payload,
+            _safe_load(answers) or {},
+            exam_id=validate_exam_id(base),
+            title=base,
+            q_name=path.name,
+            a_name=answers.name,
+        )
+    except BankImportError:
+        raise
+    except Exception as e:  # noqa: BLE001 - 畸形外部数据统一转成可展示错误
+        raise BankImportError(f"{path.name}: 解析失败（{type(e).__name__}: {e}）") from e
     return item.bank

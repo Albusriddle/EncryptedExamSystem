@@ -52,6 +52,7 @@ from app.core.buildcmd import (
 from app.core.paths import executable_name, package_file_filter, settings_path
 from app.core.state import ProjectState
 from app.core.subproc import no_window_kwargs
+from app.ui.confirm import confirm_danger
 from app.ui.widgets import NoWheelComboBox, NoWheelSpinBox, fit_button_text, make_checkbox
 
 #: PIN 暂存件保留天数。
@@ -76,13 +77,15 @@ def pin_stash_dir() -> Path:
 
 
 def stash_pin_file(src: Path, stamp: str) -> Path:
-    """把 PIN 表复制到应用数据目录，并尽量把权限收到 0600。
+    """把 PIN 表复制到应用数据目录，并按 0600 原子写。
 
     Windows 上 `chmod` 只切「只读」位、拿不到 ACL；目录本身已是用户私有，
     失败不致命，但不能因此静默——用 warnings 让它在日志里可见。
     """
+    from app.core.secure import atomic_write
+
     dest = pin_stash_dir() / f"ees-pin-{stamp}.csv"
-    shutil.copy2(src, dest)
+    atomic_write(dest, Path(src).read_bytes(), mode=0o600)
     try:
         dest.chmod(0o600)
     except OSError as e:  # pragma: no cover - 平台相关，Windows 通常不会抛
@@ -308,6 +311,10 @@ class BuildWorker(QThread):
     log = Signal(str)
     done = Signal(bool, str)  # (成功, 结果说明)
 
+    #: 失败时回传给 UI 的最后几行输出：旧实现只给"退出码 1"，
+    #: 真正的失败原因（端口/路径/清单错误）藏在日志里让老师自己找（UX-7）。
+    KEEP_LINES = 20
+
     def __init__(
         self,
         manifest_path: Path,
@@ -368,10 +375,16 @@ class BuildWorker(QThread):
             return
 
         assert self._proc.stdout is not None
+        tail: list[str] = []
         try:
             for line in self._proc.stdout:
                 # 安全兜底：万一某行带了 master（不应发生），打码后再显示
-                self.log.emit(_redact(line.rstrip(), self.master_hex))
+                clean = _redact(line.rstrip(), self.master_hex)
+                self.log.emit(clean)
+                if clean:
+                    tail.append(clean)
+                    if len(tail) > self.KEEP_LINES:
+                        del tail[0]
             code = self._proc.wait()
         except Exception as e:  # noqa: BLE001 - 读取线程异常也必须结束 UI 状态
             self.master_hex = ""
@@ -384,7 +397,11 @@ class BuildWorker(QThread):
         if code == 0:
             self.done.emit(True, str(self.out))
         else:
-            self.done.emit(False, f"打包程序退出码 {code}")
+            detail = "\n".join(tail[-8:])
+            self.done.emit(
+                False,
+                f"打包程序退出码 {code}" + (f"\n\n最后输出：\n{detail}" if detail else ""),
+            )
 
     def cancel(self) -> None:
         if self._proc and self._proc.poll() is None:
@@ -441,6 +458,12 @@ class BuildTab(QWidget):
         self.gen_progress.setVisible(False)
         self.gen_progress.setTextVisible(False)
         row.addWidget(self.gen_progress)
+        # 生成主密钥走后台线程；以前 `KeygenWorker.cancel()` 实现了却没人接线，
+        # 生成期间唯一能做的是关窗口（UX-8）。
+        self.btn_gen_cancel = QPushButton("取消生成")
+        self.btn_gen_cancel.setVisible(False)
+        self.btn_gen_cancel.clicked.connect(self.cancel_keygen)
+        row.addWidget(self.btn_gen_cancel)
         # 复制按钮：主密钥的**唯一**导出方式。
         # 不写进日志——日志会被截图、会留在共享电脑上，而剪贴板由教师自己控制。
         btn_copy = QPushButton("复制主密钥")
@@ -660,6 +683,20 @@ class BuildTab(QWidget):
 
     # ---------------------------------------------------------------- 交互
 
+    def _web_roster(self) -> list[int]:
+        """网页监考的名单：优先取**各场次名单的并集**，没有场次时才用全局名单。
+
+        为什么不用全局名单：多场次/按班分场时，全局名单里会有根本不参加本场考试
+        的学生，监考页会把这些人全列成"未登录"（UX-9）。服务端目前只接受一份
+        roster、无法按场次过滤（需服务端改造），管理端至少先只下发真正被编排过的学号。
+        """
+        if not self.state.sessions:
+            return list(self.state.students)
+        ids: set[int] = set()
+        for s in self.state.sessions:
+            ids.update(s.students)
+        return sorted(ids)
+
     def open_web_exam(self) -> None:
         from app.ui.web_exam_dialog import WebExamDialog
 
@@ -675,9 +712,9 @@ class BuildTab(QWidget):
             self,
             pkg,
             key,
-            roster=list(self.state.students),
+            roster=self._web_roster(),
             # 启动时重新取一次：对话框可能开了很久，老师期间在 [学生] 页加了人。
-            roster_provider=lambda: list(self.state.students),
+            roster_provider=self._web_roster,
         )
         dlg.setModal(False)
         dlg.show()
@@ -761,10 +798,21 @@ class BuildTab(QWidget):
         self.copy_hint.setText("✔ 主密钥已从输入框自动清空（复制早已完成，请从剪贴板粘贴保存）。")
 
     def clear_master(self) -> None:
-        """教师主动清空输入框（不碰剪贴板）。"""
+        """教师主动清空输入框（不碰剪贴板）；先二次确认。
+
+        主密钥是"唯一能再打新包/校验答题卡的凭据"，该按钮与【复制主密钥】
+        【备份】【恢复】并排放置，误点即丢输入框里的唯一副本（除非教师已另存）。
+        """
         if not self.edit_master.text().strip():
             self.copy_hint.setStyleSheet("color:#c04040")
             self.copy_hint.setText("输入框里没有主密钥。")
+            return
+        if not confirm_danger(
+            self,
+            "清空主密钥",
+            "清空后，输入框里的主密钥将丢失；如果它还没有备份，"
+            "本场考试将无法再打包、也无法再校验答题卡。\n确定清空吗？",
+        ):
             return
         self.edit_master.clear()
         self.copy_hint.setStyleSheet("color:#2e7d32")
@@ -788,6 +836,8 @@ class BuildTab(QWidget):
             self._keygen = None
         self.btn_gen.setEnabled(False)
         self.btn_gen.setText("生成中…")
+        self._keygen_cancelled = False
+        self.btn_gen_cancel.setVisible(True)
         self.gen_progress.setVisible(True)
         self.copy_hint.setStyleSheet("color:#9a6a00")
         self.copy_hint.setText("正在生成主密钥…（通常 1–2 秒）")
@@ -797,6 +847,20 @@ class BuildTab(QWidget):
         self._keygen.finished.connect(self._keygen.deleteLater)
         self._keygen.start()
 
+    def cancel_keygen(self) -> None:
+        """取消正在生成的主密钥（后台进程会被 terminate）。"""
+        keygen = getattr(self, "_keygen", None)
+        try:
+            running = keygen is not None and keygen.isRunning()
+        except RuntimeError:
+            running = False
+        if not running:
+            return
+        self._keygen_cancelled = True
+        keygen.cancel()
+        self.copy_hint.setStyleSheet("color:#9a6a00")
+        self.copy_hint.setText("… 已请求取消生成主密钥")
+
     def _on_keygen_done(self, key: str) -> None:
         self._reset_keygen_ui()
         self.edit_master.setText(key)
@@ -804,13 +868,21 @@ class BuildTab(QWidget):
         self.copy_hint.setText("✔ 已生成主密钥。请立刻点【复制主密钥】保存到密码管理器。")
 
     def _on_keygen_failed(self, message: str) -> None:
+        cancelled = bool(getattr(self, "_keygen_cancelled", False))
         self._reset_keygen_ui()
+        if cancelled:
+            # 用户主动取消：进程被 terminate 退出码非 0，不能弹"生成失败"吓人。
+            self.copy_hint.setStyleSheet("color:#9a6a00")
+            self.copy_hint.setText("… 已取消生成主密钥")
+            return
         QMessageBox.critical(self, "生成失败", message)
 
     def _reset_keygen_ui(self) -> None:
         self._keygen = None
+        self._keygen_cancelled = False
         self.btn_gen.setEnabled(True)
         self.btn_gen.setText("生成")
+        self.btn_gen_cancel.setVisible(False)
         self.gen_progress.setVisible(False)
 
     def _update_key_fp(self) -> None:
@@ -920,16 +992,7 @@ class BuildTab(QWidget):
         **只能在 UI 线程调用**：内部用 ``QMessageBox.question`` 阻塞事件循环，
         从定时器或 worker 回调里调用会卡死。
         """
-        return (
-            QMessageBox.question(
-                self,
-                title,
-                text,
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                QMessageBox.StandardButton.No,
-            )
-            == QMessageBox.StandardButton.Yes
-        )
+        return confirm_danger(self, title, text)
 
     def _on_student_review_toggled(self, on: bool) -> None:
         """状态同步：只有用户点击才会走确认（见 _on_student_review_clicked）。"""
@@ -1013,6 +1076,19 @@ class BuildTab(QWidget):
         ):
             self.changed.emit()
 
+    def _show_problems(self, title: str, intro: str, problems: list[str]) -> None:
+        """问题可能很多：摘要 + 可滚动详细信息，避免对话框超屏（UX-7）。"""
+        box = QMessageBox(self)
+        box.setWindowTitle(title)
+        box.setIcon(QMessageBox.Icon.Critical)
+        box.setText(intro)
+        shown = "\n".join(f"· {p}" for p in problems[:8])
+        if len(problems) > 8:
+            shown += f"\n… 另有 {len(problems) - 8} 条，见「显示详细信息」"
+        box.setInformativeText(shown)
+        box.setDetailedText("\n".join(problems))
+        box.exec()
+
     def start_build(self) -> None:
         if self.worker is not None and self.worker.isRunning():
             return
@@ -1024,7 +1100,11 @@ class BuildTab(QWidget):
         self._sync_time_config()
         problems = self.state.validate()
         if problems:
-            QMessageBox.critical(self, "配置有问题", "\n".join(f"· {p}" for p in problems))
+            self._show_problems(
+                "配置有问题",
+                f"以下 {len(problems)} 个问题会阻止打包：",
+                problems,
+            )
             return
 
         master = self.edit_master.text().strip()
@@ -1069,13 +1149,12 @@ class BuildTab(QWidget):
             self.edit_out.setText(str(out))
         # 覆盖确认：builder 默认拒绝覆盖，这里先问清楚再放行。
         if out.exists():
-            ret = QMessageBox.question(
+            ret = confirm_danger(
                 self,
                 "覆盖已有文件",
                 f"{out}\n\n这个文件已存在，继续会覆盖它。要继续吗？",
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             )
-            if ret != QMessageBox.StandardButton.Yes:
+            if not ret:
                 return
 
         try:
@@ -1112,7 +1191,7 @@ class BuildTab(QWidget):
                 ),
                 encoding="utf-8",
             )
-        except OSError as e:
+        except (OSError, ValueError) as e:
             self._cleanup_tmp()
             QMessageBox.critical(self, "准备打包数据失败", str(e))
             return
@@ -1354,7 +1433,14 @@ class BuildTab(QWidget):
 
             try:
                 target.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(src, target)
+                # 原子写：PIN 表是学生登录的唯一凭据，半截文件等于整场登录失败。
+                # 0600 创建：表里是明文学号+PIN。
+                from app.core.secure import atomic_write, restrict_permissions
+
+                atomic_write(target, Path(src).read_bytes(), mode=0o600)
+                warn = restrict_permissions(target)
+                if warn:
+                    warnings.warn(warn, RuntimeWarning, stacklevel=2)
                 return target
             except OSError as e:
                 QMessageBox.critical(
@@ -1403,8 +1489,11 @@ class BuildTab(QWidget):
         self._append(f"  {guard_line}")
         self.built.emit(str(out))
         try:
+            # 分块哈希：几百 MB 的发布包整文件读入内存会瞬间吃满（32 位进程直接失败）。
+            from app.core.receipt import sha256_file
+
             size = out.stat().st_size
-            digest = hashlib.sha256(out.read_bytes()).hexdigest()
+            digest = sha256_file(out)
             self._append(f"  大小 {size:,} 字节")
             self._append(f"  SHA-256 {digest}")
         except OSError:

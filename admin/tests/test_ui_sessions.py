@@ -34,7 +34,11 @@ def qapp():
 
 @pytest.fixture(autouse=True)
 def mute_dialogs(monkeypatch: pytest.MonkeyPatch):
-    """弹窗会阻塞测试，全部静音并记录。"""
+    """弹窗会阻塞测试，全部静音并记录。
+
+    v1.13.4 起「新建/切换场次」在表单有未保存修改时会弹确认框；
+    这里把 question 一并静音（返回 None = 不确认），避免测试挂死。
+    """
     calls: list[tuple] = []
 
     def rec(kind):
@@ -43,7 +47,7 @@ def mute_dialogs(monkeypatch: pytest.MonkeyPatch):
 
         return staticmethod(f)
 
-    for name in ("information", "warning", "critical"):
+    for name in ("information", "warning", "critical", "question"):
         monkeypatch.setattr(QMessageBox, name, rec(name))
     return calls
 
@@ -363,14 +367,32 @@ def test_auto_clear_keeps_key_when_clipboard_changed(qapp, state_with_banks) -> 
     assert "保留" in tab.copy_hint.text()
 
 
-def test_manual_clear_button(qapp, state_with_banks) -> None:
+def test_manual_clear_button(qapp, state_with_banks, monkeypatch) -> None:
+    """主密钥「清空」要求二次确认；确认后清空输入框。"""
     from app.ui import tab_build
 
+    monkeypatch.setattr(
+        QMessageBox, "question", staticmethod(lambda *a, **k: QMessageBox.StandardButton.Yes)
+    )
     tab = tab_build.BuildTab(state_with_banks)
     tab.edit_master.setText("12" * 32)
     tab.clear_master()
     assert tab.edit_master.text() == ""
     assert "已清空" in tab.copy_hint.text()
+
+
+def test_manual_clear_cancel_keeps_key(qapp, state_with_banks, monkeypatch) -> None:
+    """误点「清空」选「否」时主密钥必须保留（它是唯一副本）。"""
+    from app.ui import tab_build
+
+    monkeypatch.setattr(
+        QMessageBox, "question", staticmethod(lambda *a, **k: QMessageBox.StandardButton.No)
+    )
+    tab = tab_build.BuildTab(state_with_banks)
+    key = "34" * 32
+    tab.edit_master.setText(key)
+    tab.clear_master()
+    assert tab.edit_master.text() == key
 
 
 # ---------------------------------------------------------------- 抽题数输入框

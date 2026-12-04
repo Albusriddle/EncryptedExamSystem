@@ -36,7 +36,9 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from app.core.models import U64_MAX
 from app.core.state import ProjectState
+from app.ui.confirm import confirm_danger
 from app.ui.widgets import fit_button_text
 
 # 「未分班」在列表里的标识；None 表示「全部学生」
@@ -51,6 +53,10 @@ class StudentsTab(QWidget):
         self.state = state
         #: None = 全部学生；UNASSIGNED = 未分班（只读）；其它 = 班级名
         self.current: str | None = None
+        #: 表单里是否有未保存的修改：切换列表项前要确认，不能静默丢弃（UX-6）。
+        self._form_dirty = False
+        #: 程序化回填表单期间不置脏（回填本身会 emit textChanged）。
+        self._loading = False
         self._build_ui()
         self.refresh()
 
@@ -98,6 +104,8 @@ class StudentsTab(QWidget):
         self.edit = QPlainTextEdit()
         self.edit.setPlaceholderText("2021001\n2021002\n2021003")
         self.edit.textChanged.connect(self._on_text_changed)
+        self.edit_name.textChanged.connect(self._mark_dirty)
+        self.edit_code.textChanged.connect(self._mark_dirty)
         rl.addWidget(self.edit, 1)
 
         bar = QHBoxLayout()
@@ -155,10 +163,23 @@ class StudentsTab(QWidget):
         item.setData(Qt.ItemDataRole.UserRole, key)
         self.list.addItem(item)
 
-    def _on_select(self, item: QListWidgetItem | None, _prev) -> None:
+    def _on_select(self, item: QListWidgetItem | None, prev) -> None:
         if item is None:
             return
-        self.current = item.data(Qt.ItemDataRole.UserRole)
+        new_key = item.data(Qt.ItemDataRole.UserRole)
+        if self._form_dirty and new_key != self.current:
+            # 切换列表项 = 丢弃右侧表单当前编辑：必须确认，不能静默覆盖（UX-6）。
+            if not confirm_danger(
+                self,
+                "放弃未保存的修改",
+                "当前名单/班级表单里有未保存的修改，切换后会丢失。继续吗？",
+            ):
+                if prev is not None:
+                    self.list.blockSignals(True)
+                    self.list.setCurrentItem(prev)
+                    self.list.blockSignals(False)
+                return
+        self.current = new_key
         is_class = self.current not in (None, UNASSIGNED)
         self.edit_name.setEnabled(is_class)
         self.edit_code.setEnabled(is_class)
@@ -167,27 +188,37 @@ class StudentsTab(QWidget):
         # 未分班是只读视图：导入进来的内容既不能应用、切走又会丢
         self.btn_import.setEnabled(self.current != UNASSIGNED)
 
-        if self.current is None:
-            self.edit_name.setText("")
-            self.edit_code.setText("")
-            self.edit.setReadOnly(False)
-            self.edit.setPlainText("\n".join(str(s) for s in self.state.students))
-        elif self.current == UNASSIGNED:
-            self.edit_name.setText("（未分班）")
-            self.edit_code.setText("")
-            self.edit.setReadOnly(True)
-            self.edit.setPlainText(
-                "\n".join(str(s) for s in self.state.students if not self.state.classes_of(s))
-            )
-        else:
-            c = self.state.class_by_name(self.current)
-            if c is None:
-                return
-            self.edit_name.setText(c.name)
-            self.edit_code.setText(c.code)
-            self.edit.setReadOnly(False)
-            self.edit.setPlainText("\n".join(str(s) for s in c.students))
-        self._on_text_changed()
+        self._loading = True
+        try:
+            if self.current is None:
+                self.edit_name.setText("")
+                self.edit_code.setText("")
+                self.edit.setReadOnly(False)
+                self.edit.setPlainText("\n".join(str(s) for s in self.state.students))
+            elif self.current == UNASSIGNED:
+                self.edit_name.setText("（未分班）")
+                self.edit_code.setText("")
+                self.edit.setReadOnly(True)
+                self.edit.setPlainText(
+                    "\n".join(str(s) for s in self.state.students if not self.state.classes_of(s))
+                )
+            else:
+                c = self.state.class_by_name(self.current)
+                if c is None:
+                    return
+                self.edit_name.setText(c.name)
+                self.edit_code.setText(c.code)
+                self.edit.setReadOnly(False)
+                self.edit.setPlainText("\n".join(str(s) for s in c.students))
+            # 统计标签也要刷新；放在 loading 块里，回填本身不能把表单标记成"已修改"。
+            self._on_text_changed()
+        finally:
+            self._loading = False
+            self._form_dirty = False
+
+    def _mark_dirty(self) -> None:
+        if not self._loading:
+            self._form_dirty = True
 
     # ---------------------------------------------------------------- 解析
 
@@ -210,6 +241,11 @@ class StudentsTab(QWidget):
             if sid <= 0:
                 problems.append(f"必须是正整数: {tok}")
                 continue
+            # 学号内部与 Rust 端一致用 u64：超上限的值能写进内存、但保存后
+            # 重新打开会 ValidationError（"保存成功、下次打不开"）。这里直接拦。
+            if sid > U64_MAX:
+                problems.append(f"超出学号上限 {U64_MAX}: {tok}")
+                continue
             if sid in seen:
                 problems.append(f"重复: {sid}")
                 continue
@@ -218,6 +254,8 @@ class StudentsTab(QWidget):
         return good, problems
 
     def _on_text_changed(self) -> None:
+        if not self._loading:
+            self._form_dirty = True
         good, problems = self._parse()
         total = len(good) + len(problems)
         msg = f"共 {total} 项，有效 {len(good)} 个"
@@ -305,7 +343,31 @@ class StudentsTab(QWidget):
             )
             return
         if not good:
-            QMessageBox.information(self, "提示", "学号列表为空。")
+            if self.current is None:
+                # 空名单以前被当成"错误"直接拒绝，教师没有合法的清空路径（UX-4）。
+                if not confirm_danger(
+                    self,
+                    "清空学生名单",
+                    "将清空全部学生名单；班级成员与各场次名单会一起被清空或同步。\n"
+                    "确定清空吗？（此操作不可撤销）",
+                ):
+                    return
+                self._apply_global([])
+                return
+            # 班级成员可以清空（班级本身保留）
+            name = self.current
+            c = self.state.class_by_name(name)
+            if c is None:
+                return
+            if not confirm_danger(
+                self,
+                "清空班级成员",
+                f"将清空班级「{name}」的全部成员（学生仍在全局名单里）。确定吗？",
+            ):
+                return
+            self.state.set_class_members(name, [])
+            self._after_saved()
+            QMessageBox.information(self, "已保存", f"班级「{name}」已清空成员。")
             return
 
         if self.current is None:
@@ -334,31 +396,77 @@ class StudentsTab(QWidget):
             c.name = new_name
             self.current = new_name
         c.code = self.edit_code.text().strip()
-        self.changed.emit()
-        self.refresh()
+        self._after_saved()
         QMessageBox.information(
             self,
             "已保存",
             f"班级「{self.current}」现有 {len(good)} 人。新学号已自动加入学生名单。",
         )
 
+    def _after_saved(self) -> None:
+        """保存成功后清脏标记、刷新列表并通知主窗口。"""
+        self._form_dirty = False
+        self.changed.emit()
+        self.refresh()
+
     def _apply_global(self, good: list[int]) -> None:
-        # 同步到所有"使用全部学生"的场次。
+        # 同步到"使用全部学生"的场次。
         #
         # 场次里的 students 是**创建时的快照**，不随全局名单变化。
-        # 按"原名单 == 旧全局名单"判定它当初用的是全部学生。
+        # 自 v1.13.4 起每个场次在保存时会记下名单来源（all/custom）：
+        #   - all：自动同步；
+        #   - custom：**绝不**自动改写（以前靠"内容恰好等于旧全局名单"猜，
+        #     会把内容相同的自定义名单静默改掉，P3-17）；
+        #   - 没有标记的旧工程：沿用旧启发式作为兼容回退，但会在结果里明确提示。
+        from pydantic import ValidationError
+
+        from app.core.models import Session
+
         old = set(self.state.students)
-        synced = 0
-        if old:
-            for s in self.state.sessions:
-                if set(s.students) == old:
-                    s.students = list(good)
-                    synced += 1
+        target: list = []
+        legacy: list = []
+        for s in self.state.sessions:
+            mode = self.state.session_roster_modes.get(s.session_id)
+            if mode == "all":
+                target.append(s)
+            elif mode == "custom":
+                continue
+            elif old and set(s.students) == old:
+                # 旧工程：无法区分"全部学生"与"内容相同的自定义名单"
+                target.append(s)
+                legacy.append(s)
+        # **先校验再改**：把候选场次复制出来走一遍 Session 校验，
+        # 避免 UI 赋值再次绕过模型校验（P2-2）。
+        problems: list[str] = []
+        for s in target:
+            try:
+                Session.model_validate(s.model_copy(update={"students": list(good)}).model_dump())
+            except ValidationError as e:
+                err = e.errors()[0]
+                loc = ".".join(str(x) for x in err["loc"]) or "字段"
+                problems.append(f"场次 {s.session_id}: {loc}: {err.get('msg', '格式不正确')}")
+        if problems:
+            QMessageBox.critical(
+                self,
+                "无法应用名单",
+                "以下场次的名单更新后数据非法，本页没有保存：\n\n" + "\n".join(problems[:10]),
+            )
+            return
+        for s in target:
+            s.students = list(good)
+        synced = len(target)
         self.state.set_students(good)
+        self._form_dirty = False
         self.changed.emit()
         self.refresh()
 
         tail = f"\n已同步 {synced} 个使用「全部学生」的场次。" if synced else ""
+        if legacy:
+            tail += (
+                f"\n\n⚠ 其中 {len(legacy)} 个场次是旧工程保存的，无法区分「全部学生」"
+                "与「内容恰好相同的自定义名单」，已按旧行为同步；"
+                "请到「场次」页核对，并在各场次点一次保存以记录来源。"
+            )
         QMessageBox.information(self, "已应用", f"学号名单已更新为 {len(good)} 人。{tail}")
 
     def _load_from_state(self) -> None:

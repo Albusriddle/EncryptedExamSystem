@@ -106,6 +106,15 @@ class Question(BaseModel):
     def _check_code_body(self) -> Question:
         if self.qtype == "code" and self.body.kind != "text":
             raise ValueError("代码简答题必须使用 body.kind=text，不能用改错题的 code body")
+        # 选项数上限 26（A–Z）必须同时覆盖「新格式 body.options」与「旧格式 options 数组」。
+        # 旧实现只在 QuestionBody.kind=="options" 分支检查：原生 JSON 里 30 个 legacy
+        # options 能导入、ProjectState 也说没问题，直到真 builder 才报
+        # "超过 26 个（A–Z）"（R32 实测漂移）。
+        # 为什么是 26：答题卡用字母拼接表示多选答案（"AC"），超过 26 个会出现
+        # "27" 这种多字符键，和 "2"+"7" 无法区分。
+        option_count = len(self.body.options) if self.body.kind == "options" else len(self.options)
+        if option_count > 26:
+            raise ValueError(f"题 {self.id} 有 {option_count} 个选项，超过 26 个（A–Z）")
         allowed_langs = {
             "python",
             "c",
@@ -299,6 +308,18 @@ class SectionPart(BaseModel):
     count: int = Field(ge=1, le=2**32 - 1)
     difficulty: int = Field(ge=1, le=255)
 
+    @field_validator("part_id", "title")
+    @classmethod
+    def _check_text(cls, v: str) -> str:
+        """与 Rust 端 `part.part_id.trim().is_empty()` 一致：纯空白也算空。
+
+        `min_length=1` 拦不住 " "；这类值会让 Rust builder 报"部分缺少编号/标题"，
+        而 Python 的「检查配置」却显示通过（R32 实测的校验漂移）。
+        """
+        if not v.strip():
+            raise ValueError("不能只包含空白字符")
+        return v
+
 
 class Section(BaseModel):
     """场次里的一个“大题”：固定题库；可再分若干部分。"""
@@ -311,6 +332,14 @@ class Section(BaseModel):
     count: int = Field(default=0, ge=0, le=2**32 - 1)
     difficulty: int = Field(default=0, ge=0, le=255)
     parts: list[SectionPart] = Field(default_factory=list)
+
+    @field_validator("section_id", "title", "file")
+    @classmethod
+    def _check_text(cls, v: str) -> str:
+        """与 Rust 端 `sec.section_id/title/file.trim().is_empty()` 一致。"""
+        if not v.strip():
+            raise ValueError("不能只包含空白字符")
+        return v
 
     @model_validator(mode="after")
     def _fill_legacy_summary(self) -> Section:

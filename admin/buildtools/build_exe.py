@@ -129,6 +129,77 @@ def check_client_template(client: Path | None) -> str | None:
     return None
 
 
+def pick_client_template(want: str) -> Path | None:
+    """挑一个**版本匹配**的学生端模板；都不匹配返回 None。
+
+    builder/server 早已做版本比对（`pick_artifact_with_version`），学生端模板
+    以前只查"存在"：`target` 里留着旧 client 时会被静默打进发布包——学生端
+    行为与版本号对不上，排障时最难查（历史审阅 P3-9）。
+    """
+    candidates = find_artifacts(f"exam-client{EXE}")
+    if not candidates:
+        print(check_client_template(None))
+        return None
+    for exe in candidates:
+        if _require_artifact_version("exam-client", exe, want):
+            return exe
+    print(f"✗ exam-client（学生端模板）没有版本匹配的候选（期望 {want}）：")
+    for exe in candidates:
+        print(f"    {exe}")
+    return None
+
+
+def check_stub_template(builder_exe: Path, client: Path) -> str | None:
+    """发布前校验学生端模板是"未内嵌 K_manifest 的 PLAIN stub"；返回错误文案。
+
+    为什么需要（S-P2-2）：`verify-embed.sh` 会用 `EXAM_KEYFILE` 临时构建一个
+    **内嵌真实/随机 K_manifest** 的 `target/release/exam-client`；中途 Ctrl-C 或
+    失败会留下这个被污染的产物，而 `build_exe.py` 只按 mtime 挑最新产物 →
+    把内嵌密钥的 client 当发布模板复制进 `dist/ExamAdmin/stub-template.exe`。
+    结果是发布包里的模板本身带密钥，学生端行为/安全口径全错。
+
+    退出码契约由 `exam-builder check-stub` 提供：
+    0=PLAIN 可发布；2=内嵌 K_manifest / 本身已是打包文件（拒绝）；
+    3=无法确认（陌生 exe / 旧版 / AppImage）；1=读取或参数错误。
+    build_exe 的 client 来自本仓库 target，要求 **0** 才继续。
+    """
+    try:
+        proc = subprocess.run(
+            [str(builder_exe), "check-stub", "--stub", str(client)],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=60,
+        )
+    except (OSError, subprocess.SubprocessError) as e:
+        return f"✗ 无法运行 stub 校验（{builder_exe}）：{e}"
+    if proc.returncode == 0:
+        print("✓ 学生端模板校验通过（PLAIN，未内嵌 K_manifest）")
+        return None
+    detail = ((proc.stdout or "") + (proc.stderr or "")).strip()
+    hint = ""
+    lower = detail.lower()
+    if "unrecognized subcommand" in lower or "unexpected argument" in lower:
+        # clap 对不认识的子命令返回 2；旧版 builder 在 CI/本机缓存里很常见，
+        # 必须提示重建，而不是误判成"内嵌了 K_manifest"。
+        hint = "\n  当前 exam-builder 不认识 check-stub：请先 cargo build --release -p builder。"
+    elif proc.returncode == 3:
+        hint = "\n  状态无法确认：可能不是本仓库构建产物（AppImage/陌生 exe）。"
+    elif proc.returncode == 1:
+        hint = (
+            "\n  若这是旧版 exam-builder（不认识 check-stub），"
+            "请先 cargo build --release -p builder。"
+        )
+    return (
+        "✗ 学生端模板状态异常，不能作为发布模板：\n"
+        f"{detail}{hint}\n"
+        "  常见原因：①把上一场打包出来的成品学生端当成了 stub；"
+        "②verify-embed 中途残留的 client 内嵌了 K_manifest。\n"
+        "  修法：cargo build --release -p client（不要设置 EXAM_KEYFILE）后重试。"
+    )
+
+
 def pick_artifact_with_version(name: str, label: str, want: str) -> Path | None:
     """按优先级挑一个**版本匹配**的产物；都不匹配返回 None。
 
@@ -217,10 +288,15 @@ def main() -> int:
     if server is None:
         print("  请先运行：cargo build --release -p server")
         return 1
-    client = find_artifact(f"exam-client{EXE}")
-    problem = check_client_template(client)
-    if problem or client is None:
-        print(problem or "✗ 找不到 exam-client（学生端模板）")
+    client = pick_client_template(want)
+    if client is None:
+        print("  请先运行：cargo build --release -p client")
+        return 1
+    # S-P2-2：复制进发布目录**之前**确认它是未内嵌 K_manifest 的 PLAIN stub。
+    # 放在 PyInstaller 之前：否则要白跑几分钟打包，且污染点离原因很远。
+    stub_problem = check_stub_template(builder, client)
+    if stub_problem:
+        print(stub_problem)
         return 1
 
     DIST.mkdir(exist_ok=True)

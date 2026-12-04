@@ -57,6 +57,14 @@ READY_TIMEOUT_MS = 30_000
 _RE_READY_URL = re.compile(r"考试服务已启动：(https?://[^\s]+)")
 #: 监考页地址（含令牌，老师需要复制/打开）。
 _RE_MONITOR_URL = re.compile(r"监考页：(http\S+)")
+#: 地址里的令牌参数：`?t=<token>`（也可能在 `&` 之后）。
+_RE_MONITOR_TOKEN = re.compile(r"(?P<prefix>[?&]t=)(?P<token>[^&\s]+)")
+
+
+def mask_monitor_token(url: str) -> str:
+    """把监考地址里的令牌替换成圆点（用于界面显示；复制仍给完整地址）。"""
+    return _RE_MONITOR_TOKEN.sub(lambda m: m.group("prefix") + "••••", url)
+
 
 #: 这些主机名的地址学生必然访问不到，界面必须红字拦截。
 _LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1")
@@ -83,7 +91,18 @@ class WebExamDialog(QDialog):
         self.setWindowTitle("网页考试（局域网）")
         # 监考页要显示「名单里谁还没登录」，而服务端从包里读不到名单，这里先记下学号，
         # 启动前写成 `<答题卡目录>/roster.txt` 再传给 `--roster`。
-        self._roster_ids = sorted({int(i) for i in (roster or [])})
+        # 名单来自 ProjectState，理论上已校验；这里再挡一次非 int/超范围值：
+        # `int(i)` 对脏数据（字符串/超大整数）会抛异常或写出非法 roster（P3-16）。
+        from app.core.models import U64_MAX
+
+        raw_roster = roster or []
+        self._roster_ids = sorted(
+            {
+                int(i)
+                for i in raw_roster
+                if isinstance(i, int) and not isinstance(i, bool) and 0 < int(i) <= U64_MAX
+            }
+        )
         # 对话框是**非模态、可长期开着**的：老师完全可能先打开它、再去 [学生] 页加人，
         # 然后才点启动。所以在 `start_server()` 时重新取一次名单（有 provider 时），
         # 否则监考页的「谁还没进来」用的是打开对话框那一刻的快照。
@@ -266,7 +285,6 @@ class WebExamDialog(QDialog):
         form.addRow("监听地址", bind_row)
         form.addRow(self.lbl_bind_warning)
         form.addRow("学生访问地址", self.edit_advertise)
-        form.addRow("监听地址", self.combo_bind)
         form.addRow("时间校验", self.combo_time_check)
         form.addRow("同 IP 登录上限", self.spin_rate_limit)
         form.addRow("答题卡目录", self.edit_answers)
@@ -312,9 +330,15 @@ class WebExamDialog(QDialog):
         self.lbl_monitor = QLabel("监考页：未启动")
         self.lbl_monitor.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         self.lbl_monitor.setWordWrap(True)
+        # 令牌默认遮罩：教师机常接投影/共享屏幕，完整令牌一旦被看到，
+        # 任何人都能替学生收卷/终止（UX P3-15）。需要看完整令牌时勾「显示令牌」。
+        self.btn_show_token = QPushButton("显示令牌")
+        self.btn_show_token.setCheckable(True)
+        self.btn_show_token.setToolTip("在界面上显示完整监考令牌（投影/共享屏幕时请勿打开）")
+        self.btn_show_token.toggled.connect(lambda _on: self._show_monitor_url())
         self.btn_open_monitor = QPushButton("打开监考页")
         self.btn_copy_monitor = QPushButton("复制监考地址")
-        for btn in (self.btn_open_monitor, self.btn_copy_monitor):
+        for btn in (self.btn_open_monitor, self.btn_copy_monitor, self.btn_show_token):
             fit_button_text(btn)
             btn.setEnabled(False)
         self.btn_open_monitor.clicked.connect(self._open_monitor_page)
@@ -322,6 +346,7 @@ class WebExamDialog(QDialog):
         monitor_row = QHBoxLayout()
         monitor_row.addWidget(self.btn_open_monitor)
         monitor_row.addWidget(self.btn_copy_monitor)
+        monitor_row.addWidget(self.btn_show_token)
         monitor_row.addStretch(1)
 
         self.log = QPlainTextEdit()
@@ -617,7 +642,9 @@ class WebExamDialog(QDialog):
         lines += [str(i) for i in ids]
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            from app.core.secure import atomic_write
+
+            atomic_write(path, ("\n".join(lines) + "\n").encode("utf-8"))
         except OSError as exc:
             # 名单写不进去（只读盘 / 权限 / 路径是文件）不能拦住启动：服务本身还能用，
             # 只是监考页看不到「谁还没进来」。静默失败会更糟——老师会以为名单生效了。
@@ -766,7 +793,8 @@ class WebExamDialog(QDialog):
         self._decoder = codecs.getincrementaldecoder("utf-8")("replace")
         self._ready = False
         self.lbl_monitor.setText("监考页：未启动")
-        for btn in (self.btn_open_monitor, self.btn_copy_monitor):
+        self.btn_show_token.setChecked(False)
+        for btn in (self.btn_open_monitor, self.btn_copy_monitor, self.btn_show_token):
             btn.setEnabled(False)
         self.proc.start(str(server), self._command_args()[1:])
         self._process_started = True
@@ -927,14 +955,31 @@ class WebExamDialog(QDialog):
             self._refresh_url()
 
     def _show_monitor_url(self) -> None:
-        """把从横幅解析出的监考页地址显示出来（含令牌，只发给信任的人）。"""
-        self.lbl_monitor.setText(f"监考页：{self._monitor_url}")
+        """显示监考页地址：默认遮罩令牌，教师主动勾选后才显示完整令牌。
+
+        为什么默认遮罩：教师机常接投影/屏幕共享，完整令牌被看到等于把
+        "替学生收卷/终止"的权限给了在场所有人（UX P3-15）。「复制监考地址」
+        始终复制完整 URL，需要时点按钮即可。
+        """
+        if self._monitor_url is None:
+            self.lbl_monitor.setText("监考页：未启动")
+            self.lbl_monitor.setToolTip("")
+            for btn in (self.btn_open_monitor, self.btn_copy_monitor, self.btn_show_token):
+                btn.setEnabled(False)
+            return
+        shown = (
+            self._monitor_url
+            if self.btn_show_token.isChecked()
+            else mask_monitor_token(self._monitor_url)
+        )
+        self.lbl_monitor.setText(f"监考页：{shown}")
         self.lbl_monitor.setToolTip(
             "监考页地址含一次性令牌，只发给监考老师。\n"
+            "界面默认遮罩令牌；点「复制监考地址」得到完整地址。\n"
             "令牌也保存在「答题卡目录/monitor.token」里，重启后 URL 不变。"
         )
-        for btn in (self.btn_open_monitor, self.btn_copy_monitor):
-            btn.setEnabled(self._monitor_url is not None)
+        for btn in (self.btn_open_monitor, self.btn_copy_monitor, self.btn_show_token):
+            btn.setEnabled(True)
 
     def _refresh_url(self) -> None:
         """刷新学生访问地址：**优先用服务端横幅里的完整 URL**。

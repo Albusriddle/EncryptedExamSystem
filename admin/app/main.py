@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 import traceback
 from pathlib import Path
@@ -16,6 +17,11 @@ from PySide6.QtWidgets import QApplication, QMessageBox
 
 from app.ui.application import configure_application
 from app.ui.main_window import MainWindow
+
+#: 崩溃日志轮转阈值与保留份数：长期运行时无限 append 会把磁盘写满，
+#: 而且日志里有绝对路径/异常文本（可能含题库、学生路径）。
+CRASH_LOG_MAX_BYTES = 1 << 20
+CRASH_LOG_KEEP = 2
 
 
 def log_dir() -> Path:
@@ -32,6 +38,58 @@ def log_dir() -> Path:
     return Path.cwd()
 
 
+def rotate_crash_log(
+    path: Path,
+    max_bytes: int = CRASH_LOG_MAX_BYTES,
+    keep: int = CRASH_LOG_KEEP,
+) -> None:
+    """崩溃日志超过阈值时轮转（admin-crash.log → .1 → .2，最老的丢弃）。"""
+    try:
+        if not path.is_file() or path.stat().st_size <= max_bytes:
+            return
+    except OSError:
+        return
+    for i in range(keep - 1, 0, -1):
+        src = path.with_name(f"{path.name}.{i}")
+        dst = path.with_name(f"{path.name}.{i + 1}")
+        try:
+            if src.is_file():
+                os.replace(src, dst)
+        except OSError:
+            continue
+    try:
+        os.replace(path, path.with_name(f"{path.name}.1"))
+    except OSError:
+        pass
+
+
+def append_crash_log(path: Path, text: str) -> None:
+    """追加崩溃栈并尽量按 0600 创建（日志可能含题库/学生路径）。"""
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    except OSError:
+        with path.open("a", encoding="utf-8") as f:
+            f.write(text + "\n")
+        return
+    with os.fdopen(fd, "a", encoding="utf-8") as f:
+        f.write(text + "\n")
+
+
+def print_error(message: str) -> None:
+    """向 stderr 输出 UTF-8 中文；stderr 被重定向时 Windows 默认 locale 会乱码。
+
+    AGENTS §7.5：跨进程边界必须显式编码。脚本被 `subprocess` 捕获时，
+    Python 会用 locale 编码（中文 Windows 为 GBK）写 stderr，而调用方按
+    UTF-8 解码 → 排障信息变乱码。命令行工具的错误文案必须固定 UTF-8。
+    """
+    data = (message.rstrip("\n") + "\n").encode("utf-8")
+    try:
+        sys.stderr.buffer.write(data)
+        sys.stderr.flush()
+    except (AttributeError, OSError):
+        print(message, file=sys.stderr)
+
+
 def install_excepthook() -> None:
     """把未捕获异常变成**看得见**的提示 + 日志文件。
 
@@ -43,9 +101,9 @@ def install_excepthook() -> None:
     def hook(exc_type, exc, tb) -> None:  # noqa: ANN001
         text = "".join(traceback.format_exception(exc_type, exc, tb))
         path = log_dir() / "admin-crash.log"
+        rotate_crash_log(path)
         try:
-            with path.open("a", encoding="utf-8") as f:
-                f.write(text + "\n")
+            append_crash_log(path, text)
         except OSError:
             path = None
         try:
@@ -146,16 +204,27 @@ def main() -> int:
     if "--dump-ui" in sys.argv:
         # 诊断用：把主窗口与工具栏渲染成 PNG，并打印水印控件状态。
         # 打包后无法从外部检查 Qt 控件，只能让程序自己报告。
+        #
+        # 缺目录参数时旧实现直接 IndexError traceback；AGENTS §4 指定该命令
+        # 用于打包版验收，必须给出可行动报错（P3-11）。
         from PySide6.QtWidgets import QToolBar
 
+        idx = sys.argv.index("--dump-ui")
+        if idx + 1 >= len(sys.argv) or sys.argv[idx + 1].startswith("-"):
+            print_error("--dump-ui 需要一个输出目录，例如：ExamAdmin.exe --dump-ui <目录>")
+            return 2
         app = QApplication(sys.argv)
         bundled_fonts = configure_application(app)
         win = MainWindow()
         win.show()
         for _ in range(10):
             app.processEvents()
-        out = Path(sys.argv[sys.argv.index("--dump-ui") + 1])
-        out.mkdir(parents=True, exist_ok=True)  # 目录不存在时 write_text 会抛异常
+        out = Path(sys.argv[idx + 1])
+        try:
+            out.mkdir(parents=True, exist_ok=True)  # 目录不存在时 write_text 会抛异常
+        except OSError as e:
+            print_error(f"无法创建输出目录 {out}：{e}")
+            return 2
         win.grab().save(str(out / "window.png"))
         bar = win.findChild(QToolBar)
         if bar is not None:

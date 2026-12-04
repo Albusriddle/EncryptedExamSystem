@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -52,6 +53,125 @@ def test_client_template_present_is_ok(tmp_path: Path) -> None:
     exe = tmp_path / "exam-client.exe"
     exe.write_bytes(b"MZ")
     assert check_client_template(exe) is None
+
+
+def test_pick_client_template_missing_is_reported(monkeypatch, capsys) -> None:
+    """学生端模板不存在时给出可行动错误（而不是静默跳过，P3-9）。"""
+    from buildtools import build_exe
+
+    monkeypatch.setattr(build_exe, "find_artifacts", lambda *_a, **_k: [])
+    assert build_exe.pick_client_template("1.4.8") is None
+    assert "exam-client" in capsys.readouterr().out
+
+
+def test_pick_client_template_checks_version(tmp_path: Path, monkeypatch) -> None:
+    """旧版学生端模板不能被静默打进发布包（P3-9）。"""
+    from buildtools import build_exe
+
+    old = tmp_path / "exam-client"
+    new = tmp_path / "exam-client2"
+    old.write_bytes(b"MZ")
+    new.write_bytes(b"MZ")
+    monkeypatch.setattr(build_exe, "find_artifacts", lambda *_a, **_k: [old, new])
+    checked: list[Path] = []
+
+    def fake_require(_label: str, exe: Path, _want: str) -> bool:
+        checked.append(exe)
+        return exe == new
+
+    monkeypatch.setattr(build_exe, "_require_artifact_version", fake_require)
+    assert build_exe.pick_client_template("1.4.8") == new
+    assert checked == [old, new], "版本不匹配的候选要换下一个再试"
+
+
+def test_pick_client_template_all_mismatch_reports(monkeypatch, capsys) -> None:
+    from buildtools import build_exe
+
+    monkeypatch.setattr(build_exe, "find_artifacts", lambda *_a, **_k: [Path("a"), Path("b")])
+    monkeypatch.setattr(build_exe, "_require_artifact_version", lambda *_a, **_k: False)
+    assert build_exe.pick_client_template("1.4.8") is None
+    out = capsys.readouterr().out
+    assert "1.4.8" in out and "exam-client" in out
+
+
+# ---------------------------------------------------------------- stub 闸门（S-P2-2）
+
+
+def _fake_run(returncode: int, stdout: str = "", stderr: str = ""):
+    def run(*_a, **_k):  # noqa: ANN002, ANN003
+        return subprocess.CompletedProcess(
+            args=[], returncode=returncode, stdout=stdout, stderr=stderr
+        )
+
+    return run
+
+
+def test_check_stub_accepts_plain_template(tmp_path: Path, monkeypatch) -> None:
+    from buildtools import build_exe
+
+    monkeypatch.setattr(build_exe.subprocess, "run", _fake_run(0, "PLAIN\n"))
+    client = tmp_path / "exam-client"
+    client.write_bytes(b"MZ")
+    assert build_exe.check_stub_template(Path("exam-builder"), client) is None
+
+
+def test_check_stub_rejects_embedded_key(tmp_path: Path, monkeypatch) -> None:
+    """内嵌 K_manifest 的 client 不能当发布模板（verify-embed 残留污染路径）。"""
+    from buildtools import build_exe
+
+    monkeypatch.setattr(
+        build_exe.subprocess,
+        "run",
+        _fake_run(2, "", "stub 内嵌了 K_manifest（EXAMKEY:EMBEDDED），不能当模板"),
+    )
+    client = tmp_path / "exam-client"
+    client.write_bytes(b"MZ")
+    problem = build_exe.check_stub_template(Path("exam-builder"), client)
+    assert problem is not None
+    assert "不能作为发布模板" in problem
+    assert "cargo build --release -p client" in problem
+
+
+def test_check_stub_unknown_status_is_failure(tmp_path: Path, monkeypatch) -> None:
+    """退出码 3（无法确认）对 build_exe 而言也必须失败，不能侥幸放行。"""
+    from buildtools import build_exe
+
+    monkeypatch.setattr(build_exe.subprocess, "run", _fake_run(3, "", "无法确认"))
+    client = tmp_path / "exam-client"
+    client.write_bytes(b"MZ")
+    problem = build_exe.check_stub_template(Path("exam-builder"), client)
+    assert problem is not None
+    assert "无法确认" in problem
+
+
+def test_check_stub_old_builder_gives_rebuild_hint(tmp_path: Path, monkeypatch) -> None:
+    """旧版 builder 对未知子命令返回 clap exit 2：必须提示重建，不误判成内嵌模板。"""
+    from buildtools import build_exe
+
+    monkeypatch.setattr(
+        build_exe.subprocess,
+        "run",
+        _fake_run(2, "", "error: unrecognized subcommand 'check-stub'"),
+    )
+    client = tmp_path / "exam-client"
+    client.write_bytes(b"MZ")
+    problem = build_exe.check_stub_template(Path("exam-builder"), client)
+    assert problem is not None
+    assert "cargo build --release -p builder" in problem
+    assert "不能作为发布模板" in problem
+
+
+def test_check_stub_missing_tool_is_failure(tmp_path: Path, monkeypatch) -> None:
+    from buildtools import build_exe
+
+    def boom(*_a, **_k):  # noqa: ANN002, ANN003
+        raise OSError("no such file")
+
+    monkeypatch.setattr(build_exe.subprocess, "run", boom)
+    client = tmp_path / "exam-client"
+    client.write_bytes(b"MZ")
+    problem = build_exe.check_stub_template(Path("missing"), client)
+    assert problem is not None and "无法运行" in problem
 
 
 # ---------------------------------------------------------------- 候选回退

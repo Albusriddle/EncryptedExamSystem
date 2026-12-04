@@ -889,17 +889,67 @@ def test_utf8_marker_split_across_byte_chunks(qapp, tmp_path) -> None:
 
 
 def test_monitor_url_is_parsed_and_actions_enabled(dialog) -> None:
-    """监考页地址从横幅解析出来并给「打开 / 复制」按钮（之前只在日志里）。"""
+    """监考页地址从横幅解析出来并给「打开 / 复制 / 显示令牌」按钮。
+
+    令牌默认遮罩（投影/共享屏幕时不能让人看到）；「复制监考地址」始终复制完整
+    URL，教师需要时可用。
+    """
     from PySide6.QtWidgets import QApplication
 
     dialog._consume_output(
         "考试服务已启动：https://10.9.8.7:8443/\n监考页：https://10.9.8.7:8443/monitor?t=deadbeef\n"
     )
-    assert "monitor?t=deadbeef" in dialog.lbl_monitor.text(), dialog.lbl_monitor.text()
+    shown = dialog.lbl_monitor.text()
+    assert "monitor?t=" in shown, shown
+    assert "deadbeef" not in shown, f"界面不得明文显示令牌：{shown}"
+    assert "••••" in shown, shown
     assert dialog.btn_open_monitor.isEnabled()
     assert dialog.btn_copy_monitor.isEnabled()
+    assert dialog.btn_show_token.isEnabled()
+
+    # 复制始终是完整地址（教师主动操作）
     dialog._copy_monitor_url()
     assert "monitor?t=deadbeef" in QApplication.clipboard().text()
+
+    # 主动勾选「显示令牌」后才在界面显示完整令牌，再次取消又遮罩
+    dialog.btn_show_token.setChecked(True)
+    assert "deadbeef" in dialog.lbl_monitor.text()
+    dialog.btn_show_token.setChecked(False)
+    assert "deadbeef" not in dialog.lbl_monitor.text()
+
+
+def test_listen_address_row_is_unique_and_combo_inline(qapp, tmp_path) -> None:
+    """「监听地址」标签只能出现一次，且下拉框与「重新检测」在同一行（UX P2-3）。
+
+    旧实现先 addRow(bind_row) 又把同一个 combo 直接 addRow 一次：Qt 会把控件
+    从原 layout 挪走，第一行只剩「重新检测」按钮、下拉跑到第 9 行，界面出现两个
+    同名项（R1 实测）。
+    """
+    from PySide6.QtWidgets import QFormLayout, QLabel, QWidget
+
+    dlg = _make_dialog(tmp_path)
+    try:
+        labels = [lb.text() for lb in dlg.findChildren(QLabel) if lb.text() == "监听地址"]
+        assert labels == ["监听地址"], f"「监听地址」标签应恰好 1 个，实际 {labels}"
+        form = dlg.findChild(QFormLayout)
+        assert form is not None
+        rows = []
+        for i in range(form.rowCount()):
+            label_item = form.itemAt(i, QFormLayout.ItemRole.LabelRole)
+            field_item = form.itemAt(i, QFormLayout.ItemRole.FieldRole)
+            label = label_item.widget().text() if label_item and label_item.widget() else ""
+            field = field_item.widget() if field_item and field_item.widget() else None
+            if field is not None:
+                rows.append((label, field))
+        listen = [field for label, field in rows if label == "监听地址"]
+        assert len(listen) == 1, f"监听地址行数应为 1，实际 {len(listen)}"
+        container = listen[0]
+        # combo 与「重新检测」必须在同一个容器/行里
+        assert dlg.combo_bind.parent() is container or container.isAncestorOf(dlg.combo_bind)
+        assert container.isAncestorOf(dlg.btn_redetect)
+        assert isinstance(container, QWidget)
+    finally:
+        dlg.close()
 
 
 def test_roster_provider_refreshes_at_start(dialog) -> None:

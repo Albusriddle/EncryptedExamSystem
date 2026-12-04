@@ -22,6 +22,7 @@ from PySide6.QtWidgets import (
 from app.core.bank_import import load_paths
 from app.core.images import image_size, sanitize_alt, to_data_uri
 from app.core.state import ProjectState
+from app.ui.confirm import confirm_danger
 from app.ui.import_dialog import ImportConfirmDialog
 from app.ui.widgets import fit_button_text
 
@@ -75,7 +76,17 @@ class BanksTab(QWidget):
         if not paths:
             return
 
-        loaded, errors, warns = load_paths([Path(p) for p in paths])
+        try:
+            loaded, errors, warns = load_paths([Path(p) for p in paths])
+        except Exception as e:  # noqa: BLE001 - 兜底：畸形外部题库不能在槽里抛 traceback
+            # 逐文件错误已由 load_paths 汇总；这里只兜住实现层漏网异常。
+            QMessageBox.critical(
+                self,
+                "导入失败",
+                f"读取题库时发生意外错误：\n{type(e).__name__}: {e}\n\n"
+                "请检查文件是否为合法 JSON，或先用单个文件逐个导入定位问题。",
+            )
+            return
 
         # 导入前确认：允许改题库 ID 与显示名称（文件名往往是 choice/fill 这种通用词）
         if loaded:
@@ -104,14 +115,13 @@ class BanksTab(QWidget):
         if conflicts:
             shown = "\n".join(f"· {c}" for c in conflicts[:10])
             more = f"\n… 共 {len(conflicts)} 个" if len(conflicts) > 10 else ""
-            ret = QMessageBox.question(
+            overwrite = confirm_danger(
                 self,
                 "题库已存在",
                 f"以下 exam_id 已存在（或本批内重复）：\n\n{shown}{more}\n\n"
-                "选择「是」覆盖已有题库，选择「否」跳过这些题库。",
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                "继续会覆盖已有题库（场次正在引用的题库内容会被替换）。\n"
+                "确定覆盖吗？",
             )
-            overwrite = ret == QMessageBox.StandardButton.Yes
 
         before = set(self.state.banks)
         added, replaced, skipped = self.state.merge_banks(incoming, overwrite=overwrite)
@@ -211,12 +221,11 @@ class BanksTab(QWidget):
             QMessageBox.information(self, "提示", "请先选中要移除的题库。")
             return
         names = [self.table.item(r, 0).text() for r in rows]
-        ret = QMessageBox.question(
+        if not confirm_danger(
             self,
             "确认移除",
             "将移除以下题库，并从所有场次中摘除其引用：\n\n" + "\n".join(names),
-        )
-        if ret != QMessageBox.StandardButton.Yes:
+        ):
             return
         for n in names:
             self.state.remove_bank(n)

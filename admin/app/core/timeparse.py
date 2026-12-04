@@ -15,8 +15,18 @@ class TimeParseError(ValueError):
     """时间格式无法解析。"""
 
 
+#: 允许的最大 Unix 秒（2100-01-01T00:00:00Z）。答题卡时间戳、场次时间都来自
+#: 不可信输入；再大的值交给 `datetime.fromtimestamp` 只会因平台 time_t 溢出抛异常。
+MAX_UNIX = 4_102_444_800
+
+
 def parse_rfc3339(s: str) -> int:
-    """解析为 Unix 时间戳（秒，UTC）。失败抛 `TimeParseError`。"""
+    """解析为 Unix 时间戳（秒，UTC）。失败抛 `TimeParseError`。
+
+    **1970 之前一律拒绝**：Rust 端 `timegate::parse_rfc3339` 解析结果
+    `utc < 0` 时返回 None（返回值是 u64，负时间没有表示）。两端口径必须一致，
+    否则 Python 说"清单没问题"、真 builder 却报"时间无法解析"（R32 实测漂移）。
+    """
     text = s.strip()
     if not text:
         raise TimeParseError("时间为空")
@@ -38,6 +48,10 @@ def parse_rfc3339(s: str) -> int:
         year, month, day = int(d[0]), int(d[1]), int(d[2])
     except ValueError as exc:
         raise TimeParseError(f"日期含非数字: {date_part!r}") from exc
+    # 年份 1..=9999：Rust 端同样限制（避免 days_from_civil 溢出），
+    # Python 不限制的话 `99999-01-01` 会被算成一个巨大的时间戳。
+    if not (1 <= year <= 9999):
+        raise TimeParseError(f"年份超出范围 1–9999: {date_part!r}")
     if not (1 <= month <= 12) or not (1 <= day <= 31):
         raise TimeParseError(f"月/日超出范围: {date_part!r}")
     # 日历合法性：只查 1..=31 会把 2026-02-31 静默算成 3 月 3 日。
@@ -93,7 +107,13 @@ def parse_rfc3339(s: str) -> int:
         raise TimeParseError(f"时分秒超出范围: {time_part!r}")
 
     days = _days_from_civil(year, month, day)
-    return days * 86400 + hour * 3600 + minute * 60 + second - offset
+    unix = days * 86400 + hour * 3600 + minute * 60 + second - offset
+    if unix < 0:
+        # 与 Rust 端一致：返回值是 u64，1970 之前没有表示。
+        raise TimeParseError(
+            f"时间早于 1970-01-01（Unix 时间戳为负）: {s!r}；请填写 1970 年之后的考试时间"
+        )
+    return unix
 
 
 def _days_from_civil(y: int, m: int, d: int) -> int:
@@ -113,6 +133,31 @@ def format_rfc3339_local(unix: int) -> str:
     import datetime as _dt
 
     return _dt.datetime.fromtimestamp(unix).strftime("%Y-%m-%d %H:%M")
+
+
+def validate_unix_seconds(value: object) -> int:
+    """校验不可信的 Unix 秒（答题卡 `submitted_unix` 来自学生机器）。
+
+    答题卡是**不可信输入**（R-02 已接受可伪造）：`2**63` 会让
+    `datetime.fromtimestamp` 抛 OverflowError、`9999999999999999` 会抛 OSError，
+    未捕获时收卷页直接崩掉、CSV 导出中断。这里统一做整数 + 范围检查，
+    调用方把 `TimeParseError` 转成"交卷时间异常"即可。
+    """
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TimeParseError(f"交卷时间不是整数：{value!r}")
+    if value < 0 or value > MAX_UNIX:
+        raise TimeParseError(
+            f"交卷时间超出可接受范围：{value}（应在 0–{MAX_UNIX} 秒之间，"
+            "即 1970-01-01 至 2100-01-01）"
+        )
+    return value
+
+
+def format_unix_local_zoned(unix: int) -> str:
+    """把已校验的 Unix 秒格式化为本地时间 `YYYY-MM-DD HH:MM:SS`。"""
+    import datetime as _dt
+
+    return _dt.datetime.fromtimestamp(unix).strftime("%Y-%m-%d %H:%M:%S")
 
 
 def local_to_rfc3339(text: str) -> str:

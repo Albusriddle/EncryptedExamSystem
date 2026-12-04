@@ -63,3 +63,16 @@ def test_rust_reads_same_file() -> None:
     lib = (ROOT / "crates" / "common" / "src" / "lib.rs").read_text(encoding="utf-8")
     assert 'include_str!("../../../VERSION")' in lib
     assert "Powered by AlbusRiddle" in lib
+
+
+def test_admin_package_has_no_standalone_version_constant() -> None:
+    """admin 包不能有独立的 `__version__`：`VERSION` 是唯一版本来源（P3-10）。
+
+    旧实现 `app/__init__.py` 写死 `__version__ = "0.1.0"`，既不随发布更新，
+    又给"版本号到底看哪个"制造了第四个来源。
+    """
+    import app
+
+    assert not hasattr(app, "__version__"), "app 包不应再暴露 __version__ 常量"
+    source = (ROOT / "admin" / "app" / "__init__.py").read_text(encoding="utf-8")
+    assert not re.search(r"^__version__\s*=", source, re.MULTILINE), "不能有独立的版本常量"

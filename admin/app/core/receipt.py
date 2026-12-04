@@ -26,6 +26,62 @@ def key_path() -> Path:
     return settings_path().parent / "receipt-key.pem"
 
 
+#: 流式计算文件哈希的块大小。发布包几百 MB 时整文件 read_bytes() 会瞬间吃掉
+#: 同等内存（32 位进程直接 MemoryError），所以统一走分块读取。
+HASH_CHUNK = 1 << 20
+
+
+def sha256_file(path: Path, chunk_size: int = HASH_CHUNK) -> str:
+    """分块计算 SHA-256；大包/大答题卡不整文件读入内存。"""
+    digest = hashlib.sha256()
+    with Path(path).open("rb") as f:
+        while True:
+            chunk = f.read(chunk_size)
+            if not chunk:
+                break
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+#: 验签失败原因 → 给教师看的中文说明（"发生了什么 + 怎么办"）。
+REASON_TEXT = {
+    "malformed": "收据文件格式不完整或已损坏（缺少签名/答题卡列表）。请确认选中的是收据 JSON。",
+    "missing_public_key": "收据里没有公钥，也没有本机私钥可用于验证。请重新签发收据。",
+    "fingerprint_mismatch": "收据内公钥与它自己记录的指纹不一致，收据可能被改过。",
+    "untrusted_key": "收据签发人指纹与你输入的可信指纹不一致；请核对签发人指纹后重试。",
+    "wrong_key": "这张收据不是用本机的收据私钥签发的；如为换机/他人签发，请输入签发人指纹。",
+    "bad_signature": "签名无效：收据内容被修改过，或签名与公钥不匹配。",
+    "ok": "验签通过。",
+}
+
+
+def reason_text(reason: str) -> str:
+    """把 `verify_receipt_detailed` 的英文 reason 转成中文说明。"""
+    return REASON_TEXT.get(reason, f"未知原因：{reason}")
+
+
+#: 验签模式。决定是否把本机私钥传给 `verify_receipt_detailed`：
+#: - local：教师确认的就是本机签发人 → 传 signer，收据必须由本机私钥签发；
+#: - foreign：手输指纹与本机不同（换机/他人签发）→ **不传 signer**，
+#:   改由"收据内嵌公钥 + 教师输入的可信指纹"验证。
+#:   旧实现无条件传本机私钥：只要本机签过一次收据，就永远无法验证别的机器的
+#:   收据（必报 wrong_key），R32 已复现。
+VERIFY_LOCAL = "local"
+VERIFY_FOREIGN = "foreign"
+VERIFY_MISSING = "missing"
+
+
+def verification_mode(expected_fingerprint: str, local_fingerprint: str | None) -> str:
+    """根据"教师输入的可信指纹"与"本机私钥指纹"决定验签模式。"""
+    expected = (expected_fingerprint or "").strip().lower()
+    local = (local_fingerprint or "").strip().lower()
+    if not expected:
+        return VERIFY_MISSING
+    if local and expected == local:
+        return VERIFY_LOCAL
+    return VERIFY_FOREIGN
+
+
 def load_key(path: Path | None = None, password: str | None = None) -> Ed25519PrivateKey:
     p = path or key_path()
     if not p.is_file():
@@ -126,7 +182,7 @@ def build_receipt(
             {
                 "file": str(path),
                 "name": Path(path).name,
-                "sha256": hashlib.sha256(Path(path).read_bytes()).hexdigest(),
+                "sha256": sha256_file(Path(path)),
                 "student_id": int(sheet.get("student_id") or 0),
                 "session_id": int(sheet.get("session_id") or 0),
                 "submitted": bool(sheet.get("submitted")),
@@ -137,9 +193,7 @@ def build_receipt(
         "version": 1,
         "created": datetime.now(UTC).isoformat(timespec="seconds"),
         "package": str(package or ""),
-        "package_sha256": (
-            hashlib.sha256(pkg.read_bytes()).hexdigest() if pkg and pkg.is_file() else ""
-        ),
+        "package_sha256": (sha256_file(pkg) if pkg and pkg.is_file() else ""),
         "public_key": public_b64(k),
         "key_fingerprint": fingerprint(signer=k),
         "sheets": sheets,
@@ -201,7 +255,7 @@ def verify_files(
         if not p.is_file():
             issues.append(f"文件不存在：{p}")
             continue
-        got = hashlib.sha256(p.read_bytes()).hexdigest()
+        got = sha256_file(p)
         if got != s.get("sha256"):
             issues.append(f"哈希不一致（文件被改过）：{p.name}")
     if strict and base_dir is not None:
@@ -218,5 +272,5 @@ def verify_package(data: dict[str, Any], package: Path) -> str:
         return ""
     if not package.is_file():
         return "考试包不存在，无法核对"
-    got = hashlib.sha256(package.read_bytes()).hexdigest()
+    got = sha256_file(package)
     return "" if got == want else "考试包哈希不一致（包被替换过）"

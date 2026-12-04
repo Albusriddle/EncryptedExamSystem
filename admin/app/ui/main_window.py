@@ -36,7 +36,7 @@ from PySide6.QtWidgets import (
 )
 
 from app.branding import branding
-from app.core.audit import AuditLog, verify_file
+from app.core.audit import AuditLog, verify_chain
 from app.core.bank_import import BankImportError
 from app.core.default_banks import new_demo_project
 from app.core.models import Manifest
@@ -51,6 +51,7 @@ from app.ui.app_settings import (
     settings,
     settings_path,
 )
+from app.ui.confirm import confirm_danger
 from app.ui.tab_answers import AnswersTab
 from app.ui.tab_banks import BanksTab
 from app.ui.tab_build import BuildTab
@@ -111,6 +112,11 @@ class MainWindow(QMainWindow):
         act_save = QAction("保存工程…", self)
         act_save.triggered.connect(self.save_project)
         bar.addAction(act_save)
+
+        act_restore = QAction("从备份恢复工程…", self)
+        act_restore.setToolTip("打开同目录下的 .bak 备份（工程文件损坏/打不开时使用）")
+        act_restore.triggered.connect(self.restore_from_backup)
+        bar.addAction(act_restore)
 
         act_dir = QAction("打开工程目录", self)
         act_dir.setToolTip("自动保存的工程都在这里（含标准答案，勿分发）")
@@ -272,11 +278,43 @@ class MainWindow(QMainWindow):
             self,
             "打开工程",
             str(project_dir_display()),
-            "工程 (*.eesproj *.json);;全部文件 (*)",
+            "工程 (*.eesproj *.json *.bak);;全部文件 (*)",
         )
         if not path:
             return
         self._load_project(Path(path))
+
+    def restore_from_backup(self) -> None:
+        """从 `.bak` 备份打开工程（工程主文件损坏/打不开时的恢复入口）。"""
+        start = project_dir_display()
+        if self.project_path is not None:
+            start = self.project_path.parent
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "从备份恢复工程",
+            str(start),
+            "工程备份 (*.bak);;全部文件 (*)",
+        )
+        if path:
+            self._load_project(Path(path))
+
+    def _offer_backup_restore(self, path: Path) -> bool:
+        """主文件打不开时，如果同目录有 `.bak`，给教师一个一键恢复入口。
+
+        返回是否成功从备份打开了工程（供 `_load_project` 的返回值使用）。
+        """
+        bak = path.with_name(path.name + ".bak")
+        if not bak.is_file():
+            return False
+        if not confirm_danger(
+            self,
+            "从备份恢复？",
+            f"找到上一份备份：\n{bak}\n\n"
+            "是否现在打开这份备份？打开后会以备份内容为准，"
+            "请另存为新文件（不会自动覆盖原工程）。",
+        ):
+            return False
+        return self._load_project(bak, confirm_discard=False)
 
     def _save_project_state(self, path: Path, passphrase: str | None) -> bool:
         """保存工程；加密依赖缺失时由 ProjectState 统一降级明文。"""
@@ -418,8 +456,8 @@ class MainWindow(QMainWindow):
             return
         self._load_project(raw)
 
-    def _load_project(self, path: Path) -> bool:
-        if not self._confirm_discard():
+    def _load_project(self, path: Path, *, confirm_discard: bool = True) -> bool:
+        if confirm_discard and not self._confirm_discard():
             return False
         try:
             state = ProjectState.load(path)
@@ -436,21 +474,21 @@ class MainWindow(QMainWindow):
                     if "口令错误" not in str(e):
                         # 解密成功但工程字段非法：不是口令错误，不能继续重试三次。
                         QMessageBox.critical(self, "工程内容错误", f"{path}\n\n{e}")
-                        return False
+                        return self._offer_backup_restore(path)
                     if attempt == 2:
                         QMessageBox.critical(self, "打开失败", f"{path}\n\n{e}")
-                        return False
+                        return self._offer_backup_restore(path)
                     QMessageBox.warning(self, "口令错误", "口令不正确，请重试（最多 3 次）。")
                 except Exception as e:  # noqa: BLE001
                     if attempt == 2:
                         QMessageBox.critical(self, "打开失败", f"{path}\n\n{e}")
-                        return False
+                        return self._offer_backup_restore(path)
                     QMessageBox.warning(self, "口令错误", "口令不正确，请重试（最多 3 次）。")
             self.project_passphrase = pw
             settings().setValue(PROJECT_ENCRYPT, True)
         except Exception as e:  # noqa: BLE001 - 展示给用户，不吞掉
             QMessageBox.critical(self, "打开失败", f"{path}\n\n{e}")
-            return False
+            return self._offer_backup_restore(path)
         else:
             self.project_passphrase = None
             settings().setValue(PROJECT_ENCRYPT, False)
@@ -599,20 +637,29 @@ class MainWindow(QMainWindow):
         if not files:
             QMessageBox.information(self, "没有审计日志", "当前工程还没有审计记录。")
             return
-        path = files[-1]
-        ok = verify_file(path)
+        # 校验整个目录的哈希链（含跨月链接），而不是只看最近一份：
+        # 只验最近一份发现不了"上个月的日志被整份删掉"。
+        ok, problems = verify_chain(self._audit_dir())
         box = QMessageBox(self)
         box.setWindowTitle("审计日志")
         box.setIcon(QMessageBox.Icon.Information if ok else QMessageBox.Icon.Warning)
-        box.setText(f"审计日志：\n{path}")
-        box.setInformativeText("哈希链校验：通过" if ok else "哈希链校验：**断链/被改过**")
+        box.setText(f"审计日志目录：\n{self._audit_dir()}\n\n共 {len(files)} 份")
+        if ok:
+            box.setInformativeText("哈希链校验：通过（含跨月链接）")
+        else:
+            summary = "哈希链校验：**断链/被改过/有日志缺失**\n\n" + "\n".join(
+                f"· {p}" for p in problems[:8]
+            )
+            box.setInformativeText(summary)
+            if len(problems) > 8:
+                box.setDetailedText("\n".join(problems))
         open_btn = box.addButton("打开目录", QMessageBox.ButtonRole.ActionRole)
         box.addButton("确定", QMessageBox.ButtonRole.AcceptRole)
         box.exec()
         if box.clickedButton() is open_btn:
             from PySide6.QtGui import QDesktopServices
 
-            QDesktopServices.openUrl(QUrl.fromLocalFile(str(path.parent)))
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(self._audit_dir())))
 
     def open_projects_dir(self) -> None:
         from PySide6.QtGui import QDesktopServices
@@ -625,11 +672,18 @@ class MainWindow(QMainWindow):
         if not problems:
             QMessageBox.information(self, "检查通过", "配置完整，可以打包。")
             return
-        QMessageBox.warning(
-            self,
-            "配置存在问题",
-            "以下问题会阻止打包：\n\n" + "\n".join(f"· {p}" for p in problems),
-        )
+        # 问题可能很多（多场次 × 多题库）：直接把全部塞进 QMessageBox 会超屏且无法滚动。
+        # 摘要显示前 8 条，完整清单放可滚动/可复制的详细文本里。
+        box = QMessageBox(self)
+        box.setWindowTitle("配置存在问题")
+        box.setIcon(QMessageBox.Icon.Warning)
+        box.setText(f"以下 {len(problems)} 个问题会阻止打包：")
+        shown = "\n".join(f"· {p}" for p in problems[:8])
+        if len(problems) > 8:
+            shown += f"\n… 另有 {len(problems) - 8} 条，见「显示详细信息」"
+        box.setInformativeText(shown)
+        box.setDetailedText("\n".join(problems))
+        box.exec()
 
     def _window_title(self) -> str:
         """窗口标题统一由 branding 生成——改名时不需要满仓库找字符串。"""
@@ -660,13 +714,11 @@ class MainWindow(QMainWindow):
             return False
         if not self._dirty:
             return True
-        ret = QMessageBox.question(
+        return confirm_danger(
             self,
-            "确认",
+            "确认放弃未保存的修改",
             "当前工程未保存的修改会丢失，继续吗？",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
         )
-        return ret == QMessageBox.StandardButton.Yes
 
     def _shutdown_tabs(self) -> None:
         for name in ("build_tab", "answers_tab"):

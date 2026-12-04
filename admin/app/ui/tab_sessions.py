@@ -35,15 +35,29 @@ from PySide6.QtWidgets import (
 )
 
 from app.core.difficulty import check_difficulty_range
-from app.core.models import Section, SectionPart, Session, SessionExam
+from app.core.models import U64_MAX, Section, SectionPart, Session, SessionExam
 from app.core.state import ProjectState, match_bank_exam_id
 from app.core.timeparse import local_to_rfc3339, parse_rfc3339
+from app.ui.confirm import confirm_danger
 from app.ui.widgets import (
     NoWheelComboBox,
     NoWheelDateTimeEdit,
     NoWheelSpinBox,
     make_checkbox,
 )
+
+
+def elide_title(text: str, limit: int = 30) -> str:
+    """把过长的题库标题截断显示（完整标题放 tooltip）。
+
+    为什么需要：`CompactCheckBox` 会把最大宽度固定成文字宽度；120 字标题时
+    checkbox 宽 1464px、行最小宽度 1947px，而右侧滚动区 viewport 只有 ~700px
+    且横向滚动条被关闭——"抽题数/限制平均难度"控件被挤出可视区（UX-3）。
+    """
+    text = (text or "").strip() or "（未命名题库）"
+    if len(text) <= limit:
+        return text
+    return text[: limit - 1] + "…"
 
 
 @dataclass
@@ -190,6 +204,10 @@ class SessionsTab(QWidget):
         super().__init__()
         self.state = state
         self._current: Session | None = None
+        #: 表单里是否有未保存的修改（UX-6：切换场次前确认，不能静默丢弃）。
+        self._form_dirty = False
+        #: 程序化回填/重建期间不置脏（会触发 textChanged/toggled 等信号）。
+        self._loading = False
         self._build_ui()
         # 必须建出科目勾选框：否则"打开工程"后（题库已存在）
         # 这一栏会是空的，教师看不到任何可勾的科目。
@@ -302,6 +320,17 @@ class SessionsTab(QWidget):
         sl.addWidget(self.sections_widget)
         rl.addWidget(subj_box)
 
+        # 未保存修改检测（UX-6）：这些控件任一被用户改动，切换场次前都要确认。
+        for sig in (
+            self.spin_id.valueChanged,
+            self.dt_start.dateTimeChanged,
+            self.dt_end.dateTimeChanged,
+            self.edit_roster.textChanged,
+            self.combo_roster.currentIndexChanged,
+        ):
+            sig.connect(self._mark_dirty)
+        self.chk_sections.clicked.connect(lambda _checked=False: self._mark_dirty())
+
         # 保存按钮
         save_row = QHBoxLayout()
         self.btn_save = QPushButton("保存此场次")
@@ -340,14 +369,11 @@ class SessionsTab(QWidget):
         """用户点击时确认；程序化 setChecked 不弹框（测试与回填会用到）。"""
         if on or not self.section_rows:
             return
-        ok = QMessageBox.question(
+        if not confirm_danger(
             self,
             "关闭按大题模式",
             "关闭后保存本场次会清空已配置的大题。\n确定关闭吗？",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.No,
-        )
-        if ok != QMessageBox.StandardButton.Yes:
+        ):
             self.chk_sections.setChecked(True)
 
     def _on_sections_toggle(self, on: bool) -> None:
@@ -672,14 +698,12 @@ class SessionsTab(QWidget):
                 )
                 continue
             if srow.was_legacy and not srow.legacy_flat:
-                answer = QMessageBox.question(
+                if not confirm_danger(
                     self,
                     "升级为两层大题",
                     "这个场次原本是单层大题，保存后会升级为 v7；\n"
                     "v0.14.x 及更早的学生端将无法打开新包。继续吗？",
-                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                )
-                if answer != QMessageBox.StandardButton.Yes:
+                ):
                     return None
             out.append(
                 Section(
@@ -715,6 +739,8 @@ class SessionsTab(QWidget):
             )
             for r in self.checks
         }
+        # 重建控件会触发 toggled/valueChanged：不能把这些当成"用户改了表单"。
+        self._loading = True
 
         # 清空旧控件
         while self.combo_holder.count():
@@ -728,8 +754,10 @@ class SessionsTab(QWidget):
             row = QWidget()
             hl = QHBoxLayout(row)
             hl.setContentsMargins(0, 0, 0, 0)
-            cb = make_checkbox(bank.title)
-            cb.setToolTip(f"exam_id：{exam_id}；题量：{len(bank.questions)}")
+            # 过长标题只显示截断版，完整标题/题量放 tooltip：不截断时 120 字标题会把
+            # "抽题数/限制平均难度"挤出可视区且没有横向滚动条（UX-3）。
+            cb = make_checkbox(elide_title(bank.title))
+            cb.setToolTip(f"{bank.title}\nexam_id：{exam_id}；题量：{len(bank.questions)}")
             # 整数用 QSpinBox：QDoubleSpinBox 即便 decimals=0 也会为
             # 小数点预留编辑区，把 "500" 截成 "50"。
             pick = NoWheelSpinBox()
@@ -767,6 +795,14 @@ class SessionsTab(QWidget):
             br = BankRow(cb, pick, limit, dmin, dmax, hint, exam_id)
             self.checks.append(br)
             pick.valueChanged.connect(lambda _v, r=br: self._update_range_hint(r))
+            for sig in (
+                cb.toggled,
+                pick.valueChanged,
+                limit.toggled,
+                dmin.valueChanged,
+                dmax.valueChanged,
+            ):
+                sig.connect(self._mark_dirty)
             self._update_range_hint(br)
 
         # 恢复快照；新增的题库没有快照，保持默认（未勾选）。
@@ -782,6 +818,7 @@ class SessionsTab(QWidget):
         self._refresh_section_banks()
         self.refresh()
         self._sync_roster()
+        self._loading = False
 
     def _update_range_hint(self, r: BankRow) -> None:
         """显示"该库抽 N 题的可达平均分范围"，并提示未标注难度的题数。"""
@@ -844,10 +881,27 @@ class SessionsTab(QWidget):
 
     # ---------------------------------------------------------------- 交互
 
-    def _on_select(self, cur: QListWidgetItem | None, _prev) -> None:
+    def _mark_dirty(self, *_args) -> None:
+        """表单被改动（程序化回填期间除外）。"""
+        if not self._loading:
+            self._form_dirty = True
+
+    def _on_select(self, cur: QListWidgetItem | None, prev) -> None:
         if cur is None:
             return
         sid = cur.data(Qt.ItemDataRole.UserRole)
+        if self._current is not None and sid != self._current.session_id and self._form_dirty:
+            # 切换场次会覆盖右侧表单：有未保存修改必须先确认（UX-6）。
+            if not confirm_danger(
+                self,
+                "放弃未保存的修改",
+                f"场次 #{self._current.session_id} 的修改还没保存，切换后会丢失。继续吗？",
+            ):
+                if prev is not None:
+                    self.list.blockSignals(True)
+                    self.list.setCurrentItem(prev)
+                    self.list.blockSignals(False)
+                return
         s = next((x for x in self.state.sessions if x.session_id == sid), None)
         if s is None:
             return
@@ -861,6 +915,14 @@ class SessionsTab(QWidget):
         （2000-01-01），保存时报"开始时间必须早于结束时间"。
         因此新建之后必须显式调用本方法。
         """
+        self._loading = True
+        try:
+            self._load_into_form_inner(s, set_current=set_current)
+        finally:
+            self._loading = False
+            self._form_dirty = False
+
+    def _load_into_form_inner(self, s: Session, *, set_current: bool) -> None:
         if set_current:
             self._current = s
         self.spin_id.setValue(s.session_id)
@@ -870,7 +932,15 @@ class SessionsTab(QWidget):
         except ValueError:
             pass
 
-        if set(s.students) == set(self.state.students) and self.state.students:
+        mode = self.state.session_roster_modes.get(s.session_id)
+        if mode is None:
+            # 旧工程没有来源标记：按旧启发式显示（内容等于当前全局名单 → 全部学生）
+            mode = (
+                "all"
+                if set(s.students) == set(self.state.students) and self.state.students
+                else "custom"
+            )
+        if mode == "all":
             self.combo_roster.setCurrentIndex(self.combo_roster.findData("all"))
             # 索引可能本来就是 all（不会触发信号），必须显式重填当前全局名单
             self.edit_roster.setText(" ".join(str(x) for x in self.state.students))
@@ -1012,8 +1082,15 @@ class SessionsTab(QWidget):
         return picked
 
     def new_session(self) -> None:
+        if self._form_dirty and not confirm_danger(
+            self,
+            "放弃未保存的修改",
+            "当前场次表单有未保存的修改，新建后会丢失。继续吗？",
+        ):
+            return
         s = self.state.new_draft_session()
         self.state.sessions.append(s)
+        self._form_dirty = False
         self.refresh()
         # 必须显式填充：refresh 里的选中是 blockSignals 的，不会触发 _on_select
         self._load_into_form(s)
@@ -1022,11 +1099,14 @@ class SessionsTab(QWidget):
     def delete_session(self) -> None:
         if self._current is None:
             return
-        ret = QMessageBox.question(self, "确认删除", f"删除场次 #{self._current.session_id}？")
-        if ret != QMessageBox.StandardButton.Yes:
+        if not confirm_danger(
+            self, "确认删除", f"删除场次 #{self._current.session_id}？（不可撤销）"
+        ):
             return
         self.state.remove_session(self._current.session_id)
+        self.state.session_roster_modes.pop(self._current.session_id, None)
         self._current = None
+        self._form_dirty = False
         self.refresh()
         self.changed.emit()
 
@@ -1037,16 +1117,26 @@ class SessionsTab(QWidget):
         creating = self._current is None
 
         # 学号
-        if self.combo_roster.currentData() == "all":
+        roster_mode = str(self.combo_roster.currentData() or "custom")
+        if roster_mode == "all":
             students = list(self.state.students)
         else:
             students = []
-            for tok in self.edit_roster.text().replace(",", " ").split():
-                if tok.isdigit() and int(tok) > 0:
-                    students.append(int(tok))
-                else:
+            # 全角逗号必须和半角一样处理：中文输入法下教师会输入"2021001，2021002"，
+            # 旧实现只 replace(",", " ") → 报"学号非法"（UX-5）。
+            for tok in self.edit_roster.text().replace("，", ",").replace(",", " ").split():
+                if not tok.isdigit() or int(tok) <= 0:
                     QMessageBox.warning(self, "学号非法", f"无法识别: {tok!r}")
                     return
+                sid = int(tok)
+                if sid > U64_MAX:
+                    QMessageBox.warning(
+                        self,
+                        "学号超出范围",
+                        f"学号 {sid} 超出 u64 上限 {U64_MAX}；保存后将无法重新打开工程。",
+                    )
+                    return
+                students.append(sid)
 
         # 科目 / 大题
         examples: list[SessionExam] = []
@@ -1117,7 +1207,13 @@ class SessionsTab(QWidget):
             # 编辑时若改了编号，先删旧编号，否则会新增一场并留下旧场次。
             if old_id is not None and old_id != s.session_id:
                 self.state.remove_session(old_id)
+                self.state.session_roster_modes.pop(old_id, None)
             self.state.upsert_session(s)
+        # 记录名单来源：以后全局名单变更时只自动同步 all 的场次（P3-17）。
+        self.state.set_session_roster_mode(
+            s.session_id, "all" if roster_mode == "all" else "custom"
+        )
+        self._form_dirty = False
         self.refresh()
         self._load_into_form(s)
         self.changed.emit()

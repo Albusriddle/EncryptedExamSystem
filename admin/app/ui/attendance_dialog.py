@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import csv
 from datetime import datetime
+from pathlib import Path
 
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QGuiApplication
@@ -135,8 +136,16 @@ class AttendanceDialog(QDialog):
         )
         if not path:
             return
-        with open(path, "w", encoding="utf-8-sig", newline="") as f:
-            writer = csv.writer(f)
-            writer.writerow(["场次", "学号", "班级", "状态", "说明"])
-            writer.writerows(csv_rows(self.result))
+        # 原子写 + 公式注入转义：说明列里有学生文件名/错误文本，来自不可信输入。
+        import io
+
+        from app.core.csvsafe import sanitize_cell
+        from app.core.secure import atomic_write
+
+        buf = io.StringIO()
+        writer = csv.writer(buf)
+        writer.writerow([sanitize_cell(v) for v in ["场次", "学号", "班级", "状态", "说明"]])
+        for row in csv_rows(self.result):
+            writer.writerow([sanitize_cell(v) for v in row])
+        atomic_write(Path(path), buf.getvalue().encode("utf-8-sig"))
         QMessageBox.information(self, "完成", f"已导出到：\n{path}")

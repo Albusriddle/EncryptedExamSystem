@@ -36,6 +36,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from app.core.csvsafe import sanitize_cell
 from app.core.grading import (
     TYPE_LABELS,
     TYPE_ORDER,
@@ -46,8 +47,13 @@ from app.core.grading import (
     summarize,
 )
 from app.core.paths import package_file_filter
-from app.core.state import ProjectState
+from app.core.state import ProjectState, match_bank_exam_id
 from app.core.subproc import no_window_kwargs
+from app.core.timeparse import (
+    TimeParseError,
+    format_unix_local_zoned,
+    validate_unix_seconds,
+)
 from app.ui.tab_build import builder_exe
 from app.ui.widgets import fit_button_text, make_checkbox
 
@@ -76,6 +82,50 @@ def collect_eea(paths: list[Path]) -> list[Path]:
         elif p.suffix.lower() == ".eea":
             out.append(p)
     return out
+
+
+def master_error(text: str) -> str | None:
+    """主密钥输入校验；返回可行动的错误文案，None 表示合法。
+
+    旧实现只查 `len == 64`：64 个非十六进制字符也能"通过"，直到子进程报错。
+    打包页早已做完整 hex 校验，两页口径应一致（P3-14）。
+    """
+    value = (text or "").strip()
+    if len(value) != 64:
+        return "主密钥应为 64 位十六进制。"
+    if any(c not in "0123456789abcdefABCDEF" for c in value):
+        return "主密钥应为 64 位十六进制（只能包含 0-9、a-f）。"
+    return None
+
+
+def submitted_text(value) -> tuple[str, bool]:
+    """把答题卡里不可信的 `submitted_unix` 转成展示文本。
+
+    返回 `(文本, 是否异常)`。`2**63` / `2**64-1` 这类极值会让
+    `datetime.fromtimestamp` 抛 OverflowError/OSError；旧实现没有 try/except，
+    Qt 槽里的异常会把收卷页弹成"程序遇到错误"、CSV 导出中断（P2-6）。
+    """
+    if value in (None, ""):
+        return "未交卷", False
+    try:
+        unix = validate_unix_seconds(value)
+        return format_unix_local_zoned(unix), False
+    except TimeParseError:
+        return "交卷时间异常", True
+
+
+def _write_csv_atomic(path: Path, header: list, rows: list) -> None:
+    """原子写 CSV：断电/磁盘满不会留下半截成绩表；单元格做公式注入转义。"""
+    import io
+
+    from app.core.secure import atomic_write
+
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow([sanitize_cell(h) for h in header])
+    for row in rows:
+        writer.writerow([sanitize_cell(v) for v in row])
+    atomic_write(Path(path), buf.getvalue().encode("utf-8-sig"))
 
 
 def run_tool(cmd: list[str], env: dict[str, str]) -> tuple[str, str, int]:
@@ -264,7 +314,8 @@ class AnswersTab(QWidget):
 
         tip = QLabel(
             "把学生交上来的 answers-<学号>-<场次>-<指纹8位>.eea 拖进来（或点【添加文件】）。\n"
-            "校验需要主密钥；指定学生端包后只核对原卷指纹/qids，不证明答题卡作者身份。"
+            "校验需要主密钥；必须指定本次考试的学生端 exe，才能核对答题卡是否绑定本包原卷"
+            "（不证明答题卡作者身份）。"
         )
         tip.setWordWrap(True)
         lay.addWidget(tip)
@@ -285,9 +336,9 @@ class AnswersTab(QWidget):
         )
         row.addWidget(self.btn_eye)
 
-        row.addWidget(QLabel("学生端包（可选）"))
+        row.addWidget(QLabel("学生端包（必选，用于绑定校验）"))
         self.pkg = QLineEdit()
-        self.pkg.setPlaceholderText("用于绑定校验")
+        self.pkg.setPlaceholderText("本次考试用的学生端 exe")
         row.addWidget(self.pkg, 1)
         btn_pkg = QPushButton("选择")
         btn_pkg.clicked.connect(self._pick_package)
@@ -308,6 +359,11 @@ class AnswersTab(QWidget):
         self.btn_verify = QPushButton("开始校验")
         self.btn_verify.clicked.connect(self._start)
         btns.addWidget(self.btn_verify)
+        # 校验是逐个文件起子进程；以前没有取消入口，只能等或关窗口（UX-8）。
+        self.btn_verify_cancel = QPushButton("取消校验")
+        self.btn_verify_cancel.setEnabled(False)
+        self.btn_verify_cancel.clicked.connect(self._cancel_verify)
+        btns.addWidget(self.btn_verify_cancel)
         self.btn_absent = QPushButton("缺考名单")
         self.btn_absent.setEnabled(False)
         self.btn_absent.clicked.connect(self._show_attendance)
@@ -349,6 +405,7 @@ class AnswersTab(QWidget):
             self.btn_dir,
             self.btn_clear,
             self.btn_verify,
+            self.btn_verify_cancel,
             self.btn_absent,
             self.btn_receipt,
             self.btn_verify_receipt,
@@ -559,15 +616,17 @@ class AnswersTab(QWidget):
             QMessageBox.information(self, "提示", "请先添加答题卡文件。")
             return
         master = self.master.text().strip()
-        if len(master) != 64:
-            QMessageBox.warning(self, "主密钥不对", "主密钥应为 64 位十六进制。")
+        err = master_error(master)
+        if err:
+            QMessageBox.warning(self, "主密钥不对", err)
             return
         pkg_text = self.pkg.text().strip()
         if not pkg_text:
             QMessageBox.warning(
                 self,
                 "必须选择学生端包",
-                "校验必须指定本次考试的学生端 exe，才能核对答题卡是否绑定本包原卷。",
+                "校验必须指定本次考试的学生端 exe，才能核对答题卡是否绑定本包原卷。\n"
+                "请在「学生端包」一栏选择本次打包输出的 exe。",
             )
             return
         pkg = Path(pkg_text)
@@ -578,13 +637,32 @@ class AnswersTab(QWidget):
         self.results.clear()
         self._set_editing_enabled(False)
         self.btn_verify.setEnabled(False)
+        self.btn_verify_cancel.setEnabled(True)
         self.status.setText("校验中…")
         self.worker = VerifyWorker(self.files, master, pkg)
         self.worker.one_done.connect(self._on_one)
         self.worker.all_done.connect(self._on_all)
         self.worker.start()
 
+    def _cancel_verify(self) -> None:
+        """请求取消校验：终止当前子进程，其余文件不再继续。"""
+        if self.worker is not None and self.worker.isRunning():
+            self.worker.cancel()
+            self.status.setText("正在取消校验…")
+            self.btn_verify_cancel.setEnabled(False)
+
     def _on_one(self, key: str, result: dict) -> None:
+        try:
+            self._apply_one_result(key, result)
+        except Exception as e:  # noqa: BLE001 - Qt 槽异常会变成全局 excepthook 弹窗
+            # 答题卡是不可信输入：任何解析异常都不能把整页炸掉（P2-6）。
+            row = next((i for i, p in enumerate(self.files) if str(p) == key), None)
+            if row is not None:
+                self._set(row, 7, "✗ 结果解析失败", "#c0392b")
+                self._set(row, 8, f"{type(e).__name__}: {e}"[:120])
+            self.status.setText("有一张答题卡的结果解析失败，其余继续")
+
+    def _apply_one_result(self, key: str, result: dict) -> None:
         self.results[key] = result
         row = next((i for i, p in enumerate(self.files) if str(p) == key), None)
         if row is None:
@@ -592,11 +670,15 @@ class AnswersTab(QWidget):
         sheet = result.get("sheet") or {}
         ok = bool(result.get("ok"))
         binding = result.get("binding")
-        if ok:
-            # 没给包时 binding 为 null：不能显示成"通过"就完事，教师要知道没校验绑定
+        # 状态必须分别表达「校验成功/失败」与「是否绑定所选包」。
+        # builder 对"绑定失败"返回 ok=false + binding=false，因此不能只在 ok 时看 binding。
+        if binding is False:
+            status = "✗ 与所选包不匹配"
+        elif ok:
             status = "✓ 通过（已绑定）" if binding else "✓ 通过（未校验绑定）"
         else:
             status = "✗ 失败"
+        note = ""
         if not sheet:
             for col in range(1, 7):
                 self._set(row, col, "—")
@@ -608,12 +690,14 @@ class AnswersTab(QWidget):
             self._set(row, 3, str(total))
             self._set(row, 4, str(answered))
             self._set(row, 5, str(total - answered))
-            sub = sheet.get("submitted_unix")
-            submitted = datetime.fromtimestamp(sub).strftime("%Y-%m-%d %H:%M") if sub else "未交卷"
-            self._set(row, 6, submitted)
+            text, bad_time = submitted_text(sheet.get("submitted_unix"))
+            self._set(row, 6, text)
+            if bad_time:
+                note = "交卷时间异常（未采用该时间）"
         self._set(row, 7, status, None if ok else "#c0392b")
-        self._set(row, 8, "" if ok else str(result.get("message", ""))[:120])
-        tooltip = str(result.get("message", ""))
+        message = "" if ok else str(result.get("message", ""))
+        self._set(row, 8, (message or note)[:120])
+        tooltip = message or note
         if tooltip:
             self.table.item(row, 7).setToolTip(tooltip)
 
@@ -645,6 +729,7 @@ class AnswersTab(QWidget):
     def _on_all(self) -> None:
         self._set_editing_enabled(True)
         self.btn_verify.setEnabled(True)
+        self.btn_verify_cancel.setEnabled(False)
         ok = sum(1 for r in self.results.values() if r.get("ok"))
         self.status.setText(f"校验完成：{ok} 通过 / {len(self.results) - ok} 失败")
         self.btn_csv.setEnabled(ok > 0)
@@ -675,7 +760,13 @@ class AnswersTab(QWidget):
                 QMessageBox.warning(self, "找不到包", f"学生端包不存在：{pkg_text}")
                 return
             data = build_receipt(files, package=pkg_text, signer=key)
-            Path(path).write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+            # 原子写：收据是收卷审计凭证，半截 JSON 等于凭证作废。
+            from app.core.secure import atomic_write
+
+            atomic_write(
+                Path(path),
+                json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8"),
+            )
             self._audit(
                 "receipt_issued",
                 path=path,
@@ -700,8 +791,9 @@ class AnswersTab(QWidget):
         if not pkg_text or not Path(pkg_text).is_file():
             QMessageBox.warning(self, "缺少学生端包", "请先选择学生端 exe。")
             return
-        if len(master) != 64:
-            QMessageBox.warning(self, "缺少主密钥", "请先输入教师主密钥。")
+        err = master_error(master)
+        if err:
+            QMessageBox.warning(self, "缺少主密钥", f"请先输入教师主密钥。\n\n{err}")
             return
         student, ok = QInputDialog.getText(self, "考后查看原卷", "学号：")
         if not ok or not student.strip().isdigit():
@@ -740,7 +832,9 @@ class AnswersTab(QWidget):
 
     def _on_review_done(self, stdout: str, out: Path) -> None:
         try:
-            out.write_text(stdout, encoding="utf-8")
+            from app.core.secure import atomic_write
+
+            atomic_write(out, stdout.encode("utf-8"))
         except OSError as e:
             self.status.setText("原卷导出失败")
             QMessageBox.critical(self, "查看原卷失败", f"写入 {out} 失败：{e}")
@@ -808,7 +902,16 @@ class AnswersTab(QWidget):
         )
 
     def _verify_receipt(self) -> None:
-        from app.core.receipt import verify_files, verify_package, verify_receipt_detailed
+        from app.core.receipt import (
+            VERIFY_MISSING,
+            fingerprint,
+            load_key,
+            reason_text,
+            verification_mode,
+            verify_files,
+            verify_package,
+            verify_receipt_detailed,
+        )
 
         path, _ = QFileDialog.getOpenFileName(self, "验证收据", "", "收据 (*.json)")
         if not path:
@@ -816,35 +919,46 @@ class AnswersTab(QWidget):
         try:
             data = json.loads(Path(path).read_text(encoding="utf-8"))
         except Exception as e:  # noqa: BLE001
-            QMessageBox.critical(self, "无法读取收据", str(e))
+            QMessageBox.critical(self, "无法读取收据", f"{path}\n\n{e}")
             return
-        from app.core.receipt import fingerprint, load_key
 
-        expected = ""
         local_key = None
+        local_fp = ""
         try:
             local_key = load_key()
-            expected = fingerprint(signer=local_key)
+            local_fp = fingerprint(signer=local_key)
         except Exception:  # noqa: BLE001 - 加密/损坏/丢失都退化为手输指纹
             local_key = None
-            expected = ""
+            local_fp = ""
         entered, ok_input = QInputDialog.getText(
             self,
             "核对签发人指纹",
-            f"本机收据密钥指纹：{expected or '（无）'}\n"
-            "请输入收据签发人的 16 位指纹（留空=使用本机指纹）：",
+            f"本机收据密钥指纹：{local_fp or '（无）'}\n"
+            "请输入收据签发人的 16 位指纹（留空=使用本机指纹；\n"
+            "换机/他人签发的收据请填对方指纹）：",
         )
         if not ok_input:
             return
-        expected = entered.strip() or expected
-        if not expected:
+        expected = entered.strip() or local_fp
+        mode = verification_mode(expected, local_fp)
+        if mode == VERIFY_MISSING:
             QMessageBox.critical(
-                self, "缺少可信指纹", "没有本机密钥，也没有输入签发人指纹，无法验证。"
+                self,
+                "缺少可信指纹",
+                "没有本机收据私钥，也没有输入签发人指纹，无法验证。\n请向签发人索取指纹后重试。",
             )
             return
-        ok, reason = verify_receipt_detailed(data, signer=local_key, expected_fingerprint=expected)
+        # 关键：只有"教师确认的就是本机签发人"时才把本机私钥传给核心。
+        # 旧实现无条件传本机私钥，于是只要本机签过一次收据，就永远无法验证
+        # 别的机器（或重装前）签发的收据——必报 wrong_key（A-P2-5）。
+        signer = local_key if mode == "local" else None
+        ok, reason = verify_receipt_detailed(data, signer=signer, expected_fingerprint=expected)
         if not ok:
-            QMessageBox.critical(self, "验签失败", f"原因：{reason}")
+            QMessageBox.critical(
+                self,
+                "验签失败",
+                f"{reason_text(reason)}\n\n（原因代码：{reason}）",
+            )
             return
         issues = verify_files(data, base_dir=Path(path).parent, strict=True)
         if issues and any("文件不存在" in x for x in issues):
@@ -866,11 +980,12 @@ class AnswersTab(QWidget):
             count=len(data.get("sheets", [])),
             fingerprint=data.get("key_fingerprint", ""),
         )
+        mode_note = "（跨机验证：使用收据内嵌公钥 + 你输入的签发人指纹）" if mode != "local" else ""
         QMessageBox.information(
             self,
             "验证通过",
             f"签名有效，{len(data.get('sheets', []))} 份答题卡哈希一致。\n"
-            f"密钥指纹：{data.get('key_fingerprint', '—')}",
+            f"密钥指纹：{data.get('key_fingerprint', '—')}{mode_note}",
         )
 
     def _show_attendance(self) -> None:
@@ -896,15 +1011,19 @@ class AnswersTab(QWidget):
     def _export_csv(self) -> None:
         rows = []
         bank = self._bank_by_qid()
+        skipped = 0
         for path in self.files:
             name = path.name
             result = self.results.get(str(path)) or {}
             sheet = result.get("sheet") or {}
             if not result.get("ok"):
+                skipped += 1
                 continue
-            sub = sheet.get("submitted_unix")
-            submitted = datetime.fromtimestamp(sub).strftime("%Y-%m-%d %H:%M:%S") if sub else ""
+            submitted, bad_time = submitted_text(sheet.get("submitted_unix"))
+            if bad_time:
+                submitted = ""
             chosen = sheet.get("chosen_code_languages") or {}
+            sid = int(sheet.get("session_id") or 0)
             for idx, qid in enumerate(sheet.get("qids") or []):
                 answers = sheet.get("answers") or []
                 value = answers[idx] if idx < len(answers) else None
@@ -918,7 +1037,8 @@ class AnswersTab(QWidget):
                         "作答": "" if value is None else value,
                         "是否作答": "否" if value is None else "是",
                         "学生自报语言": _language_note(
-                            chosen.get(str(qid), ""), bank.get(str(qid))
+                            chosen.get(str(qid), ""),
+                            bank.get((sid, str(qid))),
                         ),
                         "交卷时间": submitted,
                     }
@@ -929,12 +1049,14 @@ class AnswersTab(QWidget):
         path, _ = QFileDialog.getSaveFileName(self, "导出 CSV", "答题卡明细.csv", "CSV (*.csv)")
         if not path:
             return
-        # utf-8-sig：Excel 直接双击打开不会乱码
-        with open(path, "w", encoding="utf-8-sig", newline="") as f:
-            writer = csv.DictWriter(f, fieldnames=list(rows[0].keys()))
-            writer.writeheader()
-            writer.writerows(rows)
-        QMessageBox.information(self, "完成", f"已导出 {len(rows)} 行到\n{path}")
+        # utf-8-sig：Excel 直接双击打开不会乱码；原子写 + 公式注入转义。
+        _write_csv_atomic(
+            Path(path),
+            list(rows[0].keys()),
+            [[row[k] for k in rows[0]] for row in rows],
+        )
+        tail = f"\n另有 {skipped} 张校验失败/未校验的卡未导出。" if skipped else ""
+        QMessageBox.information(self, "完成", f"已导出 {len(rows)} 行到\n{path}{tail}")
 
     # ---------------------------------------------------------------- 判分
 
@@ -948,10 +1070,38 @@ class AnswersTab(QWidget):
         )
 
     def _bank_by_qid(self) -> dict:
-        out = {}
-        for bank in self.state.banks.values():
-            for q in bank.questions:
-                out[q.id] = q
+        """构建 `(session_id, qid) -> Question` 映射（不再用全局 qid 字典）。
+
+        为什么必须按场次：不同场次可以各用一份题库，两份外部题库都可能从
+        `CH-001` 重新编号（`bank_import` 示例就是这种风格）。旧实现把全部题库
+        摊成 `qid -> Question`、后者覆盖前者，于是场次 1 的卡会按场次 2 的
+        标准答案判分——**分数静默错误且没有告警**（A-P1-1）。
+
+        同一场次内跨库重复 qid 是非法配置（`ProjectState.validate()` 会拦），
+        这里取先出现的题库，不让映射抛异常打断判分流程。
+        """
+        out: dict = {}
+        if not self.state.sessions:
+            # 工程里没有任何场次定义（例如判分页被单独打开/测试夹具）：
+            # 没有"场次→题库"可解析，退化为旧的全库扁平映射。
+            for bank in self.state.banks.values():
+                for q in bank.questions:
+                    out[q.id] = q
+            return out
+        for s in self.state.sessions:
+            seen: dict[str, str] = {}
+            refs = [e.file for e in s.exams] + [sec.file for sec in s.sections]
+            for ref in refs:
+                key = match_bank_exam_id(ref, self.state.banks)
+                if key is None:
+                    continue
+                bank = self.state.banks[key]
+                for q in bank.questions:
+                    prev = seen.get(q.id)
+                    if prev is not None and prev != key:
+                        continue
+                    seen.setdefault(q.id, key)
+                    out.setdefault((int(s.session_id), q.id), q)
         return out
 
     def _verified_sheets(self) -> list[dict]:
@@ -991,25 +1141,32 @@ class AnswersTab(QWidget):
         missing_qids: set[str] = set()
         missing_answer: set[str] = set()
         unsubmitted = 0
-        unbound = 0
+        unbound = 0  # builder 对"绑定失败"返回 ok=false + binding=false，不能要求 ok
+        unknown_sessions = 0
+        known_sessions = {s.session_id for s in self.state.sessions}
         for path in self.files:
             res = self.results.get(str(path)) or {}
-            if res.get("ok") and res.get("binding") is False:
+            if res.get("binding") is False:
                 unbound += 1
         for sheet in sheets:
             if not sheet.get("submitted"):
                 unsubmitted += 1
+            sid = int(sheet.get("session_id") or 0)
+            if self.state.sessions and sid not in known_sessions:
+                unknown_sessions += 1
+                continue
             for qid in sheet.get("qids") or []:
-                q = bank.get(str(qid))
+                q = bank.get((sid, str(qid)))
                 if q is None:
                     missing_qids.add(str(qid))
                 elif self._answer_missing(q):
                     missing_answer.add(str(qid))
 
-        manual_count = sum(1 for q in bank.values() if q.qtype in ("essay", "code"))
+        questions = {id(q): q for q in bank.values()}
+        manual_count = sum(1 for q in questions.values() if q.qtype in ("essay", "code"))
         lines = [
             f"答题卡：{len(sheets)} 张",
-            f"题库题目：{len(bank)} 道",
+            f"题库题目：{len(questions)} 道（按场次解析）",
         ]
         if manual_count:
             lines.append(
@@ -1022,11 +1179,16 @@ class AnswersTab(QWidget):
                 f"⚠ 与所选包不匹配：{unbound} 张"
                 "（binding=false，可能来自旧题库/别的包，判分结果需人工复核）"
             )
+        if unknown_sessions:
+            lines.append(
+                f"✗ 场次不在当前工程里的答题卡：{unknown_sessions} 张"
+                "（可能换错了工程，这些卡的题目会判为未知）"
+            )
         if missing_qids:
-            lines.append(f"✗ 题库里找不到的题号：{len(missing_qids)} 个（换错工程了？）")
+            lines.append(f"✗ 本场次题库里找不到的题号：{len(missing_qids)} 个（换错工程了？）")
         if missing_answer:
             lines.append(f"⚠ 没有标准答案的题：{len(missing_answer)} 道（会标成未知）")
-        if not missing_qids and not missing_answer:
+        if not missing_qids and not missing_answer and not unknown_sessions:
             lines.append("✓ 数据齐全，可以判分")
         QMessageBox.information(self, "判分预检", "\n".join(lines))
 
@@ -1043,6 +1205,7 @@ class AnswersTab(QWidget):
         policy = self._policy()
         self.grade_rows = []
         for sheet in sheets:
+            # grade_sheet 支持 (session_id, qid) 键；同一场次同 qid 不会被别的场次覆盖。
             self.grade_rows.extend(grade_sheet(bank, sheet, policy))
 
         self._fill_grade_table()
@@ -1189,7 +1352,7 @@ class AnswersTab(QWidget):
         unbound = 0
         for path in self.files:
             res = self.results.get(str(path)) or {}
-            if res.get("ok") and res.get("binding") is False:
+            if res.get("binding") is False:
                 unbound += 1
         tail = f"；⚠ {unbound} 张卡与所选包不匹配" if unbound else ""
         if s["unjudged"]:
@@ -1220,11 +1383,9 @@ class AnswersTab(QWidget):
         unjudged = [r for r in self.grade_rows if not is_graded(r)]
 
         def write(name: str, header: list[str], rows: list[list]) -> None:
+            # 原子写 + 公式注入转义：成绩表是教师直接双击用 Excel 打开的。
             path = base / name
-            with open(path, "w", encoding="utf-8-sig", newline="") as f:
-                writer = csv.writer(f)
-                writer.writerow(header)
-                writer.writerows(rows)
+            _write_csv_atomic(path, header, rows)
 
         detail_header = [
             "学号",
@@ -1370,22 +1531,28 @@ class AnswersTab(QWidget):
             score_data.append(line)
         write(f"考生成绩表-{tag}.csv", score_header, score_data)
 
-        (base / "说明.txt").write_text(
-            "保密考试系统 判分结果\n\n"
-            f"生成时间：{stamp}\n"
-            f"判分口径：{policy.describe()}\n"
-            f"已判题：{len(detail_rows)} 行；未判题：{len(unjudged_rows)} 行\n\n"
-            "文件：\n"
-            f"  {names['detail']}\n  {names['summary']}\n  {names['unjudged']}\n"
-            f"  {names['all']}\n  {names['scores']}\n"
-            "\n考生成绩表：按学号排序；满分按整卷统计（含未判题），"
-            '未判题不计分，状态列会标"含未判"。\n',
-            encoding="utf-8-sig",
+        from app.core.secure import atomic_write
+
+        atomic_write(
+            base / "说明.txt",
+            (
+                "保密考试系统 判分结果\n\n"
+                f"生成时间：{stamp}\n"
+                f"判分口径：{policy.describe()}\n"
+                f"已判题：{len(detail_rows)} 行；未判题：{len(unjudged_rows)} 行\n\n"
+                "文件：\n"
+                f"  {names['detail']}\n  {names['summary']}\n  {names['unjudged']}\n"
+                f"  {names['all']}\n  {names['scores']}\n"
+                "\n考生成绩表：按学号排序；满分按整卷统计（含未判题），"
+                '未判题不计分，状态列会标"含未判"。\n'
+            ).encode("utf-8-sig"),
         )
 
+        skipped = sum(1 for r in self.results.values() if not r.get("ok"))
+        tail = f"\n另有 {skipped} 张校验失败/未校验的答题卡未参与判分。" if skipped else ""
         QMessageBox.information(
             self,
             "导出完成",
             f"已写入 5 个 CSV + 说明.txt 到：\n{out_dir}\n\n"
-            f"已判分明细 {len(detail_rows)} 行；未判分 {len(unjudged_rows)} 行。",
+            f"已判分明细 {len(detail_rows)} 行；未判分 {len(unjudged_rows)} 行。{tail}",
         )

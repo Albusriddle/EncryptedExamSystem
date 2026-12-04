@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import itertools
 import json
 import os
 import secrets
@@ -26,6 +27,29 @@ from pydantic import ValidationError
 
 from app.core.bank_import import BankImportError, load_bank_from_path, validate_bank_answers
 from app.core.models import ExamBank, KdfParams, Manifest, Session, StudentClass
+
+#: 临时文件序号：两个管理端实例同时保存同一工程时各写各的临时文件。
+#: 旧实现固定 `<path>.tmp`：B 的临时文件会覆盖 A 的半成品，后 replace 的一方
+#: 把别人的半截内容顶上目标位置。同仓库 `secure.atomic_write` 早已用 pid+序号，
+#: 这里对齐（工程保存不能依赖 cryptography，所以不能直接复用 secure）。
+_TMP_SEQ = itertools.count(1)
+
+
+def _unique_tmp(path: Path) -> Path:
+    return path.with_name(f"{path.name}.{os.getpid()}.{next(_TMP_SEQ)}.tmp")
+
+
+def _restrict_project_permissions(path: Path) -> None:
+    """尽量把含标准答案的工程文件收到 0600（失败忽略）。
+
+    工程文件/`.bak` 含标准答案与判分材料；Linux 共享机/多用户环境按 umask
+    常为 0644。Windows 的 chmod 只切只读位、拿不到 ACL（文件已在用户私有的
+    `%LOCALAPPDATA%`/工程目录下），失败不能影响保存成功。
+    """
+    try:
+        path.chmod(0o600)
+    except OSError:
+        pass
 
 
 def _fsync_dir(directory: Path) -> None:
@@ -69,6 +93,115 @@ def _load_classes(raw: object, path: Path) -> list[StudentClass]:
     return out
 
 
+def _load_students(raw: object, path: Path) -> list[int]:
+    """解析全局名单：手工编辑/旧版工程里的脏数据要给出可行动报错。
+
+    旧实现 `list(data.get("students", []))`：字符串会被拆成单字符、超大整数会
+    原样进内存，直到下游（网页对话框 `int(i)`、`write_temp_banks`）才抛
+    traceback，报错位置离开原因很远。
+    """
+    from app.core.models import U64_MAX
+
+    if raw is None:
+        return []
+    if not isinstance(raw, list):
+        raise ValueError(
+            f"工程文件里的学生名单格式错误：应为数组，实际是 {type(raw).__name__}。\n"
+            f"文件：{path.name}\n请检查 students 字段，或从备份恢复。"
+        )
+    out: list[int] = []
+    for i, item in enumerate(raw, start=1):
+        if isinstance(item, bool) or not isinstance(item, int):
+            raise ValueError(
+                f"工程文件里的第 {i} 个学号不是整数：{item!r}。\n"
+                f"文件：{path.name}\n请检查 students 字段，或从备份恢复。"
+            )
+        if item <= 0 or item > U64_MAX:
+            raise ValueError(
+                f"工程文件里的第 {i} 个学号超出范围（1–{U64_MAX}）：{item}。\n"
+                f"文件：{path.name}\n请检查 students 字段，或从备份恢复。"
+            )
+        out.append(item)
+    return out
+
+
+def _load_sessions(raw: object, path: Path) -> list[Session]:
+    """解析场次列表；每个场次的校验错误翻译成"第 N 个场次 + 原因"。
+
+    旧实现直接 `[Session.model_validate(s) for s in ...]`，损坏工程只会弹
+    原始 pydantic 英文报错（`1 validation error for Session`），教师不知道该改哪。
+    """
+    if raw is None:
+        return []
+    if not isinstance(raw, list):
+        raise ValueError(
+            f"工程文件里的场次列表格式错误：应为数组，实际是 {type(raw).__name__}。\n"
+            f"文件：{path.name}\n请检查 sessions 字段，或从备份恢复。"
+        )
+    out: list[Session] = []
+    for i, item in enumerate(raw, start=1):
+        try:
+            out.append(Session.model_validate(item))
+        except ValidationError as e:
+            err = e.errors()[0]
+            loc = ".".join(str(x) for x in err["loc"]) or "字段"
+            raise ValueError(
+                f"工程文件里的第 {i} 个场次数据有问题：{loc}: {err.get('msg', '格式不正确')}。\n"
+                f"文件：{path.name}\n"
+                "请检查该场次的时间/学号/科目，或从备份（.bak）恢复。"
+            ) from e
+    return out
+
+
+def _load_bank_paths(raw: object, path: Path) -> dict[str, str]:
+    """解析题库路径表：键必须是字符串（exam_id），值必须是字符串路径。"""
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise ValueError(
+            f"工程文件里的题库路径表格式错误：应为对象，实际是 {type(raw).__name__}。\n"
+            f"文件：{path.name}\n请检查 bank_paths 字段，或从备份恢复。"
+        )
+    out: dict[str, str] = {}
+    from app.core.models import validate_exam_id
+
+    for key, value in raw.items():
+        if not isinstance(key, str) or not isinstance(value, str):
+            raise ValueError(
+                f"工程文件里的题库路径项非法：{key!r} -> {value!r}（都必须是字符串）。\n"
+                f"文件：{path.name}\n请检查 bank_paths 字段，或从备份恢复。"
+            )
+        try:
+            # exam_id 会参与临时文件名 `tmpdir / f"{exam_id}.json"`：手改工程把 key
+            # 写成 `../../x` 就是路径穿越（P3-16）。导入时已校验过，这里重新挡一次。
+            validate_exam_id(key)
+        except ValueError as e:
+            raise ValueError(
+                f"工程文件里的题库 ID 非法：{key!r}——{e}。\n"
+                f"文件：{path.name}\n请检查 bank_paths 字段，或从备份恢复。"
+            ) from e
+        out[key] = value
+    return out
+
+
+def _load_roster_modes(raw: object) -> dict[int, str]:
+    """解析"场次名单来源"标记（admin 私有元数据，旧工程没有 → 空表）。
+
+    只接受 all/custom；损坏项直接忽略——它只是辅助判断，不该让工程打不开。
+    """
+    out: dict[int, str] = {}
+    if not isinstance(raw, dict):
+        return out
+    for key, value in raw.items():
+        try:
+            sid = int(key)
+        except (TypeError, ValueError):
+            continue
+        if value in ("all", "custom"):
+            out[sid] = value
+    return out
+
+
 #: 工程文件格式版本。
 #:
 #: 1 → 只有 students/sessions
@@ -108,6 +241,13 @@ class ProjectState:
     #: 学生端是否启用截屏/录屏防护（Windows 10 2004+ 窗口捕获排除）。
     #: 旧工程没有这个字段 → 默认 True；打包时写进 Manifest。
     capture_guard: bool = True
+    #: 每个场次的名单来源：all=使用全部学生，custom=自定义名单。
+    #:
+    #: 只存在项目文件里（admin 私有元数据，不写进 Manifest、不影响包格式）：
+    #: 旧实现靠"场次名单集合 == 旧全局名单"猜它是不是用了全部学生，
+    #: 内容恰好相同的自定义名单会被静默改写。有了这个标记，只有明确标记为
+    #: all 的场次才自动同步；没有标记的旧工程按兼容回退处理。
+    session_roster_modes: dict[int, str] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         if not self.salt:
@@ -267,13 +407,35 @@ class ProjectState:
 
         这是**唯一的**"能否打包"判定入口：pydantic 的所有 model_validator
         都会在这里触发。UI 只需捕获 ValidationError 并把消息显示给教师。
+
+        ## 为什么要把场次里的题库引用归一成 `<exam_id>.json`
+
+        管理端打包时会把题库平铺写到临时目录 `<exam_id>.json`；而旧工程/UI
+        允许 `file="demo/math.json"` 这种带子目录的写法（Rust 三层匹配支持）。
+        builder 现在要求清单里的 path 是相对 `--banks`、可 canonicalize 的真实
+        文件（S-P2-3 防路径穿越），带子目录的旧引用会找不到文件。这里在**写清单
+        时**用 `match_bank_exam_id` 归一成实际文件名，状态本身不变；匹配不到的
+        引用原样保留，由 `validate()` 报"引用了不存在的题库"。
         """
         from app.core.models import TimeConfig
+
+        sessions: list[Session] = []
+        for s in self.sessions:
+            copy = s.model_copy(deep=True)
+            for e in copy.exams:
+                key = match_bank_exam_id(e.file, self.banks)
+                if key is not None:
+                    e.file = f"{key}.json"
+            for sec in copy.sections:
+                key = match_bank_exam_id(sec.file, self.banks)
+                if key is not None:
+                    sec.file = f"{key}.json"
+            sessions.append(copy)
 
         return Manifest(
             version=2,
             salt=self.salt,
-            sessions=self.sessions,
+            sessions=sessions,
             kdf=self.kdf,
             time=TimeConfig(
                 mode=self.time_mode,
@@ -370,6 +532,30 @@ class ProjectState:
             for e in s.exams:
                 if match_bank_exam_id(e.file, self.banks) is None:
                     problems.append(f"场次 {s.session_id} 引用了不存在的题库 {e.file}")
+
+        # 同一场次跨题库的题目 ID 必须唯一（与 Rust `validate_session_item_ids` 对齐）。
+        #
+        # 为什么必须查：答题卡/网页按 qid 存答案，同一场次两门课都用 "CH-001" 时
+        # 答案会互相覆盖；教师端判分也会拿另一库的标准答案去判（P1-1 的根因）。
+        # Rust builder 会拒绝，Python 以前放行 → "检查配置通过、打包失败"。
+        # 不同场次之间同 qid 是**合法**的（Python 判分已按场次取库）。
+        for s in self.sessions:
+            seen_qid: dict[str, str] = {}
+            reported: set[str] = set()
+            refs = [e.file for e in s.exams] + [sec.file for sec in s.sections]
+            for ref in refs:
+                key = match_bank_exam_id(ref, self.banks)
+                if key is None:
+                    continue
+                for q in self.banks[key].questions:
+                    prev = seen_qid.get(q.id)
+                    if prev is not None and prev != key and q.id not in reported:
+                        reported.add(q.id)
+                        problems.append(
+                            f"场次 {s.session_id} 的题库引用出现重复题目 ID：{q.id}"
+                            "（不同题库使用了同一个 id，答题卡会互相覆盖）"
+                        )
+                    seen_qid.setdefault(q.id, key)
 
         # 同一场次不得重复引用同一题库（旧“按题库”模式；大题模式允许
         # 同一题库拆成多个大题，因此只在没有 sections 时检查）。
@@ -492,15 +678,82 @@ class ProjectState:
 
     # ---------------------------------------------------------------- 存取
 
+    def set_session_roster_mode(self, session_id: int, mode: str) -> None:
+        """记录某场次的名单来源（all/custom），供全局名单变更时精确同步。"""
+        if mode not in ("all", "custom"):
+            raise ValueError("场次名单来源只能是 all 或 custom")
+        self.session_roster_modes[int(session_id)] = mode
+
+    def check_savable(self) -> list[str]:
+        """检查"当前内存状态能否原样重新打开"，返回问题列表。
+
+        为什么要单独一层、而不是直接 `validate()`：`validate()` 是"能否打包"
+        的判定（题库/学生/场次都不能为空），而教师随时可能需要保存一个
+        **草稿工程**。这里只检查 `load()` 会重新校验的字段——内存对象通过、
+        写盘后却打不开，正是 R32 的 P2（20 位学号被赋值绕过模型校验，
+        保存成功、重开抛 pydantic 原始报错）。
+        """
+        problems: list[str] = []
+        # salt 会被 Manifest/load 重新校验
+        try:
+            raw_salt = bytes.fromhex(self.salt)
+            if len(raw_salt) < 16:
+                problems.append("salt 少于 16 字节，重新打开时会被拒绝")
+        except ValueError:
+            problems.append(f"salt 不是十六进制字符串：{self.salt!r}")
+        # 全局名单是唯一能绕过模型校验写进 Session 的路径
+        from app.core.models import U64_MAX
+
+        for i, sid in enumerate(self.students):
+            if isinstance(sid, bool) or not isinstance(sid, int):
+                problems.append(f"学生名单第 {i + 1} 项不是整数：{sid!r}")
+            elif sid <= 0 or sid > U64_MAX:
+                problems.append(f"学生名单第 {i + 1} 项学号超出 u64 范围（1–{U64_MAX}）：{sid}")
+        if len(self.students) != len(set(self.students)):
+            problems.append("学生名单存在重复学号")
+        # 班级：pydantic 模型重新校验（手工赋值可能绕过）
+        for i, c in enumerate(self.classes, start=1):
+            try:
+                StudentClass.model_validate(c.model_dump())
+            except ValidationError as e:
+                err = e.errors()[0]
+                problems.append(f"第 {i} 个班级数据非法：{err.get('msg', '格式不正确')}")
+        # 场次：逐个重新校验；这是"保存成功、重开失败"的主要来源
+        for i, s in enumerate(self.sessions, start=1):
+            try:
+                Session.model_validate(s.model_dump())
+            except ValidationError as e:
+                err = e.errors()[0]
+                loc = ".".join(str(x) for x in err["loc"]) or "字段"
+                problems.append(
+                    f"第 {i} 个场次（#{getattr(s, 'session_id', '?')}）数据非法："
+                    f"{loc}: {err.get('msg', '格式不正确')}"
+                )
+        # 题库路径表：load() 会 dict() 后逐项读取
+        for key, value in self.bank_paths.items():
+            if not isinstance(key, str) or not isinstance(value, str):
+                problems.append(f"题库路径项非法：{key!r} -> {value!r}（都必须是字符串）")
+        return problems
+
     def save(self, path: Path, passphrase: str | None = None) -> bool:
         """保存工程配置；passphrase 非空时写加密格式（EESPROJ3）。
 
         返回 True 表示请求了加密但本机缺少加密依赖，已降级为明文保存。
         绝不写入 master：只存 salt、KDF、题库路径、学生、场次。
-        题库内容也不存——教师会持续修改源文件，存路径更合理。
+
+        **写盘前先做"可重新打开"校验**：内存里可以是脏的（例如 UI 赋值绕过
+        模型校验），但磁盘上的工程必须能被 `load()` 打开；否则教师"保存成功"
+        之后就再也打不开自己的工程。
         """
         if self.student_review not in ("none", "free"):
             raise ValueError("student_review 只能是 none 或 free")
+        savable = self.check_savable()
+        if savable:
+            raise ValueError(
+                "当前工程数据有问题，已拒绝写入磁盘（避免保存成打不开的文件）：\n"
+                + "\n".join(f"· {p}" for p in savable)
+                + "\n请先修正这些字段后再保存；若已有旧文件，可用 .bak 备份恢复。"
+            )
         data = {
             "version": PROJECT_VERSION,
             "salt": self.salt,
@@ -517,6 +770,8 @@ class ProjectState:
             "students": self.students,
             "classes": [c.model_dump() for c in self.classes],
             "sessions": [s.model_dump() for s in self.sessions],
+            # admin 私有元数据（旧管理端会忽略未知字段，不影响兼容性）
+            "session_roster_modes": {str(k): v for k, v in self.session_roster_modes.items()},
         }
         raw = json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8")
         downgraded = False
@@ -527,10 +782,16 @@ class ProjectState:
                 raw = secure.encrypt_project(raw, passphrase)
             except ModuleNotFoundError:
                 downgraded = True
-        tmp = path.with_name(path.name + ".tmp")
+        tmp = _unique_tmp(path)
         bak = path.with_name(path.name + ".bak")
         try:
-            with open(tmp, "wb") as f:
+            # 按 0600 **创建**临时文件：工程文件含标准答案，先按 umask 建再 chmod
+            # 会留下一个"别人可读"的窗口。Windows 上 chmod 拿不到 ACL，失败忽略。
+            try:
+                fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            except OSError:
+                fd = -1
+            with os.fdopen(fd, "wb") if fd >= 0 else open(tmp, "wb") as f:
                 f.write(raw)
                 f.flush()
                 # 为什么不复用 secure.atomic_write：secure 强依赖 cryptography，
@@ -541,8 +802,10 @@ class ProjectState:
             # 也省掉一次全量拷贝（工程文件可能很大）。
             if path.exists():
                 os.replace(path, bak)
+                _restrict_project_permissions(bak)
             try:
                 os.replace(tmp, path)
+                _restrict_project_permissions(path)
             except OSError:
                 # 新文件没顶上去：把旧文件放回去，别让工程「凭空消失」。
                 if bak.is_file() and not path.exists():
@@ -555,19 +818,41 @@ class ProjectState:
 
     @classmethod
     def load(cls, path: Path, passphrase: str | None = None) -> ProjectState:
-        """加载工程配置，并重新读取题库源文件（校验其仍然合法）。"""
+        """加载工程配置，并重新读取题库源文件（校验其仍然合法）。
+
+        所有"文件坏了/字段脏了"都转成**可行动的中文报错**（哪里错、怎么救），
+        绝不把 pydantic/JSON 的原始英文异常直接甩给教师。
+        """
         from app.core import secure
 
-        raw = path.read_bytes()
+        try:
+            raw = path.read_bytes()
+        except OSError as e:
+            raise ValueError(f"读取工程文件失败：{e}\n文件：{path}") from e
         if secure.is_encrypted_project(raw):
             if not passphrase:
                 raise ProjectLocked("工程已加密，需要口令才能打开。")
             raw = secure.decrypt_project(raw, passphrase)
-        data = json.loads(raw.decode("utf-8"))
+        try:
+            data = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as e:
+            backup = path.with_name(path.name + ".bak")
+            hint = f"\n可从备份恢复：{backup}" if backup.is_file() else ""
+            raise ValueError(
+                f"工程文件不是合法的 UTF-8 JSON（可能已损坏或被改过）：{e}\n文件：{path}{hint}"
+            ) from e
+        if not isinstance(data, dict):
+            raise ValueError(
+                f"工程文件内容格式错误：顶层应为 JSON 对象，实际是 {type(data).__name__}。\n"
+                f"文件：{path}"
+            )
         salt = data.get("salt")
-        if not salt:
+        if not salt or not isinstance(salt, str):
             raise ValueError(f"{path.name} 缺少 salt 字段，可能不是本程序保存的工程文件。")
-        version = int(data.get("version", 1))
+        try:
+            version = int(data.get("version", 1))
+        except (TypeError, ValueError) as e:
+            raise ValueError(f"工程文件的 version 字段不是整数：{data.get('version')!r}") from e
         if version > PROJECT_VERSION:
             raise ValueError(
                 f"工程文件版本 {version} 比本程序支持的 {PROJECT_VERSION} 新，"
@@ -576,12 +861,15 @@ class ProjectState:
         st = cls(
             kdf=KdfParams.model_validate(data.get("kdf", {})),
             salt=salt,
-            students=list(data.get("students", [])),
+            students=_load_students(data.get("students", []), path),
             classes=_load_classes(data.get("classes", []), path),
         )
-        st.sessions = [Session.model_validate(s) for s in data.get("sessions", [])]
-        st.bank_paths = dict(data.get("bank_paths", {}))
+        st.sessions = _load_sessions(data.get("sessions", []), path)
+        st.bank_paths = _load_bank_paths(data.get("bank_paths", {}), path)
+        st.session_roster_modes = _load_roster_modes(data.get("session_roster_modes"))
         t = data.get("time") or {}
+        if not isinstance(t, dict):
+            raise ValueError(f"工程文件的 time 字段格式错误：应为对象。文件：{path.name}")
         st.time_mode = str(t.get("mode") or "off")
         st.time_url = str(t.get("url") or "")
         st.time_pubkey = str(t.get("pubkey") or "")
