@@ -302,10 +302,14 @@ function extractFunction(src, name) {
 
 check('水印文本：学号 · 场次 · 实时时间（HH:MM:SS）', () => {
   const watermarkText = extractFunction(APP_JS, 'watermarkText');
+  const watermarkDensityClass = extractFunction(APP_JS, 'watermarkDensityClass');
   const at = new Date(2026, 11, 3, 9, 5, 7);
   eq(watermarkText(2021001, 2, at), '学号 2021001 · 场次 #2 · 09:05:07');
   const at2 = new Date(2026, 11, 3, 23, 59, 0);
   eq(watermarkText(1, 1, at2), '学号 1 · 场次 #1 · 23:59:00');
+  // 长学号（12 位）文本 >26 字符 → 加大空隙；短学号维持基础密度。
+  eq(watermarkDensityClass('学号 202408010620 · 场次 #1 · 09:05:07'), 'wm-long');
+  eq(watermarkDensityClass('学号 1 · 场次 #1 · 09:05:07'), '');
 });
 
 check('index.html 有水印容器与打印提示页', () => {
@@ -325,6 +329,9 @@ check('app.css：题干不可选、作答框放行、打印隐藏正文', () => 
 
 check('app.js：水印/防复制/防打印/切屏上报接线', () => {
   has(APP_JS, 'watermarkText', '水印纯函数');
+  has(APP_JS, "classList.toggle('wm-long'", '水印按文本长度切换密度类');
+  has(APP_CSS, '.wm.wm-long', '长学号水印放大空隙的 CSS');
+  has(APP_CSS, '@media (max-width: 820px)', '窄屏水印减少列数/放大空隙');
   has(APP_JS, 'setupWatermark', '水印挂载');
   has(APP_JS, '禁止复制题目', '复制拦截提示');
   has(APP_JS, 'blockTextCopy', 'copy/cut 拦截');

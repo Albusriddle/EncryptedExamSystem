@@ -673,6 +673,13 @@ function watermarkText(studentId, sessionId, date) {
   return `学号 ${studentId} · 场次 #${sessionId} · ${t}`;
 }
 
+/// 水印密度分级：学号越长文本越宽，需要更大的空隙（CSS 里 .wm-long 放大 gap）。
+/// 纯函数便于单测；阈值 26 覆盖「学号 + 场次 + 时间」约 26~30 字符的常见长度。
+function watermarkDensityClass(text) {
+  const n = String(text || '').length;
+  return n > 26 ? 'wm-long' : '';
+}
+
 function setupWatermark(studentId, sessionId) {
   const box = $('wm');
   if (!box || !studentId) return;
@@ -689,6 +696,7 @@ function setupWatermark(studentId, sessionId) {
   }
   const paint = () => {
     const text = watermarkText(studentId, sessionId || 0, new Date());
+    box.classList.toggle('wm-long', watermarkDensityClass(text) === 'wm-long');
     for (const span of wmSpans) span.textContent = text;
     const printWm = $('printWm');
     if (printWm) printWm.textContent = text;
