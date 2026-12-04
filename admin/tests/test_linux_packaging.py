@@ -28,10 +28,19 @@ def test_linux_release_zip_contains_native_tools(tmp_path: Path) -> None:
     for name in ("make-release-zip.sh", "check-release-hygiene.sh"):
         script = put(f"scripts/{name}")
         shutil.copy2(ROOT / "scripts" / name, script)
-    for name in ("ExamAdmin", "_internal/exam-builder", "_internal/exam-server"):
-        put(f"dist/ExamAdmin/{name}").chmod(0o755)
-    # 模板必须是本项目 client 的 PLAIN 构建，否则 make-release-zip 的卫生闸门会拒绝。
-    put("dist/ExamAdmin/stub-template", b"fixture EXAMKEY:PLAIN").chmod(0o755)
+
+    def put_exe(name: str, extra: str = "") -> Path:
+        # make-release-zip 会执行三个原生 exe 的 --version；夹具必须是可执行脚本。
+        content = f"#!/bin/sh\n{extra}\nprintf 'fixture test\\n'\n".encode()
+        path = put(f"dist/ExamAdmin/{name}", content)
+        path.chmod(0o755)
+        return path
+
+    put_exe("ExamAdmin")
+    put_exe("_internal/exam-builder")
+    put_exe("_internal/exam-server")
+    # 模板必须是本项目 client 的 PLAIN 构建，否则卫生闸门会拒绝。
+    put_exe("stub-template", "# EXAMKEY:PLAIN")
     # 已随包复制的模板不能被旧 target 产物覆盖。
     put("target/release/exam-client", b"outdated template")
     for name in ("教师使用手册.md", "风险接受记录.md"):
@@ -56,5 +65,5 @@ def test_linux_release_zip_contains_native_tools(tmp_path: Path) -> None:
         for name in ("ExamAdmin", "exam-builder", "exam-server", "stub-template"):
             item = bundle.getinfo(base + name)
             assert (item.external_attr >> 16) & 0o111, f"{name} 缺少执行权限"
-        assert bundle.read(base + "stub-template") == b"fixture EXAMKEY:PLAIN"
+        assert b"EXAMKEY:PLAIN" in bundle.read(base + "stub-template")
         assert not any(name.endswith(".exe") for name in bundle.namelist())
