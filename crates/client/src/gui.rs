@@ -75,6 +75,8 @@ enum Stage {
         at: Option<u64>,
         /// 账本存在但解不开（fail-closed）。
         corrupted: bool,
+        /// 本次启动找过/打算写入的答题卡路径（学生和监考据此去找卡）。
+        expected_paths: Vec<std::path::PathBuf>,
     },
 }
 
@@ -198,6 +200,16 @@ pub struct ExamApp {
     /// 只在**交卷成功落盘后**写账本：账本用来拦住"删卡重考"，若卡都没写成功就
     /// 先写账本，会把一个没真正交成的学生永久拦在门外。
     ledger_pending: bool,
+    /// 提交账本的**独立**常驻告警（`None` = 正常）。
+    ///
+    /// 为什么不复用 `save_error`：答题卡保存成功会清空 `save_error`，而「账本只写进
+    /// 了删卡就一起消失的隐藏文件」是另一件事——被顺手抹掉，老师会以为拦截生效了。
+    ledger_error: Option<String>,
+    /// 最近一次写答题卡是否**durable 落盘成功**（交卷页要据此判断卡是否真的在盘上）。
+    ///
+    /// 只由 [`ExamApp::save_sheet_now`] 维护：自动保存也置位（卡确实写成功了），
+    /// 写失败（含没有可写路径）置 false。交卷页拿它决定是否显示红字 + 重试。
+    last_save_durable: bool,
     /// 网络时间时钟（解锁成功后才有；debug 跳过门禁时为 None）
     clock: Option<SyncedClock>,
     /// 是否已到结束时刻（到点后锁定试卷）
@@ -258,6 +270,8 @@ impl ExamApp {
             last_scroll_y: 0.0,
             folder_error: None,
             ledger_pending: false,
+            ledger_error: None,
+            last_save_durable: false,
             review_mode: false,
             last_state_dump: None,
             #[cfg(debug_assertions)]
@@ -320,6 +334,9 @@ impl ExamApp {
                     .iter()
                     .flat_map(|sec| sec.items.iter().map(|it| it.id.clone()))
                     .collect();
+                let paper_fp = unlocked.paper.fingerprint();
+                let sheet_file_name =
+                    answer_sheet_file_name(unlocked.student_id, unlocked.session_id, &paper_fp);
                 let mut restored = None;
                 // 若损坏卡备份失败，后续保存绝不能覆盖原文件（见下面 recovered 分支）。
                 let mut save_path: Option<std::path::PathBuf> = None;
@@ -337,7 +354,7 @@ impl ExamApp {
                             .ok()
                             .and_then(|b| common::answer_sheet::open(&unlocked.k_manifest, &b).ok())
                             .filter(|s| {
-                                s.paper_fingerprint == unlocked.paper.fingerprint()
+                                s.paper_fingerprint == paper_fp
                                     && s.student_id == unlocked.student_id
                                     && s.session_id == unlocked.session_id
                                     && s.qids == expected_qids
@@ -351,7 +368,7 @@ impl ExamApp {
                                     common::answer_sheet::open(&unlocked.k_manifest, &b).ok()
                                 })
                                 .filter(|s| {
-                                    s.paper_fingerprint == unlocked.paper.fingerprint()
+                                    s.paper_fingerprint == paper_fp
                                         && s.student_id == unlocked.student_id
                                         && s.session_id == unlocked.session_id
                                         && s.qids == expected_qids
@@ -403,42 +420,74 @@ impl ExamApp {
                         );
                     }
                 }
-                // #4「一机一次提交」：只有在**没有恢复出答题卡**时才查提交账本。
-                // 必须放在创建新空卡之前：命中就停在拦截页，绝不能再生成一张可作答的卡。
-                // 已有卡（含已交卷卡）不查：那是学生自己的卡，走正常的已交卷/回看页。
-                if restored.is_none() {
-                    let ledger_sheet_dir = save_path
-                        .as_deref()
-                        .or(sheet_path.as_deref())
-                        .and_then(std::path::Path::parent);
-                    let ledger_paths =
-                        crate::submission_ledger::LedgerPaths::for_machine(ledger_sheet_dir);
-                    let state = crate::submission_ledger::lookup(
+                // #8 换目录恢复：学生把 exe 挪到别处（重新下载到桌面/换机器目录）后，
+                // 期望路径上没有卡，但旧卡还在 exe 原目录或 %LOCALAPPDATA%\ExamSystem\answers。
+                // 新建空卡之前先按 (学生, 场次, 试卷指纹) 精确找回，绝不让学生的作答凭空消失。
+                if restored.is_none()
+                    && let Some((found_path, sheet)) = find_restorable_sheet(
+                        &candidate_sheet_dirs(sheet_path.as_deref()),
+                        &sheet_file_name,
                         &unlocked.k_manifest,
                         unlocked.student_id,
                         unlocked.session_id,
-                        &ledger_paths,
-                    );
-                    if should_block_new_sheet(restored.is_some(), &state) {
-                        let (at, corrupted) = match &state {
-                            crate::submission_ledger::LedgerState::Found(rec) => {
-                                (Some(rec.at), false)
-                            }
-                            _ => (None, true),
-                        };
-                        self.sheet = None;
-                        self.sheet_path = None;
-                        self.clock = None;
-                        self.expired = false;
-                        self.ledger_pending = false;
-                        self.stage = Stage::Blocked {
-                            student_id: unlocked.student_id,
-                            session_id: unlocked.session_id,
-                            at,
-                            corrupted,
-                        };
-                        return true;
+                        &paper_fp,
+                        &expected_qids,
+                    )
+                {
+                    // 优先搬回期望路径：老师仍按原目录收卡。搬不动就内存恢复，
+                    // 下次保存会写到期望路径（原文件保留，不丢数据）。
+                    if let Some(expected) = &sheet_path {
+                        let _ = std::fs::rename(&found_path, expected);
+                        save_path = Some(expected.clone());
+                    } else {
+                        save_path = Some(found_path);
                     }
+                    restored = Some(sheet);
+                }
+                // #4「一机一次提交」：必须在创建新空卡之前查账本。
+                // **恢复出的卡也会被查**（submitted=false 时）：学生删掉已交卷的卡后，
+                // 旧副本 / 换目录恢复出来一张"未交卷"的卡，若只管"没有卡"的情况，
+                // 他就能接着作答并再次交卷——账本命中时必须拦下（或就地冻结）。
+                // 已交卷卡不查：那是学生自己的卡，走正常的已交卷/回看页。
+                let restored_submitted = restored.as_ref().is_some_and(|s| s.submitted);
+                let ledger_sheet_dir = save_path
+                    .as_deref()
+                    .or(sheet_path.as_deref())
+                    .and_then(std::path::Path::parent);
+                let ledger_paths =
+                    crate::submission_ledger::LedgerPaths::for_machine(ledger_sheet_dir);
+                let ledger_state = if restored_submitted {
+                    crate::submission_ledger::LedgerState::None
+                } else {
+                    crate::submission_ledger::lookup(
+                        &unlocked.k_manifest,
+                        unlocked.student_id,
+                        unlocked.session_id,
+                        &paper_fp,
+                        &ledger_paths,
+                    )
+                };
+                if should_block_startup(restored_submitted, &ledger_state) {
+                    let (at, corrupted) = match &ledger_state {
+                        crate::submission_ledger::LedgerState::Found(rec) => (Some(rec.at), false),
+                        _ => (None, true),
+                    };
+                    self.sheet = None;
+                    self.sheet_path = None;
+                    self.clock = None;
+                    self.expired = false;
+                    self.ledger_pending = false;
+                    self.stage = Stage::Blocked {
+                        student_id: unlocked.student_id,
+                        session_id: unlocked.session_id,
+                        at,
+                        corrupted,
+                        expected_paths: blocked_expected_paths(
+                            sheet_path.as_deref(),
+                            &sheet_file_name,
+                        ),
+                    };
+                    return true;
                 }
                 self.sheet = Some(match restored {
                     Some(s) => s,
@@ -477,6 +526,9 @@ impl ExamApp {
                     .checked_sub(Duration::from_secs(5))
                     .unwrap_or_else(std::time::Instant::now);
                 self.sheet_path = save_path;
+                // 从磁盘恢复出的**已交卷**卡：它就在盘上（且刚才能解密），
+                // 交卷页不需要再报「未落盘」。未交卷卡要等交卷后的 durable 写盘。
+                self.last_save_durable = restored_submitted;
                 // 不要无条件清空：备份失败/损坏提示必须保留到学生看到。
                 self.confirm_submit_at = None;
                 self.review_mode = false;
@@ -560,6 +612,13 @@ impl eframe::App for ExamApp {
         // 切屏审计告警是独立面板：与答题卡保存成功/失败互不影响（见字段注释）。
         if let Some(err) = &self.focus_audit_error {
             egui::TopBottomPanel::top("focus_audit_error").show(ctx, |ui| {
+                ui.colored_label(egui::Color32::from_rgb(190, 120, 0), err);
+            });
+        }
+        // 提交账本只写进「删卡就一起消失」的隐藏文件时，也必须常驻告警：
+        // 老师看到这条才知道「重启后本机可能还能再考」，而不是以为拦截生效了。
+        if let Some(err) = &self.ledger_error {
+            egui::TopBottomPanel::top("ledger_error").show(ctx, |ui| {
                 ui.colored_label(egui::Color32::from_rgb(190, 120, 0), err);
             });
         }
@@ -750,6 +809,7 @@ impl eframe::App for ExamApp {
                 session_id,
                 at,
                 corrupted,
+                expected_paths,
             } => {
                 ui.add_space(60.0);
                 ui.vertical_centered(|ui| {
@@ -777,6 +837,23 @@ impl eframe::App for ExamApp {
                             "检测到本机的提交记录，但记录无法校验（可能被改动）。\
                              为避免重复作答，已按已交卷处理。",
                         );
+                    }
+                    // #8：拦截页显示「期望的答题卡路径」，学生/监考才能对上号找卡。
+                    if !expected_paths.is_empty() {
+                        ui.add_space(10.0);
+                        ui.label(
+                            egui::RichText::new("本次启动查找/准备写入的答题卡路径：").size(13.0),
+                        );
+                        for path in expected_paths {
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(path.display().to_string())
+                                        .monospace()
+                                        .size(13.0),
+                                )
+                                .wrap(),
+                            );
+                        }
                     }
                     ui.add_space(14.0);
                     ui.label(
@@ -845,7 +922,8 @@ impl eframe::App for ExamApp {
             if !self.expired && now.is_some_and(|n| workflow::is_expired(n, unlocked.end_unix)) {
                 self.expired = true;
                 // 到点收卷与手动交卷共用同一个冻结入口：切屏次数在冻结那一刻写进卡。
-                let focus_count = self.focus_audit.count();
+                // 取 max(内存, JSONL)：重启后内存计数可能少算了之前已经落盘的切屏。
+                let focus_count = self.focus_audit.count_for_freeze();
                 if let Some(sheet) = self.sheet.as_mut()
                     && !sheet.submitted
                 {
@@ -894,6 +972,9 @@ impl eframe::App for ExamApp {
                 let sheet_path = self.sheet_path.clone();
                 let focus_lost = self.sheet.as_ref().map_or(0, |s| s.focus_lost);
                 let frozen = self.sheet.as_ref().is_some_and(|s| s.submitted);
+                // 交卷页的保存态：只有真正 durable 写盘成功才显示「已保存到」。
+                let durable = self.last_save_durable;
+                let mut retry_requested = false;
                 egui::CentralPanel::default().show(ctx, |ui| {
                     panel_rect = ui.max_rect();
                     card_rect = render_locked(
@@ -906,9 +987,15 @@ impl eframe::App for ExamApp {
                         sheet_path.as_deref(),
                         focus_lost,
                         frozen,
+                        durable,
                         &mut self.folder_error,
+                        &mut retry_requested,
                     );
                 });
+                if retry_requested {
+                    // 复用现有写盘函数：重试成功后下一帧红字自动消失。
+                    self.save_sheet_now();
+                }
                 // 布局自检：卡片必须水平居中、且落在下半屏、且不被裁掉。
                 #[cfg(debug_assertions)]
                 if self.last_locked_dump != Some((panel_rect, card_rect))
@@ -976,8 +1063,10 @@ impl eframe::App for ExamApp {
             {
                 if !self.review_mode {
                     let mut review_requested = false;
+                    let mut retry_requested = false;
                     let sheet_path = self.sheet_path.clone();
                     let focus_lost = self.sheet.as_ref().map_or(0, |s| s.focus_lost);
+                    let durable = self.last_save_durable;
                     egui::CentralPanel::default().show(ctx, |ui| {
                         render_locked(
                             ui,
@@ -989,9 +1078,15 @@ impl eframe::App for ExamApp {
                             sheet_path.as_deref(),
                             focus_lost,
                             true,
+                            durable,
                             &mut self.folder_error,
+                            &mut retry_requested,
                         );
                     });
+                    if retry_requested {
+                        // 复用现有写盘函数：写成功后下一帧红字与重试按钮消失。
+                        self.save_sheet_now();
+                    }
                     if review_requested {
                         self.review_mode = true;
                     }
@@ -1036,7 +1131,8 @@ impl eframe::App for ExamApp {
             #[allow(clippy::collapsible_if)]
             if self.nav.take_submit_requested() {
                 // 交卷那一刻把切屏次数一起冻结进卡（#3）；先取计数再借 `self.sheet`。
-                let focus_count = self.focus_audit.count();
+                // max(内存, JSONL)：重启后不能少算之前落盘的切屏记录。
+                let focus_count = self.focus_audit.count_for_freeze();
                 if let Some(sheet) = self.sheet.as_mut() {
                     if !sheet.submitted && !self.expired {
                         if confirm_is_active(self.confirm_submit_at, now_instant) {
@@ -1064,7 +1160,7 @@ impl eframe::App for ExamApp {
             let mut paper_notice: Option<String> = None;
             // 页内「交卷」按钮会冻结答题卡（#3）：冻结要把切屏次数写进卡，
             // 冻结后要写提交账本（#4）。两个都用"本次是否发生了冻结跳变"判断。
-            let focus_count = self.focus_audit.count();
+            let focus_count = self.focus_audit.count_for_freeze();
             let mut frozen_now = false;
             egui::CentralPanel::default().show(ctx, |ui| {
                 if let Some(sheet) = self.sheet.as_mut() {
@@ -1187,21 +1283,66 @@ enum LockedMode {
     Submitted { at: u64 },
 }
 
-/// 锁定页里「答题卡路径」提示的行文本（纯函数，便于单测）。
+/// 交卷页路径区块的展示状态（纯函数，便于单测失败分支）。
 ///
-/// 返回：
-/// - 有路径：`[大字标题, 完整路径, 处置要求]`；
-/// - 无路径：`[红色告警]`——学生必须立刻举手，不能以为已经交上去了。
-fn submitted_path_notice(sheet_path: Option<&Path>) -> Vec<String> {
-    match sheet_path {
-        Some(path) => vec![
-            "答题卡已保存到：".to_string(),
-            path.display().to_string(),
-            "请立即把该文件交给监考老师（拷贝到老师指定的共享目录/移动硬盘）；\
-             删除它会导致无法再次提交。"
-                .to_string(),
-        ],
-        None => vec!["⚠ 答题卡未落盘！请立即举手联系监考".to_string()],
+/// `durable` = 「最后一次 durable 写盘成功」标志（见 `ExamApp::last_save_durable`）。
+/// 为 false 时**不能**显示「答题卡已保存到」——那会让学生以为交上了。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SubmittedPathState {
+    /// 标题（正常 = 答题卡已保存到：；失败 = 红字「答题卡未落盘，立即举手」）
+    title: String,
+    /// 完整路径（失败且没有路径时是 None：没有可复制/打开的东西）。
+    path: Option<std::path::PathBuf>,
+    /// 处置要求。
+    action: String,
+    /// 是否允许「复制路径 / 打开所在文件夹」。
+    show_actions: bool,
+    /// 是否显示「重试保存」按钮（失败时才有意义）。
+    show_retry: bool,
+    /// 是否用红色告警样式。
+    danger: bool,
+}
+
+/// 未落盘时的红色大字告警（测试与界面共用同一份文案）。
+const CARD_NOT_DURABLE_WARNING: &str = "答题卡未落盘，立即举手";
+/// 重试按钮文案。
+const RETRY_SAVE_LABEL: &str = "重试保存";
+
+/// 根据「路径是否存在 + 最后一次 durable 写盘是否成功」生成路径区块的展示状态。
+fn submitted_path_state(sheet_path: Option<&Path>, durable: bool) -> SubmittedPathState {
+    if durable {
+        return match sheet_path {
+            Some(path) => SubmittedPathState {
+                title: "答题卡已保存到：".to_string(),
+                path: Some(path.to_path_buf()),
+                action: "请立即把该文件交给监考老师（拷贝到老师指定的共享目录/移动硬盘）；\
+                         删除它会导致无法再次提交。"
+                    .to_string(),
+                show_actions: true,
+                show_retry: false,
+                danger: false,
+            },
+            // durable 为 true 但拿不到路径：说明路径信息丢了，仍然不能让学生放心。
+            None => SubmittedPathState {
+                title: CARD_NOT_DURABLE_WARNING.to_string(),
+                path: None,
+                action: "找不到答题卡落盘路径，本次作答没有落盘；请立即举手，由监考现场处理。"
+                    .to_string(),
+                show_actions: false,
+                show_retry: true,
+                danger: true,
+            },
+        };
+    }
+    SubmittedPathState {
+        title: CARD_NOT_DURABLE_WARNING.to_string(),
+        path: sheet_path.map(Path::to_path_buf),
+        action: "答题卡没有成功写入磁盘，交卷可能没有完成：请立即举手，并点「重试保存」。"
+            .to_string(),
+        // 未落盘时禁用复制/打开：路径只是「打算写到这里」，复制出去会误导监考。
+        show_actions: false,
+        show_retry: true,
+        danger: true,
     }
 }
 
@@ -1210,56 +1351,94 @@ fn frozen_switch_notice(count: u32) -> Option<String> {
     (count > 0).then(|| format!("本场切屏 {count} 次（已冻结）"))
 }
 
-/// 锁定页的答题卡路径区块：大字标题 + 等宽可换行完整路径 + 两个操作按钮。
+/// 锁定页的答题卡路径区块：大字标题 + 等宽可换行完整路径 + 操作按钮。
+///
+/// - durable 写盘成功：正常显示路径，「复制路径 / 打开所在文件夹」可用；
+/// - 写盘失败 / 没有路径：红字「答题卡未落盘，立即举手」+「重试保存」，
+///   **禁用**复制/打开（路径只是打算写的位置，复制出去会误导监考）。
+///
+/// 返回是否点了「重试保存」（调用方复用 `save_sheet_now` 重新写盘）。
 ///
 /// `folder_error` 由调用方持有：打开文件夹失败只把文字提示留在页面上，不 panic，
 /// 也不能让提示只活一帧（下一帧就没了的提示等于没提示）。
 fn render_submitted_path_block(
     ui: &mut egui::Ui,
     sheet_path: Option<&Path>,
+    durable: bool,
     folder_error: &mut Option<String>,
-) {
-    let lines = submitted_path_notice(sheet_path);
-    let Some(path) = sheet_path else {
-        // 最严重状态：卡没落盘。红色大字，不给按钮（没有东西可复制/打开）。
-        ui.colored_label(
-            egui::Color32::from_rgb(220, 40, 40),
-            egui::RichText::new(&lines[0]).size(22.0).strong(),
-        );
-        return;
-    };
+) -> bool {
+    let state = submitted_path_state(sheet_path, durable);
+    let mut retry = false;
     let frame = egui::Frame::none()
         .rounding(egui::Rounding::same(10.0))
         .inner_margin(egui::Margin::same(16.0))
         .fill(ui.visuals().extreme_bg_color)
         .stroke(egui::Stroke::new(
             2.0_f32,
-            egui::Color32::from_rgb(200, 150, 40),
+            if state.danger {
+                egui::Color32::from_rgb(220, 40, 40)
+            } else {
+                egui::Color32::from_rgb(200, 150, 40)
+            },
         ));
     frame.show(ui, |ui| {
         ui.set_max_width(760.0);
         // 大字标题 + 完整路径（等宽、自动换行，长路径不能撑出横向滚动条）。
-        ui.label(egui::RichText::new(&lines[0]).size(24.0).strong());
-        ui.add_space(6.0);
-        ui.add(egui::Label::new(egui::RichText::new(&lines[1]).monospace().size(16.0)).wrap());
+        if state.danger {
+            ui.colored_label(
+                egui::Color32::from_rgb(220, 40, 40),
+                egui::RichText::new(&state.title).size(24.0).strong(),
+            );
+        } else {
+            ui.label(egui::RichText::new(&state.title).size(24.0).strong());
+        }
+        if let Some(path) = &state.path {
+            ui.add_space(6.0);
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(path.display().to_string())
+                        .monospace()
+                        .size(16.0),
+                )
+                .wrap(),
+            );
+        }
         ui.add_space(10.0);
         ui.label(
-            egui::RichText::new(&lines[2])
+            egui::RichText::new(&state.action)
                 .size(16.0)
                 .strong()
-                .color(egui::Color32::from_rgb(200, 90, 40)),
+                .color(if state.danger {
+                    egui::Color32::from_rgb(220, 40, 40)
+                } else {
+                    egui::Color32::from_rgb(200, 90, 40)
+                }),
         );
         ui.add_space(10.0);
         ui.horizontal_wrapped(|ui| {
-            if ui.button("复制路径").clicked() {
-                ui.ctx().copy_text(lines[1].clone());
+            // 失败时按钮**置灰**而不是隐藏：学生/监考能看出「这里本来能复制/打开」。
+            if ui
+                .add_enabled(state.show_actions, egui::Button::new("复制路径"))
+                .clicked()
+                && let Some(path) = &state.path
+                && state.show_actions
+            {
+                ui.ctx().copy_text(path.display().to_string());
                 *folder_error = None;
             }
-            if ui.button("打开所在文件夹").clicked() {
+            if ui
+                .add_enabled(state.show_actions, egui::Button::new("打开所在文件夹"))
+                .clicked()
+                && let Some(path) = &state.path
+                && state.show_actions
+            {
                 match reveal_in_file_manager(path) {
                     Ok(()) => *folder_error = None,
                     Err(e) => *folder_error = Some(e),
                 }
+            }
+            if state.show_retry && ui.button(RETRY_SAVE_LABEL).clicked() {
+                retry = true;
             }
         });
         if let Some(err) = folder_error.as_deref() {
@@ -1267,6 +1446,7 @@ fn render_submitted_path_block(
             ui.colored_label(egui::Color32::from_rgb(200, 60, 60), err);
         }
     });
+    retry
 }
 
 /// 「打开所在文件夹」要执行的程序与参数（纯函数，便于单测）。
@@ -1329,7 +1509,11 @@ fn render_locked(
     sheet_path: Option<&Path>,
     focus_lost: u32,
     frozen: bool,
+    // 最后一次 durable 写盘是否成功（决定路径区块显示「已保存到」还是红字告警）。
+    durable: bool,
     folder_error: &mut Option<String>,
+    // 学生点了「重试保存」时置 true，由调用方复用现有写盘函数重试。
+    retry_requested: &mut bool,
 ) -> egui::Rect {
     /// 卡片内容宽度的上限（不含内边距）
     const CARD_MAX_W: f32 = 380.0;
@@ -1355,7 +1539,9 @@ fn render_locked(
             // 最醒目的位置（标题正下方），而不是埋在品牌卡片里。
             if frozen {
                 ui.add_space(14.0);
-                render_submitted_path_block(ui, sheet_path, folder_error);
+                if render_submitted_path_block(ui, sheet_path, durable, folder_error) {
+                    *retry_requested = true;
+                }
                 if let Some(text) = frozen_switch_notice(focus_lost) {
                     ui.add_space(8.0);
                     ui.colored_label(
@@ -1825,13 +2011,97 @@ fn should_count_focus(stage_is_paper: bool, expired: bool, submitted: bool) -> b
 
 /// 启动时是否要拦截（纯函数，便于单测）。
 ///
-/// 只有「本次没有恢复出答题卡」且账本可读/损坏时才拦；已有卡（含已交卷卡）
-/// 走正常已交卷/回看页——那是学生自己的卡，不能因为本机有旧账本把人挡在外面。
-fn should_block_new_sheet(
-    has_restored_card: bool,
+/// 触发拦截的两种情况：
+/// 1. 没有恢复出答题卡、但账本命中（原有行为：「本机已交卷」）；
+/// 2. **恢复出的卡未交卷**、但账本命中（#2 旧副本回滚）：学生删掉已交卷的卡后，
+///    旧副本/换目录恢复出来的是一张 `submitted=false` 的卡；不拦就会允许继续作答。
+///
+/// 已交卷的卡不拦：那是学生自己的卡，走正常的已交卷/回看页。
+fn should_block_startup(
+    restored_card_submitted: bool,
     state: &crate::submission_ledger::LedgerState,
 ) -> bool {
-    !has_restored_card && !matches!(state, crate::submission_ledger::LedgerState::None)
+    !restored_card_submitted && !matches!(state, crate::submission_ledger::LedgerState::None)
+}
+
+/// 换目录恢复时扫描的目录：exe 同目录 + 用户数据目录 `answers/` + 期望路径所在目录。
+///
+/// 顺序有意义：先期望路径（最近的卡），再 exe 目录（学生可能把客户端挪走了），
+/// 最后用户数据目录（换 exe 位置后旧版仍写在这里）。去重、忽略不存在的目录。
+fn candidate_sheet_dirs(expected_path: Option<&Path>) -> Vec<std::path::PathBuf> {
+    let mut dirs: Vec<std::path::PathBuf> = Vec::new();
+    let mut push = |dir: Option<std::path::PathBuf>| {
+        if let Some(dir) = dir
+            && dir.is_dir()
+            && !dirs.contains(&dir)
+        {
+            dirs.push(dir);
+        }
+    };
+    push(expected_path.and_then(Path::parent).map(Path::to_path_buf));
+    push(
+        crate::paths::executable_path()
+            .ok()
+            .and_then(|exe| exe.parent().map(Path::to_path_buf)),
+    );
+    push(crate::paths::user_data_dir().map(|dir| dir.join("answers")));
+    dirs
+}
+
+/// 在候选目录里按 `(学生, 场次, 试卷指纹, 题目列表)` 精确找回可恢复的答题卡。
+///
+/// 只读、不改盘（是否搬回期望路径由调用方决定）。文件名先按当前命名
+/// `answers-<学号>-<场次>-<指纹前 8>.eea` 匹配，再兼容无指纹段的旧命名。
+/// 返回 `(找到的路径, 解密并校验过的答题卡)`。
+fn find_restorable_sheet(
+    dirs: &[std::path::PathBuf],
+    file_name: &str,
+    k_manifest: &[u8; 32],
+    student_id: u64,
+    session_id: u32,
+    paper_fingerprint: &str,
+    expected_qids: &[String],
+) -> Option<(std::path::PathBuf, common::answer_sheet::AnswerSheet)> {
+    let legacy_name = format!("answers-{student_id}-{session_id}.eea");
+    for dir in dirs {
+        for name in [file_name, legacy_name.as_str()] {
+            let path = dir.join(name);
+            if !path.is_file() {
+                continue;
+            }
+            let Ok(bytes) = std::fs::read(&path) else {
+                continue;
+            };
+            let Ok(sheet) = common::answer_sheet::open(k_manifest, &bytes) else {
+                continue;
+            };
+            if sheet.student_id == student_id
+                && sheet.session_id == session_id
+                && sheet.paper_fingerprint == paper_fingerprint
+                && sheet.qids == expected_qids
+            {
+                return Some((path, sheet));
+            }
+        }
+    }
+    None
+}
+
+/// 拦截页要显示的「期望答题卡路径」。
+///
+/// 有期望路径就只显示它；没有可写目录时把候选目录 + 文件名列出来，
+/// 学生/监考才能按路径去找卡（#8）。
+fn blocked_expected_paths(
+    expected_path: Option<&Path>,
+    file_name: &str,
+) -> Vec<std::path::PathBuf> {
+    if let Some(path) = expected_path {
+        return vec![path.to_path_buf()];
+    }
+    candidate_sheet_dirs(None)
+        .into_iter()
+        .map(|dir| dir.join(file_name))
+        .collect()
 }
 
 /// 尝试交卷：整卡超限时**不冻结**并返回原因。
@@ -2946,8 +3216,9 @@ impl ExamApp {
                 // 没有可写目录（见 `answer_sheet_path`）：已经提示过，别再每帧重试，
                 // 否则界面会无限重绘、CPU 一直转。
                 self.sheet_dirty = false;
-                // 即使卡没写成功，交卷这件事也发生了：仍尝试写提交账本，
-                // 让"本机已交卷"的拦截尽量生效（账本三处里用户目录/注册表不依赖卡路径）。
+                self.last_save_durable = false;
+                // 没有答题卡落盘路径时**不写账本**（submission_ledger::write_record
+                // 会跳过）：先把学生拦住而卡根本不在盘上，只会让他既交不了也改不了。
                 self.flush_submission_ledger();
                 return;
             }
@@ -2958,6 +3229,7 @@ impl ExamApp {
         let sealed = match common::answer_sheet::seal(&k_manifest, sheet) {
             Ok(b) => b,
             Err(e) => {
+                self.last_save_durable = false;
                 self.save_error = Some(format!("答题卡加密失败：{e}"));
                 return;
             }
@@ -2967,12 +3239,17 @@ impl ExamApp {
             Ok(()) => {
                 self.sheet_dirty = false;
                 self.save_error = None;
+                if sheet.submitted {
+                    // 交卷那份是 durable 写：只有它成功，交卷页才敢说「已保存到」。
+                    self.last_save_durable = true;
+                }
                 // #4：答题卡落盘成功之后才写提交账本——账本用来拦"删卡重考"，
                 // 若卡都没写成功就先写账本，会把没真正交成的学生永久拦在门外。
                 self.flush_submission_ledger();
             }
             Err(e) => {
                 // 保存失败必须让学生/监考看见：静默失败等于答题卡丢了
+                self.last_save_durable = false;
                 self.save_error = Some(format!("保存答题卡失败：{e}\n路径：{}", path.display()));
             }
         }
@@ -2980,8 +3257,11 @@ impl ExamApp {
 
     /// 交卷成功后写提交账本（#4「一机一次提交」）。best-effort，不阻断交卷。
     ///
-    /// 三处位置全失败时写 `save_error`（常驻顶部提示）：老师必须知道
-    /// "重启后本机可能还能再考"——否则会以为拦截生效了。
+    /// 分类处理（#5）：
+    /// - 用户数据目录或注册表至少一处成功 → 正常；
+    /// - 只有答题卡同目录隐藏文件成功 → **常驻告警**（删卡后重启可能还能再考）；
+    /// - 全部失败 → 常驻告警（原来只写 `save_error`，会被下次保存成功清空）；
+    /// - 没有答题卡路径 → `write_record` 直接跳过（不写账本）。
     fn flush_submission_ledger(&mut self) {
         if !self.ledger_pending {
             return;
@@ -3010,25 +3290,54 @@ impl ExamApp {
         let record =
             crate::submission_ledger::SubmissionRecord::new(student, session, &fingerprint, at);
         let report = crate::submission_ledger::write_record(&k_manifest, &record, &paths);
+        if report.skipped_no_sheet {
+            // 无卡可保护：不写账本，也不额外弹告警（交卷页已有「答题卡未落盘」红字）。
+            eprintln!("提交账本未写：{}", report.errors.join("；"));
+            return;
+        }
         if report.any_written() {
             eprintln!(
-                "提交账本已写入 {} 处：{}",
+                "提交账本写入 {} 处：{}",
                 report.written.len(),
                 report.written.join("；")
             );
-        } else {
-            let msg = format!(
-                "⚠ 提交账本写入失败（不影响已交卷，但重启后本机可能还能再次作答，\
-                 请告知监考）：{}",
-                report.errors.join("；")
-            );
-            // 已有告警（如损坏卡备份失败）不能被覆盖掉。
-            self.save_error = Some(match self.save_error.take() {
-                Some(prev) => format!("{prev}\n{msg}"),
-                None => msg,
-            });
+        }
+        match ledger_warning(&report) {
+            // 用户数据目录或注册表至少一处成功：重启/删卡后仍能拦住，清除旧告警。
+            None => self.ledger_error = None,
+            // 常驻告警放独立字段：答题卡下次保存成功会清空 `save_error`，不能把这条抹掉。
+            Some(msg) => {
+                self.ledger_error = Some(msg.clone());
+                self.save_error = Some(match self.save_error.take() {
+                    Some(prev) => format!("{prev}\n{msg}"),
+                    None => msg,
+                });
+            }
         }
     }
+}
+
+/// 提交账本写入结果 → 界面上的**常驻**告警文案（`None` = 正常）。
+///
+/// 抽成纯函数便于单测（不用起 GUI）：只有「用户数据目录/注册表全失败」或
+/// 「只写了删卡即消失的隐藏文件」才需要常驻告警；durable 成功绝不能误报。
+fn ledger_warning(report: &crate::submission_ledger::WriteReport) -> Option<String> {
+    if report.skipped_no_sheet || report.durable_ok() || !report.needs_persistent_warning() {
+        return None;
+    }
+    let detail = if report.errors.is_empty() {
+        "（无错误详情）".to_string()
+    } else {
+        report.errors.join("；")
+    };
+    Some(if report.hidden_only {
+        format!(
+            "⚠ 提交账本只写入了答题卡同目录的隐藏文件（用户数据目录/注册表不可用）：\
+             学生删掉答题卡后重启可能可以再次作答，请告知监考。原因：{detail}"
+        )
+    } else {
+        format!("⚠ 提交账本三处都没写成功（重启后本机可能还能再次作答，请告知监考）：{detail}")
+    })
 }
 
 #[cfg(test)]
@@ -3762,49 +4071,348 @@ mod tests {
         assert!(!should_count_focus(false, false, false), "非试卷阶段不计数");
     }
 
-    /// 提交账本命中/损坏且本次没有恢复出答题卡 → 拦截；已有卡 → 正常放行。
+    /// 启动拦截决策：
+    /// - 无卡 + 账本命中/损坏 → 拦截（原有行为）；
+    /// - **恢复出的卡未交卷 + 账本命中 → 也要拦截**（#2 旧副本回滚，本轮新增）；
+    /// - 恢复出的卡已交卷 → 放行走已交卷/回看页。
     #[test]
-    fn blocked_page_only_when_no_sheet_restored() {
+    fn blocked_page_when_ledger_hits_even_with_restored_unsubmitted_card() {
         use crate::submission_ledger::{LedgerState, SubmissionRecord};
         let found = LedgerState::Found(SubmissionRecord::new(1, 1, "ab", 5));
+        // 没卡：三种账本状态。
+        assert!(should_block_startup(false, &found), "无卡 + 有账本 → 拦截");
         assert!(
-            should_block_new_sheet(false, &found),
-            "无卡 + 有账本 → 拦截"
-        );
-        assert!(
-            should_block_new_sheet(false, &LedgerState::Corrupted),
+            should_block_startup(false, &LedgerState::Corrupted),
             "无卡 + 账本损坏 → 按 fail-closed 拦截"
         );
         assert!(
-            !should_block_new_sheet(false, &LedgerState::None),
+            !should_block_startup(false, &LedgerState::None),
             "无卡 + 无账本 → 正常开考"
         );
+        // 有卡但未交卷：账本命中时仍要拦（旧副本回滚）。
         assert!(
-            !should_block_new_sheet(true, &found),
-            "已有答题卡（含已交卷卡）→ 走正常已交卷/回看页"
+            should_block_startup(false, &found),
+            "恢复出未交卷旧副本 + 账本命中 → 必须拦截，不能继续作答"
         );
+        assert!(
+            should_block_startup(false, &LedgerState::Corrupted),
+            "恢复出未交卷旧副本 + 账本损坏 → fail-closed 拦截"
+        );
+        assert!(
+            !should_block_startup(false, &LedgerState::None),
+            "恢复出未交卷旧副本 + 无账本 → 正常继续作答"
+        );
+        // 已交卷卡：走正常的已交卷/回看页，不拦。
+        assert!(
+            !should_block_startup(true, &found),
+            "已交卷卡不能被账本拦成 Blocked"
+        );
+        assert!(!should_block_startup(true, &LedgerState::Corrupted));
     }
 
-    /// 锁定页路径提示：有路径显示完整路径 + 处置要求；无路径显示红色告警。
+    /// 锁定页路径区块：durable 成功 → 正常路径 + 可复制/打开；
+    /// 保存失败 → 红字「答题卡未落盘，立即举手」+ 重试，且禁用复制/打开。
     #[test]
-    fn submitted_path_notice_shows_path_or_red_warning() {
+    fn submitted_path_state_distinguishes_durable_and_failure() {
         let path = std::path::Path::new("D:/考试/answers-2021001-1-ab12cd34.eea");
-        let lines = submitted_path_notice(Some(path));
-        assert_eq!(lines.len(), 3, "{lines:?}");
-        assert_eq!(lines[0], "答题卡已保存到：");
-        assert_eq!(lines[1], path.display().to_string(), "必须给完整路径");
+
+        // durable 成功：正常展示。
+        let ok = submitted_path_state(Some(path), true);
+        assert_eq!(ok.title, "答题卡已保存到：");
+        assert_eq!(ok.path.as_deref(), Some(path), "必须给完整路径");
+        assert!(ok.show_actions, "成功时复制/打开可用");
+        assert!(!ok.show_retry, "成功时不需要重试");
+        assert!(!ok.danger);
         assert!(
-            lines[2].contains("监考老师") && lines[2].contains("删除它会导致无法再次提交"),
+            ok.action.contains("监考老师") && ok.action.contains("删除它会导致无法再次提交"),
             "处置要求要写清交给监考、删除后果：{}",
-            lines[2]
+            ok.action
         );
 
-        let none = submitted_path_notice(None);
-        assert_eq!(none.len(), 1);
+        // 写盘失败但知道期望路径：红字 + 重试，禁用复制/打开。
+        let failed = submitted_path_state(Some(path), false);
+        assert_eq!(failed.title, CARD_NOT_DURABLE_WARNING);
+        assert!(CARD_NOT_DURABLE_WARNING.contains("答题卡未落盘"));
+        assert!(CARD_NOT_DURABLE_WARNING.contains("举手"));
+        assert_eq!(failed.path.as_deref(), Some(path));
+        assert!(failed.show_retry, "失败分支必须有重试按钮");
+        assert!(!failed.show_actions, "失败分支必须禁用复制/打开");
+        assert!(failed.danger, "失败分支必须是红色告警");
+
+        // 连路径都没有（没有可写目录）：仍然红字 + 重试，没有可复制的东西。
+        let none = submitted_path_state(None, false);
+        assert_eq!(none.title, CARD_NOT_DURABLE_WARNING);
+        assert!(none.path.is_none());
+        assert!(none.show_retry);
+        assert!(!none.show_actions);
+        assert!(none.danger);
+    }
+
+    /// #5：账本写入分类 → 界面常驻告警：只写隐藏文件必须告警，durable 成功不告警。
+    #[test]
+    fn ledger_warning_only_for_hidden_or_total_failure() {
+        use crate::submission_ledger::WriteReport;
+        // durable 成功（用户数据目录/注册表至少一处）：不告警。
+        let ok = WriteReport {
+            written: vec!["文件：x".into()],
+            errors: vec![],
+            durable_written: true,
+            hidden_only: false,
+            skipped_no_sheet: false,
+        };
+        assert!(ledger_warning(&ok).is_none());
+
+        // 只写了答题卡同目录隐藏文件：删卡即消失，必须常驻告警。
+        let hidden = WriteReport {
+            written: vec!["文件：.submitted".into()],
+            errors: vec!["文件：用户数据目录不可用".into()],
+            durable_written: false,
+            hidden_only: true,
+            skipped_no_sheet: false,
+        };
+        let msg = ledger_warning(&hidden).expect("隐藏文件成功必须告警");
+        assert!(msg.contains("隐藏文件"), "{msg}");
+        assert!(msg.contains("删掉答题卡"), "{msg}");
+        assert!(msg.contains("用户数据目录不可用"), "要带上原因：{msg}");
+
+        // 三处全失败：必须告警。
+        let failed = WriteReport {
+            written: vec![],
+            errors: vec!["磁盘满".into()],
+            durable_written: false,
+            hidden_only: false,
+            skipped_no_sheet: false,
+        };
+        let msg = ledger_warning(&failed).expect("全失败必须告警");
+        assert!(msg.contains("都没写成功"), "{msg}");
+        assert!(msg.contains("磁盘满"), "要带上失败原因：{msg}");
+
+        // 没有答题卡路径：不写账本，也不在账本面板重复告警（交卷页已有红字）。
+        let skipped = WriteReport {
+            written: vec![],
+            errors: vec![],
+            durable_written: false,
+            hidden_only: false,
+            skipped_no_sheet: true,
+        };
+        assert!(ledger_warning(&skipped).is_none());
+    }
+
+    /// 从 egui 的渲染输出里收集所有文本（无头渲染测试用）。
+    fn collect_text(output: &egui::FullOutput) -> String {
+        fn walk(shape: &egui::Shape, out: &mut String) {
+            match shape {
+                egui::Shape::Text(text) => {
+                    out.push_str(text.galley.text());
+                    out.push('\n');
+                }
+                egui::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        walk(shape, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut text = String::new();
+        for clipped in &output.shapes {
+            walk(&clipped.shape, &mut text);
+        }
+        text
+    }
+
+    /// **无头渲染**失败分支：必须真的画出红字告警与「重试保存」按钮。
+    ///
+    /// 只断言纯函数不够：渲染路径漏掉参数/分支写错时界面照样是「已保存到」，
+    /// 而学生在考场里只能看到界面。
+    #[test]
+    fn locked_failure_branch_renders_warning_and_retry_button() {
+        let ctx = egui::Context::default();
+        let path = std::path::Path::new("D:/考试/answers-2021001-1-ab12cd34.eea");
+        let mut folder_error = None;
+        let mut retry = false;
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(900.0, 700.0),
+            )),
+            ..Default::default()
+        };
+        let output = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                retry = render_submitted_path_block(ui, Some(path), false, &mut folder_error);
+            });
+        });
+        let text = collect_text(&output);
         assert!(
-            none[0].contains("答题卡未落盘") && none[0].contains("监考"),
-            "未落盘必须红字告警：{}",
-            none[0]
+            text.contains(CARD_NOT_DURABLE_WARNING),
+            "失败分支必须渲染红字「{CARD_NOT_DURABLE_WARNING}」，实际：{text}"
+        );
+        assert!(
+            text.contains(RETRY_SAVE_LABEL),
+            "失败分支必须渲染「{RETRY_SAVE_LABEL}」按钮，实际：{text}"
+        );
+        assert!(
+            text.contains(&path.display().to_string()),
+            "失败分支仍要显示期望路径，便于监考去找：{text}"
+        );
+        assert!(!retry, "没有点击时不应误报重试");
+
+        // 成功分支：不能出现红字告警，且复制/打开可用（纯函数已断言 show_actions）。
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(900.0, 700.0),
+            )),
+            ..Default::default()
+        };
+        let output = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                retry = render_submitted_path_block(ui, Some(path), true, &mut folder_error);
+            });
+        });
+        let text = collect_text(&output);
+        assert!(
+            text.contains("答题卡已保存到："),
+            "成功分支必须显示保存路径：{text}"
+        );
+        assert!(!text.contains(CARD_NOT_DURABLE_WARNING));
+    }
+
+    /// #8 换目录恢复：期望路径没有卡时，从 exe 目录/用户数据目录按
+    /// (学生, 场次, 指纹, 题目列表) 精确找回；指纹/学号/场次不符的卡不能恢复。
+    #[test]
+    fn restores_sheet_from_other_directory() {
+        use common::answer_sheet::AnswerSheet;
+        let root = std::path::Path::new("target").join("sheet-restore-dirs");
+        let _ = std::fs::remove_dir_all(&root);
+        let home = root.join("home-answers");
+        let other = root.join("other-dir");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+
+        let k_manifest = [0x42u8; 32];
+        let paper_fp = "ab12cd34".repeat(8);
+        let qids = vec!["q1".to_string(), "q2".to_string()];
+        let make_sheet = |student: u64, session: u32, fp: &str| {
+            let mut sheet = AnswerSheet {
+                version: common::answer_sheet::VERSION,
+                student_id: student,
+                session_id: session,
+                paper_fingerprint: fp.to_string(),
+                qids: qids.clone(),
+                answers: vec![Some("B".into()), None],
+                updated_unix: 1,
+                submitted: false,
+                submitted_unix: None,
+                chosen_code_languages: Default::default(),
+                focus_lost: 0,
+            };
+            sheet.set_answer(0, Some("B".into()), 2);
+            sheet
+        };
+        let name = answer_sheet_file_name(2021001, 1, &paper_fp);
+
+        // 同名但指纹不同的卡：必须跳过。
+        let wrong = other.join(&name);
+        std::fs::write(
+            &wrong,
+            common::answer_sheet::seal(&k_manifest, &make_sheet(2021001, 1, &"ff".repeat(32)))
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(
+            find_restorable_sheet(
+                std::slice::from_ref(&other),
+                &name,
+                &k_manifest,
+                2021001,
+                1,
+                &paper_fp,
+                &qids
+            )
+            .is_none(),
+            "指纹不同的同名卡不能恢复"
+        );
+
+        // 用户数据目录里的正确卡：应能找到并解密。
+        let good = home.join(&name);
+        std::fs::write(
+            &good,
+            common::answer_sheet::seal(&k_manifest, &make_sheet(2021001, 1, &paper_fp)).unwrap(),
+        )
+        .unwrap();
+        let found = find_restorable_sheet(
+            &[other.clone(), home.clone()],
+            &name,
+            &k_manifest,
+            2021001,
+            1,
+            &paper_fp,
+            &qids,
+        )
+        .expect("换目录后应能从用户数据目录恢复");
+        assert_eq!(found.0, good, "必须返回真正找到的完整路径");
+        assert_eq!(found.1.answers[0].as_deref(), Some("B"), "答案必须完整恢复");
+        assert!(!found.1.submitted);
+
+        // 学号/场次不同的卡：不能恢复。
+        assert!(
+            find_restorable_sheet(
+                std::slice::from_ref(&home),
+                &name,
+                &k_manifest,
+                2021002,
+                1,
+                &paper_fp,
+                &qids
+            )
+            .is_none(),
+            "学号不同不能恢复"
+        );
+
+        // 旧命名（无指纹段）也兼容：换目录后旧客户端留下的卡不能丢。
+        let legacy = other.join("answers-2021001-1.eea");
+        std::fs::write(
+            &legacy,
+            common::answer_sheet::seal(&k_manifest, &make_sheet(2021001, 1, &paper_fp)).unwrap(),
+        )
+        .unwrap();
+        std::fs::remove_file(&good).unwrap();
+        assert!(
+            find_restorable_sheet(
+                std::slice::from_ref(&other),
+                &name,
+                &k_manifest,
+                2021001,
+                1,
+                &paper_fp,
+                &qids
+            )
+            .is_some(),
+            "旧命名的同卷卡也应能恢复"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 拦截页要显示「期望路径」：有期望路径显示它；没有就列出候选目录下的文件名。
+    #[test]
+    fn blocked_page_shows_expected_paths() {
+        let path = std::path::Path::new("D:/考试/answers-2021001-1-ab12cd34.eea");
+        assert_eq!(
+            blocked_expected_paths(Some(path), "answers-2021001-1-ab12cd34.eea"),
+            vec![path.to_path_buf()]
+        );
+        // 没有期望路径时：至少不能是空列表（否则学生/监考无从找卡）。
+        let dirs = candidate_sheet_dirs(None);
+        let expected = blocked_expected_paths(None, "answers-2021001-1-ab12cd34.eea");
+        assert!(!expected.is_empty(), "候选目录 {:?} 下应给出期望路径", dirs);
+        assert!(
+            expected
+                .iter()
+                .all(|p| p.ends_with("answers-2021001-1-ab12cd34.eea")),
+            "{expected:?}"
         );
     }
 
@@ -3949,6 +4557,7 @@ mod tests {
         sheet_path: Option<&std::path::Path>,
         focus_lost: u32,
         frozen: bool,
+        durable: bool,
     ) -> Vec<String> {
         let unlocked = locked_page_unlocked();
         let ctx = egui::Context::default();
@@ -3961,6 +4570,7 @@ mod tests {
         };
         let mut review_requested = false;
         let mut folder_error: Option<String> = None;
+        let mut retry_requested = false;
         let output = ctx.run(input, |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
                 let _ = render_locked(
@@ -3973,7 +4583,9 @@ mod tests {
                     sheet_path,
                     focus_lost,
                     frozen,
+                    durable,
                     &mut folder_error,
+                    &mut retry_requested,
                 );
             });
         });
@@ -3986,7 +4598,7 @@ mod tests {
     #[test]
     fn locked_page_renders_path_and_buttons() {
         let path = std::path::Path::new("D:/考试/answers-2021001-1-ab12cd34.eea");
-        let texts = render_locked_frame(Some(path), 3, true);
+        let texts = render_locked_frame(Some(path), 3, true, true);
         let joined = texts.join("\n");
         let path_text = path.display().to_string();
         assert!(joined.contains("答题卡已保存到："), "缺大字标题：{joined}");
@@ -4012,7 +4624,7 @@ mod tests {
     /// #2：路径缺失时必须红字告警（而不是静默显示"已交卷"）。
     #[test]
     fn locked_page_without_path_warns() {
-        let texts = render_locked_frame(None, 0, true);
+        let texts = render_locked_frame(None, 0, true, false);
         let joined = texts.join("\n");
         assert!(
             joined.contains("答题卡未落盘") && joined.contains("监考"),
@@ -4020,16 +4632,39 @@ mod tests {
         );
     }
 
+    /// #6：最后一次 durable 写盘失败时，交卷页必须出现红字 + 重试按钮。
+    ///
+    /// 这是「保存态」真正接线的证据：render_locked 拿到 durable=false 后，
+    /// 整页（而不仅是路径区块）要画出告警与重试按钮。
+    #[test]
+    fn locked_page_renders_warning_and_retry_when_save_failed() {
+        let path = std::path::Path::new("D:/考试/answers-2021001-1-ab12cd34.eea");
+        let texts = render_locked_frame(Some(path), 0, true, false);
+        let joined = texts.join("\n");
+        assert!(
+            joined.contains("答题卡未落盘，立即举手"),
+            "失败分支必须红字告警：{joined}"
+        );
+        assert!(
+            texts.iter().any(|t| t == RETRY_SAVE_LABEL),
+            "失败分支必须出现「{RETRY_SAVE_LABEL}」按钮：{texts:?}"
+        );
+        assert!(
+            !joined.contains("答题卡已保存到："),
+            "写盘失败时绝不能显示「已保存到」：{joined}"
+        );
+    }
+
     /// #3：冻结后的切屏次数显示在锁定页；0 次不显示。
     #[test]
     fn locked_page_shows_frozen_switch_count() {
         let path = std::path::Path::new("D:/考试/answers-2021001-1-ab12cd34.eea");
-        let texts = render_locked_frame(Some(path), 3, true);
+        let texts = render_locked_frame(Some(path), 3, true, true);
         assert!(
             texts.iter().any(|t| t == "本场切屏 3 次（已冻结）"),
             "{texts:?}"
         );
-        let zero = render_locked_frame(Some(path), 0, true);
+        let zero = render_locked_frame(Some(path), 0, true, true);
         assert!(
             !zero.iter().any(|t| t.contains("本场切屏")),
             "0 次不应显示切屏提示：{zero:?}"
@@ -4040,7 +4675,7 @@ mod tests {
     #[test]
     fn locked_page_without_freeze_has_no_path_notice() {
         let path = std::path::Path::new("D:/考试/answers-2021001-1-ab12cd34.eea");
-        let texts = render_locked_frame(Some(path), 0, false);
+        let texts = render_locked_frame(Some(path), 0, false, false);
         let joined = texts.join("\n");
         assert!(
             !joined.contains("答题卡已保存到："),

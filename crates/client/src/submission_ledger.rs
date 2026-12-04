@@ -109,12 +109,23 @@ impl LedgerPaths {
 }
 
 /// 写入结果：成功的位置与失败的原因分列，供界面/CLI 如实展示。
+///
+/// `written` 只是「哪里写成功了」；界面真正要判断的是 [`Self::durable_ok`]：
+/// 隐藏文件与答题卡在同一个目录，学生把卡（连同隐藏文件）删掉就一起没了，
+/// **不足以**实现「删卡重考」的拦截。只有用户数据目录或注册表成功，重启后
+/// 删卡也仍能拦住。
 #[derive(Debug, Clone, Default)]
 pub struct WriteReport {
     /// 写入成功的位置（人读描述）。
     pub written: Vec<String>,
     /// 写入失败的位置 + 原因。
     pub errors: Vec<String>,
+    /// 用户数据目录或注册表至少一处真实写成功（重启/删卡后仍能拦住）。
+    pub durable_written: bool,
+    /// 只有答题卡同目录的隐藏文件写成功（学生删卡就会一起消失）。
+    pub hidden_only: bool,
+    /// 答题卡没有落盘路径：按约定**不写**账本（没有可保护的对象）。
+    pub skipped_no_sheet: bool,
 }
 
 impl WriteReport {
@@ -122,15 +133,53 @@ impl WriteReport {
     pub fn any_written(&self) -> bool {
         !self.written.is_empty()
     }
+
+    /// 重启 / 删卡后仍能拦住（用户数据目录或注册表至少一处成功）。
+    pub fn durable_ok(&self) -> bool {
+        self.durable_written
+    }
+
+    /// 是否需要在界面上**常驻**告警（写了但拦不住删卡重考）。
+    ///
+    /// `skipped_no_sheet` 走另一条告警（答题卡本身没落盘，见交卷页），不在这里重复报。
+    pub fn needs_persistent_warning(&self) -> bool {
+        !self.skipped_no_sheet && !self.durable_written
+    }
 }
 
 /// 重置范围。
+///
+/// **零授权删除是不允许的**：删除每一条账本前，必须能证明它属于本次要重置的
+/// 那一份试卷——要么用 K_manifest 解密成功（AAD 绑定学号/场次），要么文件名里的
+/// 指纹前 8 位与「当前答题卡指纹」一致（`current_card_fingerprints` 来自
+/// `--answers-dir` 里实际存在的那张 .eea 的明文头部，或显式 `--fingerprint`）。
 pub struct ResetScope<'a> {
     pub student: u64,
     pub session: u32,
     /// 可选：只重置这份试卷指纹（前 8 位用于匹配文件名）。
     /// `None` = 该学生该场次的所有试卷指纹都重置。
     pub fingerprint: Option<&'a str>,
+    /// 从 `--answers-dir` 扫到的**当前答题卡**指纹（明文头部）。
+    ///
+    /// 文件名命中这些指纹前 8 位的损坏账本，即使解不开也允许删除——它能证明
+    /// 这份账本就是眼前这张卡的残留，而不是别的包的。
+    pub current_card_fingerprints: &'a [String],
+    /// 只有显式加 `--force-clear-corrupted` 才允许删除「既解不开、文件名又对不上
+    /// 当前卡指纹」的记录。
+    pub force_clear_corrupted: bool,
+}
+
+impl<'a> ResetScope<'a> {
+    /// 最常用构造：不带指纹范围、不强制清理损坏记录。
+    pub fn new(student: u64, session: u32) -> Self {
+        Self {
+            student,
+            session,
+            fingerprint: None,
+            current_card_fingerprints: &[],
+            force_clear_corrupted: false,
+        }
+    }
 }
 
 /// 重置结果：删了哪些位置、哪些记录解不开、哪里出错。
@@ -138,9 +187,16 @@ pub struct ResetScope<'a> {
 pub struct ClearReport {
     /// 实际删除的位置（人读描述）。
     pub deleted: Vec<String>,
-    /// 命中但记录解不开（仍然删掉，但要在 CLI 里说明）。
+    /// 命中但**没有删除**的损坏记录（解不开，且文件名不足以证明归属）。
+    /// 需要 `--force-clear-corrupted` 才能清理。
     pub corrupted: Vec<String>,
+    /// 在 `--force-clear-corrupted` 下删除的不可校验记录。
+    pub forced_corrupted: Vec<String>,
+    /// 能解密、但指纹与 `--fingerprint` 指定的当前试卷不一致的记录（未删除）。
+    pub skipped_other_fingerprint: Vec<String>,
     pub errors: Vec<String>,
+    /// 删后复查：该学生/场次仍存在的账本位置（可能包含被保留的损坏记录）。
+    pub remaining: Vec<String>,
 }
 
 /// 账本密钥：`HKDF(K_manifest, salt = "", info = "submitted-ledger-v1")`。
@@ -223,6 +279,9 @@ fn ledger_file_stem(student: u64, session: u32, fingerprint: &str) -> String {
 }
 
 /// 文件名（stem）是否属于这个学生/场次（可选限定指纹前 8 位）。
+///
+/// 只在测试与旧接口兼容里使用；生产代码的 `lookup` 用 [`stem_short`] 取指纹段。
+#[cfg(test)]
 fn stem_matches(stem: &str, student: u64, session: u32, expected_short: Option<&str>) -> bool {
     let prefix = format!("submitted-{student}-{session}-");
     let Some(short) = stem.strip_prefix(&prefix) else {
@@ -250,13 +309,28 @@ fn read_text(path: &Path) -> Result<String, String> {
     std::fs::read_to_string(path).map_err(|e| format!("读取失败：{e}"))
 }
 
-/// 写三处账本（best-effort，至少一处成功即可）。
+/// 写三处账本（best-effort）。
+///
+/// 约定：
+/// 1. **答题卡没有落盘路径（`sheet_dir == None`）时不写**——没有可保护的对象，
+///    先写账本只会把「卡都没落盘」的学生永久拦在门外；
+/// 2. 用户数据目录或注册表**至少一处**成功才算 `durable_written`；
+/// 3. 只写进答题卡同目录隐藏文件时如实标记 `hidden_only`，界面据此常驻告警。
 pub fn write_record(
     k_manifest: &[u8; 32],
     record: &SubmissionRecord,
     paths: &LedgerPaths,
 ) -> WriteReport {
     let mut report = WriteReport::default();
+    // 没有答题卡目录：隐藏文件无处安放，用户目录/注册表也救不了「删卡重考」
+    //（卡本来就在盘上），而且重启后学生会既没有卡、又被账本拦着交不了卷。
+    if paths.sheet_dir.is_none() {
+        report.skipped_no_sheet = true;
+        report.errors.push(
+            "答题卡没有落盘路径：按约定不写提交账本（无卡可保护，写了反而会把人拦住）".into(),
+        );
+        return report;
+    }
     let encoded = match encode_record(k_manifest, record) {
         Ok(text) => text,
         Err(e) => {
@@ -266,13 +340,19 @@ pub fn write_record(
         }
     };
     let stem = ledger_file_stem(record.student, record.session, &record.fingerprint);
+    let mut data_ok = false;
+    let mut registry_ok = false;
+    let mut hidden_ok = false;
 
     // 1) 用户数据目录。
     match &paths.data_submitted_dir {
         Some(dir) => {
             let path = dir.join(format!("{stem}.ledger"));
             match write_text(&path, &encoded) {
-                Ok(()) => report.written.push(format!("文件：{}", path.display())),
+                Ok(()) => {
+                    data_ok = true;
+                    report.written.push(format!("文件：{}", path.display()));
+                }
                 Err(e) => report.errors.push(format!("文件：{}：{e}", path.display())),
             }
         }
@@ -284,67 +364,146 @@ pub fn write_record(
     // 2) Windows 注册表。
     if paths.registry {
         match registry_write(&stem, &encoded) {
-            Ok(()) => report.written.push(format!("{REG_LABEL}\\{stem}")),
+            Ok(()) => {
+                registry_ok = true;
+                report.written.push(format!("{REG_LABEL}\\{stem}"));
+            }
             Err(e) => report.errors.push(format!("{REG_LABEL}\\{stem}：{e}")),
         }
     }
 
     // 3) 答题卡同目录隐藏文件。
-    match &paths.sheet_dir {
-        Some(dir) => {
-            let path = dir.join(format!(".{stem}"));
-            match write_text(&path, &encoded) {
-                Ok(()) => report.written.push(format!("文件：{}", path.display())),
-                Err(e) => report.errors.push(format!("文件：{}：{e}", path.display())),
+    if let Some(dir) = &paths.sheet_dir {
+        let path = dir.join(format!(".{stem}"));
+        match write_text(&path, &encoded) {
+            Ok(()) => {
+                hidden_ok = true;
+                report.written.push(format!("文件：{}", path.display()));
             }
+            Err(e) => report.errors.push(format!("文件：{}：{e}", path.display())),
         }
-        None => report
-            .errors
-            .push("隐藏文件：答题卡目录未知（答题卡没有落盘路径）".into()),
     }
 
+    report.durable_written = data_ok || registry_ok;
+    report.hidden_only = hidden_ok && !report.durable_written;
     report
 }
 
-/// 查询「本机是否已交过这个学生这一场」。
+/// 一条账本候选：位置 + 密文文本 + 文件名里的指纹前 8 位。
+struct LedgerCandidate {
+    /// 人读位置（报错/界面展示用）。
+    label: String,
+    /// 文件名（stem）里的指纹前 8 位；用于「名字匹配当前卡指纹」判定。
+    short: String,
+    /// 原始文本；读失败时是空串（上层按损坏处理）。
+    raw: String,
+    location: LedgerLocation,
+}
+
+impl LedgerCandidate {
+    fn report_error(&self, report: &mut ClearReport, action: &str, err: String) {
+        report
+            .errors
+            .push(format!("{}：{action}失败：{err}", self.label));
+    }
+}
+
+enum LedgerLocation {
+    File(PathBuf),
+    Registry(String),
+}
+
+/// 删除一处账本。不存在返回 `Ok(false)` 也算成功（幂等）。
+fn delete_location(location: &LedgerLocation) -> Result<(), String> {
+    match location {
+        LedgerLocation::File(path) => std::fs::remove_file(path)
+            .map_err(|e| format!("{}：{e}", path.display()))
+            .or_else(|e| {
+                if path.exists() {
+                    Err(e)
+                } else {
+                    // 并发下已被删掉：结果一致，视为成功。
+                    Ok(())
+                }
+            }),
+        LedgerLocation::Registry(stem) => match registry_delete(stem)? {
+            true => Ok(()),
+            false => Ok(()),
+        },
+    }
+}
+
+/// 查询「本机是否已交过**这一份试卷**」。
 ///
-/// 三处任意一处可读即 `Found`；匹配到账本但全部解不开时返回 `Corrupted`
-/// （按已交卷拦截，fail-closed）。
+/// 匹配口径是 `(student, session, paper_fingerprint)` 精确匹配：
+/// 1. 候选范围 = 三处位置里文件名属于该学生/场次的账本；
+/// 2. 解密成功且 `record.fingerprint == 当前试卷指纹` → `Found`；
+/// 3. 解密成功但指纹不同 → 同机同学号的**旧包账本**，自动清理（它对本包无效，
+///    留着只会在以后造成「旧账本误拦截」）；
+/// 4. 解密失败且**文件名前 8 位等于当前试卷指纹** → `Corrupted`（fail-closed：
+///    名字就是这份卷的账本却打不开，可能被改动，宁可误拦让监考重置）；
+/// 5. 解密失败且文件名对不上（多半是别的包的账本，K_manifest 不同）→ 忽略，
+///    **绝不能**当成损坏来拦住当前这份卷。
 pub fn lookup(
     k_manifest: &[u8; 32],
     student: u64,
     session: u32,
+    paper_fingerprint: &str,
     paths: &LedgerPaths,
 ) -> LedgerState {
-    // 候选：(位置描述, 原始文本)。只收集文件名属于这个学生/场次的账本。
-    let mut candidates: Vec<(String, String)> = Vec::new();
+    let expected_short = fingerprint_short(paper_fingerprint);
+    let mut found: Option<SubmissionRecord> = None;
+    let mut corrupted = false;
+    for cand in collect_candidates(student, session, paths) {
+        match decode_record(k_manifest, student, session, &cand.raw) {
+            Ok(record) => {
+                if record.fingerprint == paper_fingerprint {
+                    // 同一份卷可能有多处落点（文件 + 注册表）：保留最早交卷时间，
+                    // 结果与目录枚举顺序无关。
+                    if found.as_ref().is_none_or(|prev| record.at < prev.at) {
+                        found = Some(record);
+                    }
+                } else if let Err(e) = delete_location(&cand.location) {
+                    eprintln!("⚠ 清理旧包提交账本失败（不影响作答）：{e}");
+                }
+            }
+            Err(_) => {
+                if cand.short == expected_short {
+                    corrupted = true;
+                }
+            }
+        }
+    }
+    match (found, corrupted) {
+        (Some(record), _) => LedgerState::Found(record),
+        (None, true) => LedgerState::Corrupted,
+        (None, false) => LedgerState::None,
+    }
+}
+
+/// 收集该学生/场次的全部账本候选（不按指纹过滤）。
+fn collect_candidates(student: u64, session: u32, paths: &LedgerPaths) -> Vec<LedgerCandidate> {
+    let mut out = Vec::new();
 
     if let Some(dir) = &paths.data_submitted_dir {
-        collect_file_candidates(dir, student, session, false, &mut candidates);
+        collect_file_candidates(dir, student, session, false, &mut out);
     }
     if paths.registry {
         for (stem, value) in registry_read_all() {
-            if stem_matches(&stem, student, session, None) {
-                candidates.push((format!("{REG_LABEL}\\{stem}"), value));
+            if let Some(short) = stem_short(&stem, student, session) {
+                out.push(LedgerCandidate {
+                    label: format!("{REG_LABEL}\\{stem}"),
+                    short,
+                    raw: value,
+                    location: LedgerLocation::Registry(stem),
+                });
             }
         }
     }
     if let Some(dir) = &paths.sheet_dir {
-        collect_file_candidates(dir, student, session, true, &mut candidates);
+        collect_file_candidates(dir, student, session, true, &mut out);
     }
-
-    let mut corrupted = false;
-    for (_label, raw) in candidates {
-        match decode_record(k_manifest, student, session, &raw) {
-            Ok(record) => return LedgerState::Found(record),
-            Err(_) => corrupted = true,
-        }
-    }
-    if corrupted {
-        LedgerState::Corrupted
-    } else {
-        LedgerState::None
-    }
+    out
 }
 
 /// 从目录里收集属于该学生/场次的账本文件：`hidden=false` 收 `*.ledger`，
@@ -354,7 +513,7 @@ fn collect_file_candidates(
     student: u64,
     session: u32,
     hidden: bool,
-    out: &mut Vec<(String, String)>,
+    out: &mut Vec<LedgerCandidate>,
 ) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
@@ -363,14 +522,24 @@ fn collect_file_candidates(
         let Some(stem) = entry_stem(&entry.file_name().to_string_lossy(), hidden) else {
             continue;
         };
-        if !stem_matches(&stem, student, session, None) {
+        let Some(short) = stem_short(&stem, student, session) else {
             continue;
-        }
-        let label = entry.path().display().to_string();
+        };
         // 文件存在但读不了：塞一条空文本，让上层按损坏处理（fail-closed）。
-        let text = read_text(&entry.path()).unwrap_or_default();
-        out.push((label, text));
+        let raw = read_text(&entry.path()).unwrap_or_default();
+        out.push(LedgerCandidate {
+            label: entry.path().display().to_string(),
+            short,
+            raw,
+            location: LedgerLocation::File(entry.path()),
+        });
     }
+}
+
+/// 文件名（stem）属于该学生/场次时返回指纹前 8 位段。
+fn stem_short(stem: &str, student: u64, session: u32) -> Option<String> {
+    let prefix = format!("submitted-{student}-{session}-");
+    stem.strip_prefix(&prefix).map(str::to_string)
 }
 
 /// 从文件名解析账本 stem：`*.ledger` → 去后缀；隐藏文件 → 去前导 `.`。
@@ -388,92 +557,81 @@ fn entry_stem(name: &str, hidden: bool) -> Option<String> {
 
 /// 删除三处账本（教师重置用）。**只删账本，不删答题卡。**
 ///
-/// 即使某条记录解不开也会删除——教师的重置操作必须能清掉损坏残留，
-/// 否则学生会永远被拦在门外。
+/// 删除授权（缺一不可，防止「零授权」删别人的/别的包的账本）：
+/// 1. 能用 K_manifest 成功解密（AAD 绑定学号/场次，证明记录属于本次重置的目标）；
+/// 2. 或者文件名里的指纹前 8 位属于「当前答题卡指纹」（显式 `--fingerprint`
+///    或 `--answers-dir` 里真实答题卡的明文头部）。
+///
+/// 既解不开、文件名又对不上当前卡指纹的记录**只标记 damaged、不删除**；
+/// 只有显式 `--force-clear-corrupted` 才清理它们。删完会复查并返回仍存在的位置。
 pub fn clear(k_manifest: &[u8; 32], scope: &ResetScope<'_>, paths: &LedgerPaths) -> ClearReport {
     let mut report = ClearReport::default();
-    let expected_short = scope.fingerprint.map(fingerprint_short);
-
-    // 1) 用户数据目录。
-    if let Some(dir) = &paths.data_submitted_dir {
-        clear_files(
-            dir,
-            scope,
-            expected_short.as_deref(),
-            false,
-            k_manifest,
-            &mut report,
-        );
+    let filter_short = scope.fingerprint.map(fingerprint_short);
+    // 允许「按文件名授权删除」的指纹前 8 位集合。
+    let mut authorized_shorts: Vec<String> = Vec::new();
+    if let Some(short) = &filter_short {
+        authorized_shorts.push(short.clone());
     }
-
-    // 2) 注册表：先按名字匹配，再逐条删除。
-    if paths.registry {
-        for (stem, value) in registry_read_all() {
-            if !stem_matches(
-                &stem,
-                scope.student,
-                scope.session,
-                expected_short.as_deref(),
-            ) {
-                continue;
-            }
-            let label = format!("{REG_LABEL}\\{stem}");
-            if decode_record(k_manifest, scope.student, scope.session, &value).is_err() {
-                report.corrupted.push(label.clone());
-            }
-            match registry_delete(&stem) {
-                Ok(true) => report.deleted.push(label),
-                Ok(false) => report.errors.push(format!("{label}：删除时已不存在")),
-                Err(e) => report.errors.push(format!("{label}：{e}")),
-            }
+    for fp in scope.current_card_fingerprints {
+        let short = fingerprint_short(fp);
+        if !authorized_shorts.contains(&short) {
+            authorized_shorts.push(short);
         }
     }
 
-    // 3) 答题卡同目录隐藏文件。
-    if let Some(dir) = &paths.sheet_dir {
-        clear_files(
-            dir,
-            scope,
-            expected_short.as_deref(),
-            true,
-            k_manifest,
-            &mut report,
-        );
-    }
-
-    report
-}
-
-/// 删除目录里匹配的账本文件。
-fn clear_files(
-    dir: &Path,
-    scope: &ResetScope<'_>,
-    expected_short: Option<&str>,
-    hidden: bool,
-    k_manifest: &[u8; 32],
-    report: &mut ClearReport,
-) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let Some(stem) = entry_stem(&entry.file_name().to_string_lossy(), hidden) else {
-            continue;
-        };
-        if !stem_matches(&stem, scope.student, scope.session, expected_short) {
-            continue;
-        }
-        let label = entry.path().display().to_string();
-        if let Ok(text) = read_text(&entry.path())
-            && decode_record(k_manifest, scope.student, scope.session, &text).is_err()
+    let candidates = collect_candidates(scope.student, scope.session, paths);
+    for cand in &candidates {
+        // 显式给了指纹范围时，别的试卷的账本不在本次重置范围内。
+        if let Some(want) = &filter_short
+            && cand.short != *want
         {
-            report.corrupted.push(label.clone());
+            continue;
         }
-        match std::fs::remove_file(entry.path()) {
-            Ok(()) => report.deleted.push(label),
-            Err(e) => report.errors.push(format!("{label}：{e}")),
+        match decode_record(k_manifest, scope.student, scope.session, &cand.raw) {
+            Ok(record) => {
+                // 能解密但指纹不是「这次要重置的那份卷」：不删，如实报告。
+                if let Some(fp) = scope.fingerprint
+                    && record.fingerprint != fp
+                {
+                    report.skipped_other_fingerprint.push(cand.label.clone());
+                    continue;
+                }
+                match delete_location(&cand.location) {
+                    Ok(()) => report.deleted.push(cand.label.clone()),
+                    Err(e) => cand.report_error(&mut report, "删除", e),
+                }
+            }
+            Err(_) => {
+                let name_authorized = authorized_shorts.iter().any(|s| s == &cand.short);
+                if name_authorized {
+                    // 文件名就是当前答题卡的指纹前 8 位：能证明这份残骸属于眼前这张卡，
+                    // 即使密文坏了也允许清掉（否则学生会永远被拦在门外）。
+                    match delete_location(&cand.location) {
+                        Ok(()) => report.deleted.push(format!(
+                            "{}（不可解密，按当前答题卡指纹的文件名授权删除）",
+                            cand.label
+                        )),
+                        Err(e) => cand.report_error(&mut report, "删除", e),
+                    }
+                } else if scope.force_clear_corrupted {
+                    match delete_location(&cand.location) {
+                        Ok(()) => report.forced_corrupted.push(cand.label.clone()),
+                        Err(e) => cand.report_error(&mut report, "强制删除", e),
+                    }
+                } else {
+                    // 解不开、也无法证明归属：**保留**，让教师决定是否强制清理。
+                    report.corrupted.push(cand.label.clone());
+                }
+            }
         }
     }
+
+    // 删后复查：把该学生/场次仍存在的账本位置列出来（保留的损坏记录会出现在这里）。
+    report.remaining = collect_candidates(scope.student, scope.session, paths)
+        .into_iter()
+        .map(|cand| cand.label)
+        .collect();
+    report
 }
 
 // ---------------------------------------------------------------- Windows 注册表
@@ -672,6 +830,8 @@ mod tests {
 
     /// 测试密钥（不是真实 K_manifest）。
     const K: [u8; 32] = [0x5Au8; 32];
+    /// 另一份包的 K_manifest（模拟「同机同学号不同包」）。
+    const K_OTHER: [u8; 32] = [0x11u8; 32];
 
     fn tmp(tag: &str) -> PathBuf {
         // 不用 std::env::temp_dir()：本机 MSYS 环境下它指向 /tmp，原生进程写不进去。
@@ -698,8 +858,17 @@ mod tests {
         (paths, data, sheets)
     }
 
+    /// 每次调用给一个互不相同的合法指纹（64 hex）。
+    fn fp(byte: u8) -> String {
+        format!("{:02x}", byte).repeat(32)
+    }
+
     fn record(student: u64, session: u32, at: u64) -> SubmissionRecord {
         SubmissionRecord::new(student, session, &"ab12cd34".repeat(8), at)
+    }
+
+    fn record_with(student: u64, session: u32, fingerprint: &str, at: u64) -> SubmissionRecord {
+        SubmissionRecord::new(student, session, fingerprint, at)
     }
 
     /// 加解密往返；换密钥/改密文必须失败。
@@ -712,7 +881,7 @@ mod tests {
         assert_eq!(back, rec);
 
         // 换密钥（另一场 K_manifest）解不开。
-        assert!(decode_record(&[0x11u8; 32], 2021001, 3, &text).is_err());
+        assert!(decode_record(&K_OTHER, 2021001, 3, &text).is_err());
         // AAD 绑定学号/场次：换个学生读同一份密文必须失败。
         assert!(decode_record(&K, 2021002, 3, &text).is_err());
         assert!(decode_record(&K, 2021001, 4, &text).is_err());
@@ -730,17 +899,23 @@ mod tests {
     #[test]
     fn any_single_location_is_found() {
         let rec = record(2021001, 1, 100);
+        let fp = rec.fingerprint.clone();
 
         // 只有用户数据目录。
         let (paths, data, sheets) = file_only_paths("only-data");
         let report = write_record(&K, &rec, &paths);
         assert!(report.any_written(), "至少一处应成功：{report:?}");
+        assert!(
+            report.durable_ok(),
+            "用户数据目录成功应算 durable：{report:?}"
+        );
+        assert!(!report.hidden_only);
         assert!(data.join("submitted-2021001-1-ab12cd34.ledger").is_file());
         assert!(sheets.join(".submitted-2021001-1-ab12cd34").is_file());
         // 删掉隐藏文件后仍能从数据目录找到（删答题卡不影响拦截）。
         std::fs::remove_file(sheets.join(".submitted-2021001-1-ab12cd34")).unwrap();
         assert!(matches!(
-            lookup(&K, 2021001, 1, &paths),
+            lookup(&K, 2021001, 1, &fp, &paths),
             LedgerState::Found(r) if r == rec
         ));
 
@@ -750,39 +925,47 @@ mod tests {
         assert!(rewrite.any_written(), "重新写回应成功：{rewrite:?}");
         std::fs::remove_file(data.join("submitted-2021001-1-ab12cd34.ledger")).unwrap();
         assert!(matches!(
-            lookup(&K, 2021001, 1, &paths),
+            lookup(&K, 2021001, 1, &fp, &paths),
             LedgerState::Found(_)
         ));
 
         // 两处都没有：None。
         std::fs::remove_file(sheets.join(".submitted-2021001-1-ab12cd34")).unwrap();
-        assert_eq!(lookup(&K, 2021001, 1, &paths), LedgerState::None);
+        assert_eq!(lookup(&K, 2021001, 1, &fp, &paths), LedgerState::None);
     }
 
     /// 损坏的账本 → Corrupted（fail-closed），不能被当成"没有交卷"。
     #[test]
     fn corrupted_ledger_is_reported() {
         let (paths, data, _sheets) = file_only_paths("corrupted");
+        let fp = "ab12cd34".repeat(8);
         let path = data.join("submitted-2021001-1-ab12cd34.ledger");
         std::fs::write(&path, b"definitely-not-a-ledger").unwrap();
-        assert_eq!(lookup(&K, 2021001, 1, &paths), LedgerState::Corrupted);
+        assert_eq!(lookup(&K, 2021001, 1, &fp, &paths), LedgerState::Corrupted);
 
         // 文件存在但只有前缀/截断的 hex 也算损坏。
         std::fs::write(&path, format!("{MAGIC_PREFIX}00")).unwrap();
-        assert_eq!(lookup(&K, 2021001, 1, &paths), LedgerState::Corrupted);
+        assert_eq!(lookup(&K, 2021001, 1, &fp, &paths), LedgerState::Corrupted);
     }
 
     /// 不同学生/不同场次的账本互不串。
     #[test]
     fn other_student_or_session_is_not_found() {
         let (paths, _data, _sheets) = file_only_paths("isolation");
-        write_record(&K, &record(2021001, 1, 100), &paths);
+        let rec = record(2021001, 1, 100);
+        write_record(&K, &rec, &paths);
         assert!(matches!(
-            lookup(&K, 2021001, 1, &paths),
+            lookup(&K, 2021001, 1, &rec.fingerprint, &paths),
             LedgerState::Found(_)
         ));
-        assert_eq!(lookup(&K, 2021002, 1, &paths), LedgerState::None);
-        assert_eq!(lookup(&K, 2021001, 2, &paths), LedgerState::None);
+        assert_eq!(
+            lookup(&K, 2021002, 1, &rec.fingerprint, &paths),
+            LedgerState::None
+        );
+        assert_eq!(
+            lookup(&K, 2021001, 2, &rec.fingerprint, &paths),
+            LedgerState::None
+        );
     }
 
     /// 删除答题卡（包括同目录隐藏账本）后，只要用户数据目录还在就仍然 Found。
@@ -795,20 +978,153 @@ mod tests {
         std::fs::remove_file(sheets.join(".submitted-2021001-1-ab12cd34")).unwrap();
         std::fs::remove_dir_all(&sheets).unwrap();
         assert!(matches!(
-            lookup(&K, 2021001, 1, &paths),
+            lookup(&K, 2021001, 1, &rec.fingerprint, &paths),
             LedgerState::Found(r) if r == rec
         ));
         assert!(data.exists());
     }
 
+    /// 没有答题卡落盘路径时**不写账本**（写了只会把「卡本身没落盘」的学生拦住）。
+    #[test]
+    fn write_is_skipped_without_sheet_path() {
+        let root = tmp("no-sheet");
+        let data = root.join("submitted");
+        std::fs::create_dir_all(&data).unwrap();
+        let paths = LedgerPaths {
+            data_submitted_dir: Some(data.clone()),
+            sheet_dir: None,
+            registry: false,
+        };
+        let report = write_record(&K, &record(2021001, 1, 100), &paths);
+        assert!(
+            !report.any_written(),
+            "无 sheet_path 不得写任何一处：{report:?}"
+        );
+        assert!(report.skipped_no_sheet, "{report:?}");
+        assert!(
+            report.errors.iter().any(|e| e.contains("不写")),
+            "{report:?}"
+        );
+        assert!(
+            std::fs::read_dir(&data).unwrap().next().is_none(),
+            "用户数据目录里不能出现任何账本"
+        );
+        assert_eq!(
+            lookup(&K, 2021001, 1, &"ab12cd34".repeat(8), &paths),
+            LedgerState::None
+        );
+    }
+
+    /// 只有隐藏文件写成功时必须标记出来：删卡就一起没了，界面要常驻告警。
+    #[test]
+    fn hidden_only_write_is_flagged_for_warning() {
+        let root = tmp("hidden-only");
+        let sheets = root.join("answers");
+        std::fs::create_dir_all(&sheets).unwrap();
+        let paths = LedgerPaths {
+            data_submitted_dir: None,
+            sheet_dir: Some(sheets.clone()),
+            registry: false,
+        };
+        let rec = record(2021001, 1, 100);
+        let report = write_record(&K, &rec, &paths);
+        assert_eq!(report.written.len(), 1, "{report:?}");
+        assert!(report.hidden_only, "只有隐藏文件成功必须标记：{report:?}");
+        assert!(!report.durable_ok());
+        assert!(
+            report.needs_persistent_warning(),
+            "隐藏文件拦不住删卡重考，界面必须常驻告警：{report:?}"
+        );
+        assert!(sheets.join(".submitted-2021001-1-ab12cd34").is_file());
+    }
+
     /// 三处全部失败时必须如实报告（界面据此告警，不能假装写成功）。
     #[test]
     fn all_locations_unavailable_is_reported() {
-        let paths = LedgerPaths::default();
+        // sheet 路径存在但三处都不可用。
+        let root = tmp("all-unavailable");
+        let blocked = root.join("blocked");
+        std::fs::write(&blocked, b"x").unwrap();
+        let paths = LedgerPaths {
+            data_submitted_dir: None,
+            // 父路径是文件：隐藏文件写入必失败。
+            sheet_dir: Some(blocked),
+            registry: false,
+        };
         let report = write_record(&K, &record(2021001, 1, 100), &paths);
-        assert!(!report.any_written());
+        assert!(!report.any_written(), "{report:?}");
+        assert!(!report.durable_ok());
         assert!(!report.errors.is_empty(), "失败原因必须能展示：{report:?}");
-        assert_eq!(lookup(&K, 2021001, 1, &paths), LedgerState::None);
+        assert!(report.needs_persistent_warning(), "{report:?}");
+    }
+
+    /// 精确匹配：同 K_manifest、不同试卷的账本解出来指纹不一致 → **自动清理**，
+    /// 绝不能被当成当前试卷已交卷。
+    #[test]
+    fn lookup_cleans_decryptable_ledger_of_other_paper() {
+        let (paths, data, sheets) = file_only_paths("clean-other-paper");
+        let old = record_with(2021001, 1, &fp(0xAA), 100);
+        write_record(&K, &old, &paths);
+
+        // 另一份试卷（同 K_manifest、不同指纹）启动：不得被旧账本拦住。
+        let new_fp = fp(0xBB);
+        assert_eq!(
+            lookup(&K, 2021001, 1, &new_fp, &paths),
+            LedgerState::None,
+            "旧试卷的账本不能拦新试卷"
+        );
+        // 解开的异指纹记录自动清理（两处落点都清掉）。
+        assert!(!data.join("submitted-2021001-1-aaaaaaaa.ledger").exists());
+        assert!(!sheets.join(".submitted-2021001-1-aaaaaaaa").exists());
+    }
+
+    /// **同机同学号不同包**：另一份包（不同 K_manifest）的账本解不开，
+    /// 但它的文件名指纹也对不上当前试卷 → 必须忽略（不能 fail-closed 误拦）。
+    #[test]
+    fn other_package_ledger_does_not_block_current_paper() {
+        let (paths, data, sheets) = file_only_paths("other-package");
+        // 上一份包（K_OTHER）留下的账本：当前包用 K 根本解不开。
+        let other = record_with(2021001, 1, &fp(0xCC), 100);
+        let report = write_record(&K_OTHER, &other, &paths);
+        assert!(report.any_written(), "{report:?}");
+
+        // 当前包（K，试卷指纹 DDDD...）启动：必须能正常进入，不能显示拦截。
+        let current_fp = fp(0xDD);
+        assert_eq!(
+            lookup(&K, 2021001, 1, &current_fp, &paths),
+            LedgerState::None,
+            "别的包、别的试卷的旧账本不得拦住当前试卷"
+        );
+        // 也绝不能因为「解不开」就把它自动删掉（那是另一份考试的证据）。
+        assert!(data.join("submitted-2021001-1-cccccccc.ledger").is_file());
+        assert!(sheets.join(".submitted-2021001-1-cccccccc").is_file());
+
+        // 旧包自己启动（K_OTHER + 自己的指纹）仍能看到自己的已交卷记录。
+        assert!(matches!(
+            lookup(&K_OTHER, 2021001, 1, &other.fingerprint, &paths),
+            LedgerState::Found(r) if r == other
+        ));
+    }
+
+    /// 文件名就是当前试卷指纹（前 8 位）、但解不开 → fail-closed。
+    #[test]
+    fn name_matches_current_paper_but_undecryptable_fails_closed() {
+        let (paths, data, _sheets) = file_only_paths("fail-closed");
+        let current_fp = fp(0xEE);
+        // 文件名对得上（eeeeeeee），内容却是垃圾。
+        std::fs::write(data.join("submitted-2021001-1-eeeeeeee.ledger"), b"garbage").unwrap();
+        assert_eq!(
+            lookup(&K, 2021001, 1, &current_fp, &paths),
+            LedgerState::Corrupted
+        );
+
+        // 但如果坏文件属于**别的**试卷（名字对不上），不能拦当前试卷。
+        std::fs::remove_file(data.join("submitted-2021001-1-eeeeeeee.ledger")).unwrap();
+        std::fs::write(data.join("submitted-2021001-1-ffffffff.ledger"), b"garbage").unwrap();
+        assert_eq!(
+            lookup(&K, 2021001, 1, &current_fp, &paths),
+            LedgerState::None
+        );
     }
 
     /// 指纹拼进文件名前必须消毒（防路径穿越）。
@@ -823,7 +1139,7 @@ mod tests {
         assert_eq!(fingerprint_short("AB12cd34ef56"), "AB12cd34");
     }
 
-    /// 重置：删三处账本、不碰答题卡，删完后 lookup 为 None。
+    /// 重置：删账本、不碰答题卡，删完后 lookup 为 None，复查无残留。
     #[test]
     fn clear_removes_ledgers_but_not_answer_sheets() {
         let (paths, data, sheets) = file_only_paths("clear");
@@ -833,16 +1149,19 @@ mod tests {
         let card = sheets.join("answers-2021001-1-ab12cd34.eea");
         std::fs::write(&card, b"fake-card").unwrap();
 
-        let scope = ResetScope {
-            student: 2021001,
-            session: 1,
-            fingerprint: None,
-        };
+        let scope = ResetScope::new(2021001, 1);
         let report = clear(&K, &scope, &paths);
         assert_eq!(report.deleted.len(), 2, "文件与隐藏文件两处：{report:?}");
         assert!(report.errors.is_empty(), "{report:?}");
+        assert!(
+            report.remaining.is_empty(),
+            "删后复查不应有残留：{report:?}"
+        );
         assert!(card.is_file(), "重置只能删账本，不能删答题卡");
-        assert_eq!(lookup(&K, 2021001, 1, &paths), LedgerState::None);
+        assert_eq!(
+            lookup(&K, 2021001, 1, &rec.fingerprint, &paths),
+            LedgerState::None
+        );
         assert!(!data.join("submitted-2021001-1-ab12cd34.ledger").exists());
         assert!(!sheets.join(".submitted-2021001-1-ab12cd34").exists());
 
@@ -850,14 +1169,15 @@ mod tests {
         let again = clear(&K, &scope, &paths);
         assert!(again.deleted.is_empty());
         assert!(again.errors.is_empty(), "{again:?}");
+        assert!(again.remaining.is_empty());
     }
 
-    /// 指纹过滤：只删指定试卷的账本，其他指纹留下（并在返回值里体现）。
+    /// 指纹过滤：只删指定试卷的账本；另一份指纹仍存在并出现在「删后复查」里。
     #[test]
     fn clear_can_be_limited_to_one_fingerprint() {
         let (paths, _data, _sheets) = file_only_paths("clear-fp");
-        let a = SubmissionRecord::new(2021001, 1, &"aa".repeat(32), 1);
-        let b = SubmissionRecord::new(2021001, 1, &"bb".repeat(32), 2);
+        let a = SubmissionRecord::new(2021001, 1, &fp(0xAA), 1);
+        let b = SubmissionRecord::new(2021001, 1, &fp(0xBB), 2);
         write_record(&K, &a, &paths);
         write_record(&K, &b, &paths);
 
@@ -865,14 +1185,120 @@ mod tests {
             student: 2021001,
             session: 1,
             fingerprint: Some(&b.fingerprint),
+            current_card_fingerprints: &[],
+            force_clear_corrupted: false,
         };
         let report = clear(&K, &scope, &paths);
         assert_eq!(report.deleted.len(), 2, "{report:?}");
-        // 同学生同场次还有另一份指纹的账本 → 仍 Found（重置者需要知道）。
+        assert!(report.skipped_other_fingerprint.is_empty(), "{report:?}");
+        assert_eq!(
+            report.remaining.len(),
+            2,
+            "另一份指纹的账本仍在：{report:?}"
+        );
+        // 同学生同场次还有另一份指纹的账本 → 用它的指纹仍 Found（重置者需要知道）。
         assert!(matches!(
-            lookup(&K, 2021001, 1, &paths),
+            lookup(&K, 2021001, 1, &a.fingerprint, &paths),
             LedgerState::Found(r) if r == a
         ));
+    }
+
+    /// 解不开、且文件名对不上当前卡指纹 → 默认**不删**，只标记 corrupted。
+    #[test]
+    fn clear_keeps_undecryptable_ledger_without_force() {
+        let (paths, data, sheets) = file_only_paths("clear-keep-corrupt");
+        let bad = format!("{MAGIC_PREFIX}deadbeef");
+        std::fs::write(data.join("submitted-2021001-1-ab12cd34.ledger"), &bad).unwrap();
+        std::fs::write(sheets.join(".submitted-2021001-1-ab12cd34"), &bad).unwrap();
+
+        let report = clear(&K, &ResetScope::new(2021001, 1), &paths);
+        assert_eq!(report.deleted.len(), 0, "零授权时不得删除：{report:?}");
+        assert_eq!(report.corrupted.len(), 2, "{report:?}");
+        assert_eq!(
+            report.remaining.len(),
+            2,
+            "删后复查必须如实列出残留：{report:?}"
+        );
+        assert!(data.join("submitted-2021001-1-ab12cd34.ledger").is_file());
+        assert!(sheets.join(".submitted-2021001-1-ab12cd34").is_file());
+    }
+
+    /// `--force-clear-corrupted` 才允许清理不可解密记录。
+    #[test]
+    fn clear_force_removes_undecryptable_ledger() {
+        let (paths, data, sheets) = file_only_paths("clear-force");
+        let bad = format!("{MAGIC_PREFIX}deadbeef");
+        std::fs::write(data.join("submitted-2021001-1-ab12cd34.ledger"), &bad).unwrap();
+        std::fs::write(sheets.join(".submitted-2021001-1-ab12cd34"), &bad).unwrap();
+
+        let scope = ResetScope {
+            student: 2021001,
+            session: 1,
+            fingerprint: None,
+            current_card_fingerprints: &[],
+            force_clear_corrupted: true,
+        };
+        let report = clear(&K, &scope, &paths);
+        assert_eq!(report.forced_corrupted.len(), 2, "{report:?}");
+        assert_eq!(report.corrupted.len(), 0);
+        assert!(report.remaining.is_empty(), "{report:?}");
+        assert!(!data.join("submitted-2021001-1-ab12cd34.ledger").exists());
+        assert!(!sheets.join(".submitted-2021001-1-ab12cd34").exists());
+    }
+
+    /// 文件名匹配到「当前答题卡指纹」时，即使解不开也允许删除（零授权条款 2）。
+    #[test]
+    fn clear_name_match_to_current_card_authorizes_corrupt_removal() {
+        let (paths, data, sheets) = file_only_paths("clear-name-auth");
+        let current_fp = fp(0xEE);
+        let bad = format!("{MAGIC_PREFIX}deadbeef");
+        std::fs::write(data.join("submitted-2021001-1-eeeeeeee.ledger"), &bad).unwrap();
+        std::fs::write(sheets.join(".submitted-2021001-1-eeeeeeee"), &bad).unwrap();
+
+        // 指纹过滤 + 当前答题卡指纹都由调用方给出：授权删除。
+        let scope = ResetScope {
+            student: 2021001,
+            session: 1,
+            fingerprint: Some(&current_fp),
+            current_card_fingerprints: std::slice::from_ref(&current_fp),
+            force_clear_corrupted: false,
+        };
+        let report = clear(&K, &scope, &paths);
+        assert_eq!(report.deleted.len(), 2, "{report:?}");
+        assert_eq!(
+            report.corrupted.len(),
+            0,
+            "已授权就不算「保留损坏」：{report:?}"
+        );
+        assert!(report.remaining.is_empty(), "{report:?}");
+    }
+
+    /// 解开的异指纹记录不在 `--fingerprint` 范围内 → 不删，但如实报告。
+    #[test]
+    fn clear_reports_other_fingerprint_record_skipped() {
+        let (paths, _data, _sheets) = file_only_paths("clear-other-fp");
+        let a = SubmissionRecord::new(2021001, 1, &fp(0xAA), 1);
+        write_record(&K, &a, &paths);
+        let data_dir = paths.data_submitted_dir.clone().unwrap();
+        // 把 b 的密文写到 a 的文件名下：解密成功但 record.fingerprint != scope 指纹。
+        let b = SubmissionRecord::new(2021001, 1, &fp(0xBB), 2);
+        let b_text = encode_record(&K, &b).unwrap();
+        let b_path = data_dir.join("submitted-2021001-1-aaaaaaaa.ledger");
+        std::fs::write(&b_path, b_text).unwrap();
+
+        let scope = ResetScope {
+            student: 2021001,
+            session: 1,
+            fingerprint: Some(&a.fingerprint),
+            current_card_fingerprints: &[],
+            force_clear_corrupted: false,
+        };
+        let report = clear(&K, &scope, &paths);
+        assert!(
+            !report.skipped_other_fingerprint.is_empty(),
+            "解开的异指纹记录必须如实报告且不删：{report:?}"
+        );
+        assert!(b_path.is_file(), "异指纹记录不属于本次重置范围，不能删");
     }
 
     /// 三处位置**真实写入**验证（Windows）：文件 + 注册表 + 隐藏文件。
@@ -896,11 +1322,7 @@ mod tests {
         };
 
         // 先清掉上次失败留下的残留，再写。
-        let scope = ResetScope {
-            student,
-            session,
-            fingerprint: None,
-        };
+        let scope = ResetScope::new(student, session);
         let _ = clear(&K, &scope, &paths);
         std::fs::create_dir_all(&data).unwrap();
         std::fs::create_dir_all(&sheets).unwrap();
@@ -918,7 +1340,7 @@ mod tests {
             assert_eq!(report.written.len(), 2, "其余两处必须真的写入：{report:?}");
             assert!(
                 matches!(
-                    lookup(&K, student, session, &paths),
+                    lookup(&K, student, session, &rec.fingerprint, &paths),
                     LedgerState::Found(r) if r == rec
                 ),
                 "注册表不可写时，另外两处仍必须能拦住"
@@ -932,6 +1354,7 @@ mod tests {
         }
         assert_eq!(report.written.len(), 3, "三处都必须真的写入：{report:?}");
         assert!(report.errors.is_empty(), "{report:?}");
+        assert!(report.durable_ok());
         eprintln!("✅ 账本三处位置真实写入成功：{}", report.written.join("；"));
         assert_eq!(
             registry_read_all()
@@ -942,7 +1365,7 @@ mod tests {
             "注册表里应有且只有一条本场账本"
         );
         assert!(matches!(
-            lookup(&K, student, session, &paths),
+            lookup(&K, student, session, &rec.fingerprint, &paths),
             LedgerState::Found(r) if r == rec
         ));
 
@@ -950,7 +1373,7 @@ mod tests {
         std::fs::remove_dir_all(&data).unwrap();
         std::fs::remove_dir_all(&sheets).unwrap();
         assert!(matches!(
-            lookup(&K, student, session, &paths),
+            lookup(&K, student, session, &rec.fingerprint, &paths),
             LedgerState::Found(_)
         ));
 
@@ -960,6 +1383,9 @@ mod tests {
             cleared.deleted.iter().any(|l| l.contains("注册表")),
             "clear 必须报告删除了注册表位置：{cleared:?}"
         );
-        assert_eq!(lookup(&K, student, session, &paths), LedgerState::None);
+        assert_eq!(
+            lookup(&K, student, session, &rec.fingerprint, &paths),
+            LedgerState::None
+        );
     }
 }

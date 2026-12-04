@@ -1133,4 +1133,145 @@ mod tests {
         assert_eq!(k, kb(0x77));
         assert_eq!(src, KeySource::Package);
     }
+
+    /// 旧包 v6/v7 fixture（最小化）：客户端必须能解锁并生成对应试卷结构。
+    ///
+    /// 现有测试只覆盖「无大题」的 v4 包；v6（单层大题）与 v7（大题下的部分）
+    /// 都是已发布格式——新版客户端不能因为升级就把旧包解不开（考场上无法重发）。
+    #[cfg(debug_assertions)]
+    #[test]
+    fn unlocks_legacy_v6_v7_packages() {
+        use common::model::{
+            ExamBank, Question, QuestionBody, Section, SectionPart, Session, StudentReviewPolicy,
+        };
+        let dir = scratch("legacy-v6v7");
+        for version in [6u32, 7] {
+            let master = [0x21u8; 32];
+            let salt = [0x7au8; 16];
+            // 4 道单选题：难度 1/2 各 2 道（v7 两个部分各取 1 道）。
+            let questions: Vec<Question> = (0..4)
+                .map(|i| Question {
+                    id: format!("q{i}"),
+                    qtype: "single".into(),
+                    stem: format!("第 {i} 题"),
+                    options: vec!["1".into(), "2".into()],
+                    body: QuestionBody::Text,
+                    code_language: None,
+                    code_languages: Vec::new(),
+                    samples: Vec::new(),
+                    kp: None,
+                    difficulty: Some(u8::try_from(i % 2 + 1).expect("难度 1/2")),
+                    answer: Some("A".into()),
+                    judge: None,
+                    score: 2,
+                })
+                .collect();
+            let bank = ExamBank {
+                exam_id: "m".into(),
+                title: "数学".into(),
+                pick: 4,
+                questions,
+            };
+            let sections = if version == 7 {
+                vec![Section {
+                    section_id: "s1".into(),
+                    title: "第1大题".into(),
+                    file: "m.json".into(),
+                    count: 0,
+                    difficulty: 0,
+                    parts: vec![
+                        SectionPart {
+                            part_id: "p1".into(),
+                            title: "第一部分".into(),
+                            count: 1,
+                            difficulty: 1,
+                        },
+                        SectionPart {
+                            part_id: "p2".into(),
+                            title: "第二部分".into(),
+                            count: 1,
+                            difficulty: 2,
+                        },
+                    ],
+                }]
+            } else {
+                vec![Section {
+                    section_id: "s1".into(),
+                    title: "第1大题".into(),
+                    file: "m.json".into(),
+                    count: 2,
+                    difficulty: 1,
+                    parts: Vec::new(),
+                }]
+            };
+            let session = Session {
+                session_id: 1,
+                start: "2026-01-01T09:00:00+08:00".into(),
+                end: "2026-12-31T11:00:00+08:00".into(),
+                students: vec![2021001],
+                exams: Vec::new(),
+                sections,
+            };
+            let payload = container::build_payload_with_options(
+                &master,
+                &[bank],
+                &[session],
+                &salt,
+                common::crypto::KdfParams {
+                    m_cost: 8,
+                    t_cost: 1,
+                    p_cost: 1,
+                },
+                true,
+                None,
+                None,
+                StudentReviewPolicy::None,
+                true,
+            )
+            .expect("构造旧包 payload");
+            assert_eq!(
+                u32::from_le_bytes(payload[8..12].try_into().expect("版本字段")),
+                version,
+                "fixture 的包版本必须真的是 v{version}"
+            );
+            let pkg = dir.join(format!("legacy-v{version}.exe"));
+            let bytes =
+                container::append_payload_to_exe(b"legacy-stub", &payload).expect("追加 payload");
+            std::fs::write(&pkg, bytes).expect("写旧包");
+
+            let opts = UnlockOpts {
+                package: Some(pkg.display().to_string()),
+                session: Some(1),
+                skip_time_gate: true,
+                ..UnlockOpts::default()
+            };
+            let unlocked = unlock_with_pin(2021001, None, &opts).expect("旧包应能解锁");
+            assert_eq!(unlocked.paper.sections.len(), 1, "v{version} 应有一个大题");
+            assert_eq!(
+                unlocked.paper.sections[0].items.len(),
+                2,
+                "v{version} 应抽出 2 道题"
+            );
+            if version == 7 {
+                assert_eq!(
+                    unlocked.paper.sections[0].parts.len(),
+                    2,
+                    "v7 必须保留「大题下的部分」结构"
+                );
+                assert!(
+                    unlocked.paper.sections[0]
+                        .parts
+                        .iter()
+                        .all(|part| part.items.len() == 1),
+                    "v7 每个部分各 1 题"
+                );
+            } else {
+                assert!(
+                    unlocked.paper.sections[0].parts.is_empty(),
+                    "v6 没有部分结构"
+                );
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

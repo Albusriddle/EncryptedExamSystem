@@ -37,7 +37,8 @@ use workflow::{UnlockOpts, Unlocked};
 #[derive(Parser)]
 #[command(name = "exam-client", version, about = "保密考试系统学生端")]
 struct Cli {
-    /// 学号（普通考试必填；`--reset-submission` 时可省略，改用 `--answers-dir` 推导）
+    /// 学号（普通考试必填；`--reset-submission` 时仍必须显式给出——
+    /// `--answers-dir` 只用于发现答题卡，不能代替身份）
     #[arg(long, required_unless_present = "reset_submission")]
     student: Option<u64>,
     /// 从文件读取主密钥（64-hex）；master 不允许出现在命令行。
@@ -67,19 +68,29 @@ struct Cli {
     skip_timegate: bool,
     /// 教师在本机重置「一机一次提交」的提交账本（学生界面没有该入口）。
     ///
-    /// 只删账本，不删答题卡；删除位置会逐条打印。需要配合 `--kmanifest-file`
-    /// （账本用 K_manifest 派生密钥加密），以及 `--student/--session` 或
-    /// `--answers-dir` 指定重置范围。
+    /// 只删账本，不删答题卡；删除前必须能解密记录，或记录文件名匹配当前答题卡
+    /// 指纹。需要配合 `--kmanifest-file`（账本用 K_manifest 派生密钥加密），
+    /// 以及**显式**的 `--student` + `--session`（`--answers-dir` 只用于发现，
+    /// 不能单独触发删除）。解不开且文件名对不上的记录只标记、不删，
+    /// 加 `--force-clear-corrupted` 才清理。
     #[arg(long)]
     reset_submission: bool,
     /// 重置时可选：只重置这份试卷指纹对应的账本（前 8 位用于匹配文件名）。
     /// 省略 = 该学生该场次的所有试卷指纹一起重置。
     #[arg(long)]
     fingerprint: Option<String>,
-    /// 重置时扫描该目录下的 `.eea` 答题卡，按明文头部推导学生/场次（不需要解密），
-    /// 同时把该目录当作答题卡目录去清理隐藏账本。
+    /// 重置时扫描该目录下的 `.eea` 答题卡，按明文头部推导学生/场次/试卷指纹。
+    ///
+    /// 只用于**发现**与「按当前答题卡指纹授权」：真正删除必须显式给
+    /// `--student` + `--session`（防止一次误扫目录就删掉别人的账本）。
     #[arg(long)]
     answers_dir: Option<PathBuf>,
+    /// 重置时允许清理「解不开、且文件名对不上当前答题卡指纹」的损坏记录。
+    ///
+    /// 默认不删这类记录（删除前必须有解密成功或当前卡指纹作授权）；
+    /// 只有教师确认目录里的残留确实无关时才显式加上本开关。
+    #[arg(long)]
+    force_clear_corrupted: bool,
 }
 
 /// 让"下游提前关闭管道"不再 panic。
@@ -145,6 +156,10 @@ fn main() -> Result<()> {
     anyhow::ensure!(
         cli.answers_dir.is_none(),
         "--answers-dir 只能与 --reset-submission 一起使用"
+    );
+    anyhow::ensure!(
+        !cli.force_clear_corrupted,
+        "--force-clear-corrupted 只能与 --reset-submission 一起使用"
     );
 
     let opts = UnlockOpts {
@@ -256,13 +271,16 @@ struct ResetTarget {
     session: u32,
 }
 
-/// `--answers-dir` 扫描出的一张答题卡（打印用）。
+/// `--answers-dir` 扫描出的一张答题卡（打印/授权用）。
+#[derive(Debug)]
 struct ScannedSheet {
     path: PathBuf,
     target: ResetTarget,
+    /// 明文头部里的试卷指纹（用于「按当前答题卡指纹授权删除」）。
+    fingerprint: String,
 }
 
-/// 扫描目录里的 `.eea` 答题卡，用**明文头部**推导学生/场次（不需要解密）。
+/// 扫描目录里的 `.eea` 答题卡，用**明文头部**推导学生/场次/试卷指纹（不需要解密）。
 fn scan_answer_dir(dir: &Path) -> Result<Vec<ScannedSheet>> {
     let entries =
         std::fs::read_dir(dir).with_context(|| format!("读取答题卡目录 {}", dir.display()))?;
@@ -275,7 +293,7 @@ fn scan_answer_dir(dir: &Path) -> Result<Vec<ScannedSheet>> {
         {
             continue;
         }
-        // 只读文件头（88 字节足够）：答题卡正文是加密的，但头部本来就有学号/场次。
+        // 只读文件头（88 字节足够）：答题卡正文是加密的，但头部本来就有学号/场次/指纹。
         let mut head = Vec::new();
         match std::fs::File::open(&path).and_then(|file| file.take(128).read_to_end(&mut head)) {
             Ok(_) => {}
@@ -291,6 +309,7 @@ fn scan_answer_dir(dir: &Path) -> Result<Vec<ScannedSheet>> {
                     student: header.student_id,
                     session: header.session_id,
                 },
+                fingerprint: header.paper_fingerprint,
             }),
             Err(e) => eprintln!(
                 "⚠ 跳过无法识别的文件 {}：{e}（只支持本系统生成的 .eea）",
@@ -301,20 +320,37 @@ fn scan_answer_dir(dir: &Path) -> Result<Vec<ScannedSheet>> {
     Ok(out)
 }
 
-/// 决定要重置哪些学生/场次：显式参数优先，否则扫描 `--answers-dir`。
+/// 决定要重置哪些学生/场次。
+///
+/// **删除必须显式身份**：`--answers-dir` 只负责发现答题卡（以及给「文件名匹配
+/// 当前卡指纹」的授权提供指纹）。缺 `--student`/`--session` 时即使扫描到了卡，
+/// 也只打印发现结果并报错退出——绝不能用扫描结果代替教师的显式指令去删账本。
 fn collect_reset_targets(
     student: Option<u64>,
     session: Option<u32>,
     answers_dir: Option<&Path>,
-) -> Result<Vec<ResetTarget>> {
+) -> Result<(Vec<ResetTarget>, Vec<ScannedSheet>)> {
     match (student, session) {
-        (Some(student), Some(session)) => Ok(vec![ResetTarget { student, session }]),
-        (Some(_), None) => anyhow::bail!("用 --student 指定重置学生时，必须同时给 --session"),
-        (None, Some(_)) => anyhow::bail!("用 --session 指定重置场次时，必须同时给 --student"),
+        (Some(student), Some(session)) => {
+            let scanned = match answers_dir {
+                Some(dir) => scan_answer_dir(dir)?,
+                None => Vec::new(),
+            };
+            Ok((vec![ResetTarget { student, session }], scanned))
+        }
+        (Some(_), None) => anyhow::bail!(
+            "缺少 --session：用 --student 指定重置学生时必须同时给出 --session，拒绝执行"
+        ),
+        (None, Some(_)) => anyhow::bail!(
+            "缺少 --student：用 --session 指定重置场次时必须同时给出 --student，拒绝执行"
+        ),
         (None, None) => {
-            let dir = answers_dir.context(
-                "请用 --student/--session 指明要重置的学生/场次，或用 --answers-dir 扫描答题卡",
-            )?;
+            let Some(dir) = answers_dir else {
+                anyhow::bail!(
+                    "缺少重置身份：请用 --student 与 --session 指明要重置的学生/场次，\
+                     或用 --answers-dir 扫描答题卡（扫描只用于发现，仍必须显式给身份才能删除）"
+                );
+            };
             let scanned = scan_answer_dir(dir)?;
             if scanned.is_empty() {
                 anyhow::bail!(
@@ -323,19 +359,20 @@ fn collect_reset_targets(
                     dir.display()
                 );
             }
-            let mut targets = Vec::new();
             for sheet in &scanned {
                 println!(
-                    "从答题卡识别：{} → 学生 {} · 场次 #{}",
+                    "发现答题卡：{} → 学生 {} · 场次 #{} · 试卷指纹 {}",
                     sheet.path.display(),
                     sheet.target.student,
-                    sheet.target.session
+                    sheet.target.session,
+                    sheet.fingerprint
                 );
-                if !targets.contains(&sheet.target) {
-                    targets.push(sheet.target);
-                }
             }
-            Ok(targets)
+            anyhow::bail!(
+                "已发现 {} 张答题卡（见上），但删除提交账本必须显式指定 --student 与 --session；\
+                 --answers-dir 只用于发现和「按当前答题卡指纹授权」，不能单独触发删除",
+                scanned.len()
+            )
         }
     }
 }
@@ -368,8 +405,11 @@ fn merge_clear_report(
 ///
 /// 约束：
 /// 1. **只删账本，不删答题卡**（`.eea` 一个都不碰）；
-/// 2. 每删一处都打印位置，删完再复查一遍；
-/// 3. 学生界面上**没有**这个按钮，只有教师能在本机用命令行执行。
+/// 2. 删除授权：每条账本要么解密成功，要么文件名匹配「当前答题卡指纹」
+///    （显式 `--fingerprint` 或 `--answers-dir` 扫到的实际卡指纹）；
+/// 3. 解不开且未获授权的记录只标记、不删；`--force-clear-corrupted` 才清理；
+/// 4. 每删一处都打印位置，删完再复查一遍并打印仍存在的位置；
+/// 5. 学生界面上**没有**这个按钮，只有教师能在本机用命令行执行。
 fn run_reset_submission(cli: &Cli) -> Result<()> {
     let kmanifest_path = cli.kmanifest_file.as_deref().context(
         "--reset-submission 需要 --kmanifest-file：提交账本用 K_manifest 派生密钥加密，\
@@ -381,7 +421,8 @@ fn run_reset_submission(cli: &Cli) -> Result<()> {
         .with_context(|| format!("K_manifest 文件不可用：{kmanifest_path}"))?;
 
     let answers_dir = cli.answers_dir.clone();
-    let targets = collect_reset_targets(cli.student, cli.session, answers_dir.as_deref())?;
+    let (targets, scanned) =
+        collect_reset_targets(cli.student, cli.session, answers_dir.as_deref())?;
     // 答题卡目录：显式给了就用它；否则回退到学生端两个默认落盘目录。
     let sheet_dirs: Vec<PathBuf> = match &answers_dir {
         Some(dir) => vec![dir.clone()],
@@ -392,10 +433,17 @@ fn run_reset_submission(cli: &Cli) -> Result<()> {
     println!("提交账本重置（教师操作）：只删除账本，不会删除答题卡。");
     let mut total_deleted = 0usize;
     for target in &targets {
+        // 当前答题卡指纹：只取与本目标学生/场次一致的卡，用于「按文件名授权删除」。
+        let card_fingerprints: Vec<String> = scanned
+            .iter()
+            .filter(|sheet| sheet.target == *target)
+            .map(|sheet| sheet.fingerprint.clone())
+            .collect();
         let scope = submission_ledger::ResetScope {
-            student: target.student,
-            session: target.session,
             fingerprint: cli.fingerprint.as_deref(),
+            current_card_fingerprints: &card_fingerprints,
+            force_clear_corrupted: cli.force_clear_corrupted,
+            ..submission_ledger::ResetScope::new(target.student, target.session)
         };
         let mut merged = submission_ledger::ClearReport::default();
         // ① 用户数据目录 + 注册表（与答题卡目录无关）。
@@ -427,54 +475,51 @@ fn run_reset_submission(cli: &Cli) -> Result<()> {
             target.student, target.session
         );
         if let Some(fp) = &cli.fingerprint {
-            println!("  试卷指纹过滤：{fp}（按文件名前 8 位匹配）");
+            println!("  试卷指纹过滤：{fp}（按文件名前 8 位 + 解密后记录核对）");
+        }
+        for sheet in scanned.iter().filter(|sheet| sheet.target == *target) {
+            println!(
+                "  当前答题卡：{}（试卷指纹 {}）",
+                sheet.path.display(),
+                sheet.fingerprint
+            );
+        }
+        for label in &merged.deleted {
+            println!("  已删除：{label}");
+        }
+        for label in &merged.forced_corrupted {
+            println!("  ⚠ 已按 --force-clear-corrupted 删除不可校验记录：{label}");
+        }
+        for label in &merged.skipped_other_fingerprint {
+            println!("  ⚠ 记录可解密但试卷指纹与 --fingerprint 不一致，已保留：{label}");
         }
         for label in &merged.corrupted {
-            println!("  ⚠ 记录无法解密（已一并删除）：{label}");
+            println!(
+                "  ⚠ 记录无法解密、也无法按当前答题卡指纹证明归属，已保留（如确认无关，\
+                 加 --force-clear-corrupted 再执行）：{label}"
+            );
         }
-        if merged.deleted.is_empty() {
+        if merged.deleted.is_empty()
+            && merged.forced_corrupted.is_empty()
+            && merged.corrupted.is_empty()
+        {
             println!("  没有找到与该学生/场次匹配的提交账本（本机可能从未提交，或已被重置）。");
-        } else {
-            for label in &merged.deleted {
-                println!("  已删除：{label}");
-            }
         }
         for err in &merged.errors {
             println!("  ⚠ 删除失败：{err}");
         }
-        total_deleted += merged.deleted.len();
+        total_deleted += merged.deleted.len() + merged.forced_corrupted.len();
 
-        // 复查：若仍有账本（例如 --fingerprint 过滤掉了别的试卷），必须明确提示。
-        let mut still_found = false;
-        let mut verify = submission_ledger::LedgerPaths {
-            data_submitted_dir: crate::paths::user_data_dir().map(|dir| dir.join("submitted")),
-            sheet_dir: None,
-            registry: cfg!(windows),
-        };
-        if !matches!(
-            submission_ledger::lookup(&k_manifest, target.student, target.session, &verify),
-            submission_ledger::LedgerState::None
-        ) {
-            still_found = true;
-        }
-        for dir in &sheet_dirs {
-            verify = submission_ledger::LedgerPaths {
-                data_submitted_dir: None,
-                sheet_dir: Some(dir.clone()),
-                registry: false,
-            };
-            if !matches!(
-                submission_ledger::lookup(&k_manifest, target.student, target.session, &verify),
-                submission_ledger::LedgerState::None
-            ) {
-                still_found = true;
+        // 删后复查：把仍存在的位置如实打印出来（被保留的损坏记录/别的指纹会出现在这里）。
+        if merged.remaining.is_empty() {
+            println!("  复查：该学生/场次在本机已无提交账本。");
+        } else {
+            for label in &merged.remaining {
+                println!("  ⚠ 复查仍有提交账本：{label}");
             }
-        }
-        if still_found {
-            println!(
-                "  ⚠ 该学生/场次仍能查到未删除的提交账本；\
-                 如需全部重置，请省略 --fingerprint 再执行一次。"
-            );
+            if !cli.force_clear_corrupted {
+                println!("  如需清理无法校验的残留，可确认后加 --force-clear-corrupted 再执行。");
+            }
         }
     }
     println!();
@@ -543,30 +588,40 @@ mod reset_submission_tests {
         assert!(err.contains("kmanifest"), "报错要点明缺什么：{err}");
     }
 
+    /// 缺 --student / --session 必须**明确报错**，不能猜、更不能静默。
     #[test]
     fn reset_target_requires_student_and_session_together() {
-        assert!(collect_reset_targets(Some(1), None, None).is_err());
-        assert!(collect_reset_targets(None, Some(1), None).is_err());
-        assert!(
-            collect_reset_targets(None, None, None).is_err(),
-            "没给范围也没给目录 → 报错"
-        );
+        let e = collect_reset_targets(Some(1), None, None)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("缺少 --session"), "{e}");
+        let e = collect_reset_targets(None, Some(1), None)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("缺少 --student"), "{e}");
+        let e = collect_reset_targets(None, None, None)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("缺少重置身份"), "{e}");
+        let (targets, scanned) = collect_reset_targets(Some(1), Some(2), None).unwrap();
         assert_eq!(
-            collect_reset_targets(Some(1), Some(2), None).unwrap(),
+            targets,
             vec![ResetTarget {
                 student: 1,
                 session: 2
             }]
         );
+        assert!(scanned.is_empty(), "没给目录时不该有扫描结果");
     }
 
-    fn fake_card(student: u64, session: u32) -> Vec<u8> {
+    /// 构造一张只有明文头部的假答题卡（扫描只需要头部）。
+    fn fake_card(student: u64, session: u32, fingerprint: &str) -> Vec<u8> {
         let mut bytes = Vec::new();
         bytes.extend_from_slice(common::answer_sheet::MAGIC);
         bytes.extend_from_slice(&common::answer_sheet::VERSION.to_le_bytes());
         bytes.extend_from_slice(&student.to_le_bytes());
         bytes.extend_from_slice(&session.to_le_bytes());
-        bytes.extend_from_slice("ab".repeat(common::answer_sheet::FP_LEN / 2).as_bytes());
+        bytes.extend_from_slice(fingerprint.as_bytes());
         bytes
     }
 
@@ -579,30 +634,39 @@ mod reset_submission_tests {
         dir
     }
 
-    /// `--answers-dir` 扫描：从明文头部推导学生/场次，重复卡去重，坏文件跳过。
+    /// `--answers-dir` 扫描：从明文头部推导学生/场次/指纹，坏文件跳过；
+    /// 但**只发现不删除**——没有显式身份时只打印发现结果并报错。
     #[test]
-    fn answers_dir_scan_derives_targets() {
+    fn answers_dir_only_discovers_without_identity() {
         let dir = tmp("scan");
-        std::fs::write(dir.join("a.eea"), fake_card(2021001, 1)).unwrap();
-        std::fs::write(dir.join("b.eea"), fake_card(2021001, 1)).unwrap();
-        std::fs::write(dir.join("c.eea"), fake_card(2021002, 1)).unwrap();
+        let fp = "ab12cd34".repeat(8);
+        std::fs::write(dir.join("a.eea"), fake_card(2021001, 1, &fp)).unwrap();
+        std::fs::write(dir.join("b.eea"), fake_card(2021002, 1, &fp)).unwrap();
         std::fs::write(dir.join("bad.eea"), b"not-an-answer-sheet").unwrap();
         std::fs::write(dir.join("ignore.txt"), b"x").unwrap();
 
-        let targets = collect_reset_targets(None, None, Some(&dir)).expect("扫描应成功");
+        let err = collect_reset_targets(None, None, Some(&dir))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("必须显式指定 --student 与 --session"),
+            "扫描不能代替显式身份：{err}"
+        );
+
+        // 给了显式身份：扫描结果随目标一起返回（供「按文件名授权删除」用）。
+        let (targets, scanned) = collect_reset_targets(Some(2021001), Some(1), Some(&dir))
+            .expect("显式身份 + 目录应成功");
         assert_eq!(
             targets,
-            vec![
-                ResetTarget {
-                    student: 2021001,
-                    session: 1
-                },
-                ResetTarget {
-                    student: 2021002,
-                    session: 1
-                }
-            ],
-            "同一张卡的重复文件必须去重"
+            vec![ResetTarget {
+                student: 2021001,
+                session: 1
+            }]
+        );
+        assert_eq!(scanned.len(), 2, "两张可识别卡都要返回：{}", scanned.len());
+        assert!(
+            scanned.iter().all(|s| s.fingerprint == fp),
+            "扫描必须带出明文头部里的试卷指纹"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -620,6 +684,48 @@ mod reset_submission_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// `--answers-dir` 只发现不删除：没有显式身份时，即使目录里有卡和账本，
+    /// 也**一个账本都不能删**（item 9）。
+    #[test]
+    fn answers_dir_alone_never_deletes_ledgers() {
+        let root = tmp("discover-only");
+        let answers = root.join("answers");
+        std::fs::create_dir_all(&answers).unwrap();
+        let student = 9_999_999_101u64;
+        let session = 3u32;
+        let fp = "ab12cd34".repeat(8);
+        let card = answers.join("answers-9999999101-3-ab12cd34.eea");
+        std::fs::write(&card, fake_card(student, session, &fp)).unwrap();
+        let km_path = root.join("kmanifest.txt");
+        std::fs::write(&km_path, "11".repeat(32)).unwrap();
+        let k_manifest = [0x11u8; 32];
+
+        // 用隐藏文件落点（不需要真实用户目录权限也能写）。
+        let ledger_paths = submission_ledger::LedgerPaths {
+            data_submitted_dir: None,
+            sheet_dir: Some(answers.clone()),
+            registry: false,
+        };
+        let rec = submission_ledger::SubmissionRecord::new(student, session, &fp, 1234);
+        let report = submission_ledger::write_record(&k_manifest, &rec, &ledger_paths);
+        assert!(report.any_written(), "{report:?}");
+        let hidden = answers.join(".submitted-9999999101-3-ab12cd34");
+        assert!(hidden.is_file());
+
+        let parsed = cli(&[
+            "--reset-submission",
+            "--kmanifest-file",
+            km_path.to_str().unwrap(),
+            "--answers-dir",
+            answers.to_str().unwrap(),
+        ]);
+        let err = run_reset_submission(&parsed).unwrap_err().to_string();
+        assert!(err.contains("--student"), "必须要求显式身份：{err}");
+        assert!(hidden.is_file(), "没有显式身份时绝不能删除账本");
+        assert!(card.is_file(), "更不能删除答题卡");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// 真实 CLI 路径：`--reset-submission` 只删账本、不删答题卡，删完恢复可作答。
     ///
     /// 用真实用户数据目录（CLI 就是这么定位的）但学号用测试专用值，结尾清理，
@@ -631,8 +737,9 @@ mod reset_submission_tests {
         std::fs::create_dir_all(&answers).unwrap();
         let student = 9_999_999_001u64;
         let session = 1u32;
+        let fp = "ab12cd34".repeat(8);
         let card = answers.join("answers-9999999001-1-ab12cd34.eea");
-        std::fs::write(&card, fake_card(student, session)).unwrap();
+        std::fs::write(&card, fake_card(student, session, &fp)).unwrap();
         let km_path = root.join("kmanifest.txt");
         std::fs::write(&km_path, "11".repeat(32)).unwrap();
         let k_manifest = [0x11u8; 32];
@@ -645,8 +752,7 @@ mod reset_submission_tests {
             sheet_dir: Some(answers.clone()),
             registry: false,
         };
-        let rec =
-            submission_ledger::SubmissionRecord::new(student, session, &"ab12cd34".repeat(8), 1234);
+        let rec = submission_ledger::SubmissionRecord::new(student, session, &fp, 1234);
         let report = submission_ledger::write_record(&k_manifest, &rec, &ledger_paths);
         assert!(report.any_written(), "测试账本应至少写一处：{report:?}");
 
@@ -675,10 +781,103 @@ mod reset_submission_tests {
             "答题卡同目录隐藏账本应被删除"
         );
         assert_eq!(
-            submission_ledger::lookup(&k_manifest, student, session, &ledger_paths),
+            submission_ledger::lookup(&k_manifest, student, session, &fp, &ledger_paths),
             submission_ledger::LedgerState::None,
             "重置后本机应恢复可作答"
         );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 损坏账本：默认**不删**（零授权）；加 `--force-clear-corrupted` 才清理。
+    ///
+    /// 只写答题卡同目录的隐藏账本：测试机/沙箱可能不允许子进程写
+    /// `%LOCALAPPDATA%`，用真实用户目录会让用例依赖运行环境。
+    #[test]
+    fn reset_cli_keeps_corrupted_ledger_without_force() {
+        let root = tmp("corrupt");
+        let answers = root.join("answers");
+        std::fs::create_dir_all(&answers).unwrap();
+        let student = 9_999_999_002u64;
+        let session = 2u32;
+        let km_path = root.join("kmanifest.txt");
+        std::fs::write(&km_path, "11".repeat(32)).unwrap();
+        // 一张与账本文件名无关的答题卡（指纹对不上）。
+        let card = answers.join("answers-9999999002-2-ffffffff.eea");
+        std::fs::write(&card, fake_card(student, session, &"ff".repeat(32))).unwrap();
+
+        let bad = format!("{}deadbeef", submission_ledger::MAGIC_PREFIX);
+        let hidden_ledger = answers.join(".submitted-9999999002-2-ab12cd34");
+        std::fs::write(&hidden_ledger, &bad).unwrap();
+
+        let base_args = [
+            "--reset-submission",
+            "--kmanifest-file",
+            km_path.to_str().unwrap(),
+            "--student",
+            "9999999002",
+            "--session",
+            "2",
+            "--answers-dir",
+            answers.to_str().unwrap(),
+        ];
+        let parsed = cli(&base_args);
+        run_reset_submission(&parsed).expect("重置命令本身应成功");
+        assert!(hidden_ledger.is_file(), "解不开的账本默认不能删");
+        assert!(card.is_file(), "答题卡永远不能删");
+
+        let forced = cli(&base_args
+            .iter()
+            .copied()
+            .chain(["--force-clear-corrupted"])
+            .collect::<Vec<_>>());
+        run_reset_submission(&forced).expect("强制清理应成功");
+        assert!(
+            !hidden_ledger.exists(),
+            "加 --force-clear-corrupted 后应删除"
+        );
+        assert!(card.is_file(), "强制清理也只删账本");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 损坏账本的文件名匹配「当前答题卡指纹」时，**无需 --force** 也允许删除
+    /// （零授权条款 2：能证明这份残骸属于眼前这张卡）。
+    #[test]
+    fn reset_cli_name_match_to_current_card_authorizes_corrupt_removal() {
+        let root = tmp("name-auth");
+        let answers = root.join("answers");
+        std::fs::create_dir_all(&answers).unwrap();
+        let student = 9_999_999_003u64;
+        let session = 3u32;
+        let fingerprint = "ab12cd34".repeat(8);
+        let card = answers.join("answers-9999999003-3-ab12cd34.eea");
+        std::fs::write(&card, fake_card(student, session, &fingerprint)).unwrap();
+        let km_path = root.join("kmanifest.txt");
+        std::fs::write(&km_path, "11".repeat(32)).unwrap();
+
+        // 账本文件名用的是答题卡指纹前 8 位（ab12cd34），但内容解不开。
+        let bad = format!("{}deadbeef", submission_ledger::MAGIC_PREFIX);
+        let hidden_ledger = answers.join(".submitted-9999999003-3-ab12cd34");
+        std::fs::write(&hidden_ledger, &bad).unwrap();
+
+        let parsed = cli(&[
+            "--reset-submission",
+            "--kmanifest-file",
+            km_path.to_str().unwrap(),
+            "--student",
+            "9999999003",
+            "--session",
+            "3",
+            "--answers-dir",
+            answers.to_str().unwrap(),
+        ]);
+        run_reset_submission(&parsed).expect("重置命令应成功");
+        assert!(
+            !hidden_ledger.exists(),
+            "文件名匹配当前答题卡指纹时，损坏账本应被授权删除"
+        );
+        assert!(card.is_file(), "答题卡永远不能删");
 
         let _ = std::fs::remove_dir_all(&root);
     }

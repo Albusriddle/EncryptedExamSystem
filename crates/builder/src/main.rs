@@ -182,31 +182,97 @@ fn install_broken_pipe_guard() {
     }));
 }
 
-/// 校验答题卡，返回进程退出码：
-/// 0 通过 / 2 解密失败 / 3 结构错误 / 4 绑定不匹配 / 5 IO 或参数错误。
-fn verify_answer_sheet(
+/// 答题卡校验结论（不打印，便于测试断言 JSON 字段与退出码）。
+///
+/// 退出码约定：0 通过 / 2 解密失败 / 3 结构错误 / 4 绑定不匹配 / 5 IO 或参数错误
+/// （**缺 master 也是 5**，且在 `--json` 下必须仍向 stdout 输出 JSON）。
+#[derive(Debug)]
+struct SheetVerifyReport {
+    code: i32,
+    ok: bool,
+    message: String,
+    sheet: Option<common::answer_sheet::AnswerSheet>,
+    binding: Option<bool>,
+}
+
+impl SheetVerifyReport {
+    fn fail(code: i32, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            ok: false,
+            message: message.into(),
+            sheet: None,
+            binding: None,
+        }
+    }
+
+    fn fail_with_sheet(
+        code: i32,
+        message: impl Into<String>,
+        sheet: &common::answer_sheet::AnswerSheet,
+        binding: Option<bool>,
+    ) -> Self {
+        Self {
+            code,
+            ok: false,
+            message: message.into(),
+            sheet: Some(sheet.clone()),
+            binding,
+        }
+    }
+
+    /// `--json` 输出结构（字段增删算对外契约变更）。只在测试里断言形状。
+    #[cfg(test)]
+    fn json(&self) -> serde_json::Value {
+        result_json(self.ok, &self.message, self.sheet.as_ref(), self.binding)
+    }
+}
+
+/// 校验结果的 JSON 形状：`ok / message / binding / sheet`。
+///
+/// 单独抽出来是为了让单测直接断言字段（而不用捕获 stdout）；
+/// `focus_lost` 的「>0 才出现」由 `AnswerSheet` 的 serde 属性保证。
+fn result_json(
+    ok: bool,
+    message: &str,
+    sheet: Option<&common::answer_sheet::AnswerSheet>,
+    binding: Option<bool>,
+) -> serde_json::Value {
+    serde_json::json!({
+        "ok": ok,
+        "message": message,
+        // null = 没做绑定校验（未提供 --package），不能当成"校验通过"
+        "binding": binding,
+        "sheet": sheet,
+    })
+}
+
+/// 校验答题卡并**不打印**，返回完整结论（退出码 + JSON 所需字段）。
+///
+/// 把 `resolve_master` 的错误也转成「code = 5 + 可展示消息」，而不是让 `?`
+/// 把整个命令变成非 0 退出且 stdout 无 JSON——管理端脚本依赖 `--json` 永远是
+/// 机器可读的（缺 master 是最常见的误用）。
+fn verify_answer_sheet_report(
     file: &std::path::Path,
-    as_json: bool,
     package: Option<&std::path::Path>,
     master_file: Option<PathBuf>,
-) -> Result<i32> {
+) -> SheetVerifyReport {
     use common::answer_sheet;
 
-    let master_hex = resolve_master(master_file)?;
-    let master = crypto::master_from_hex(&master_hex).context("解析主密钥")?;
+    let master_hex = match resolve_master(master_file) {
+        Ok(hex) => hex,
+        Err(e) => return SheetVerifyReport::fail(5, format!("{e:#}")),
+    };
+    let master = match crypto::master_from_hex(&master_hex) {
+        Ok(master) => master,
+        Err(e) => return SheetVerifyReport::fail(5, format!("解析主密钥：{e:#}")),
+    };
     let k_manifest = container::manifest_key(&master);
 
     let bytes = match std::fs::read(file) {
         Ok(b) => b,
         Err(e) => {
-            emit_result(
-                as_json,
-                false,
-                &format!("读取 {} 失败：{e}", file.display()),
-                None,
-                None,
-            );
-            return Ok(5);
+            return SheetVerifyReport::fail(5, format!("读取 {} 失败：{e}", file.display()));
         }
     };
 
@@ -218,45 +284,38 @@ fn verify_answer_sheet(
                 answer_sheet::AnswerSheetError::Decrypt => 2,
                 _ => 3,
             };
-            emit_result(as_json, false, &format!("{e}"), None, None);
-            return Ok(code);
+            return SheetVerifyReport::fail(code, e.to_string());
         }
     };
 
     // L3：与包交叉校验。必须提供包；否则无法证明答题卡属于本包原卷。
     let Some(pkg) = package else {
-        emit_result(
-            as_json,
-            false,
+        return SheetVerifyReport::fail_with_sheet(
+            5,
             "verify-answer-sheet 必须指定 --package：没有包就无法校验答题卡与原卷的绑定",
-            Some(&sheet),
+            &sheet,
             None,
         );
-        return Ok(5);
     };
     let binding = match check_binding(pkg, &sheet, &k_manifest, &master) {
         Ok(true) => Some(true),
         Ok(false) => {
-            emit_result(
-                as_json,
-                false,
+            return SheetVerifyReport::fail_with_sheet(
+                4,
                 "绑定校验失败：试卷指纹或题目列表与包内数据不一致",
-                Some(&sheet),
+                &sheet,
                 Some(false),
             );
-            return Ok(4);
         }
         Err(e) => {
             // 包用不了（不是同一个 master 的包、包里没这个场次/学号）与
             // "指纹不一致"是两回事：前者是工具/环境问题，后者才是真的对不上。
-            emit_result(
-                as_json,
-                false,
-                &format!("无法完成绑定校验：{e}"),
-                Some(&sheet),
+            return SheetVerifyReport::fail_with_sheet(
+                5,
+                format!("无法完成绑定校验：{e:#}"),
+                &sheet,
                 None,
             );
-            return Ok(5);
         }
     };
 
@@ -289,8 +348,31 @@ fn verify_answer_sheet(
             _ => "  绑定 －（未提供 --package）",
         }
     );
-    emit_result(as_json, true, &summary, Some(&sheet), binding);
-    Ok(0)
+    SheetVerifyReport {
+        code: 0,
+        ok: true,
+        message: summary,
+        sheet: Some(sheet),
+        binding,
+    }
+}
+
+/// 校验答题卡并打印结果，返回进程退出码。
+fn verify_answer_sheet(
+    file: &std::path::Path,
+    as_json: bool,
+    package: Option<&std::path::Path>,
+    master_file: Option<PathBuf>,
+) -> Result<i32> {
+    let report = verify_answer_sheet_report(file, package, master_file);
+    emit_result(
+        as_json,
+        report.ok,
+        &report.message,
+        report.sheet.as_ref(),
+        report.binding,
+    );
+    Ok(report.code)
 }
 
 /// 考后查看原卷：教师工具，明确绕过时间门禁，但必须提供 master。
@@ -506,14 +588,7 @@ fn emit_result(
     binding: Option<bool>,
 ) {
     if as_json {
-        let payload = serde_json::json!({
-            "ok": ok,
-            "message": message,
-            // null = 没做绑定校验（未提供 --package），不能当成"校验通过"
-            "binding": binding,
-            "sheet": sheet,
-        });
-        println!("{payload}");
+        println!("{}", result_json(ok, message, sheet, binding));
     } else if ok {
         println!("{message}");
     } else {
@@ -2023,6 +2098,71 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    /// `--json` 输出的 `sheet.focus_lost`：>0 时出现、=0 时省略。
+    ///
+    /// 这是管理端脚本/教师工具的最小输出契约：旧卡（字段缺失）与「没切过屏」
+    /// 不应被强行塞一个 `focus_lost: 0`，否则外部脚本无法区分"没有这个字段"。
+    #[test]
+    fn verify_report_json_focus_lost_presence() {
+        let dir = tmpdir("json-focus");
+        let (pkg, k_manifest) = make_package(&dir, &master_hex(), "p.exe");
+        let master_file = master_keyfile(&dir);
+        for (focus_lost, expect_present) in [(3u32, true), (0u32, false)] {
+            let mut sheet = make_sheet(&pkg, &k_manifest);
+            sheet.set_answer(0, Some("B".into()), 1_700_000_100);
+            sheet.focus_lost = focus_lost;
+            sheet.freeze(1_700_000_200);
+            let file = dir.join(format!("answers-focus-{focus_lost}.eea"));
+            write_atomic(&file, &seal(&k_manifest, &sheet).unwrap(), true).unwrap();
+            let report = verify_answer_sheet_report(&file, Some(&pkg), Some(master_file.clone()));
+            assert_eq!(report.code, 0, "{}", report.message);
+            assert!(report.ok);
+            let json = report.json();
+            assert_eq!(json["ok"], serde_json::json!(true));
+            assert_eq!(json["binding"], serde_json::json!(true));
+            let sheet_json = &json["sheet"];
+            if expect_present {
+                assert_eq!(
+                    sheet_json["focus_lost"],
+                    serde_json::json!(3),
+                    "focus_lost=3 时 JSON 必须带该字段：{json}"
+                );
+            } else {
+                assert!(
+                    sheet_json.get("focus_lost").is_none(),
+                    "focus_lost=0 时 JSON 必须省略该字段：{json}"
+                );
+            }
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// master 不可用（空文件/非法 hex）也必须返回 code=5 + 可展示结论，
+    /// 不能让 `?` 把整个命令变成「非 0 退出但没有 JSON」。
+    #[test]
+    fn verify_report_master_error_is_code_5() {
+        let dir = tmpdir("json-bad-master");
+        let file = dir.join("answers.eea");
+        std::fs::write(&file, b"whatever").unwrap();
+        let empty_master = dir.join("empty-master.txt");
+        std::fs::write(&empty_master, "").unwrap();
+        let report = verify_answer_sheet_report(&file, None, Some(empty_master));
+        assert_eq!(report.code, 5, "{}", report.message);
+        assert!(!report.ok);
+        assert!(report.sheet.is_none());
+        let json = report.json();
+        assert_eq!(json["ok"], serde_json::json!(false));
+        assert_eq!(json["sheet"], serde_json::Value::Null);
+        assert!(
+            json["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("主密钥"),
+            "JSON message 要点明 master 有问题：{json}"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     // ---------------------------------------------------------------- 收据校验（B2）
 
     /// 按服务端 `receipt.rs` 的公式写一条合法收据链，返回每行 hash。
@@ -2266,6 +2406,159 @@ mod tests {
         }
         assert_eq!(value["ok"], serde_json::json!(true));
         assert_eq!(value["binding"], serde_json::Value::Null);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    // ---------------------------------------------------------------- 旧包 v6/v7 fixture
+
+    /// 造一个最小 v6（单层大题）/v7（大题下分部分）旧包 fixture。
+    ///
+    /// 为什么需要：`check_binding` 对旧包有三条分支（无大题 / v6 单层 / v7 两层），
+    /// 现有测试只覆盖无大题（v4）。旧包分支一旦写错，考后校验会把正确的答题卡
+    /// 判成「绑定不一致」——教师会以为学生改了卡。
+    /// 这里直接构造 payload（不经过 `build()`，保持"最小化"），并断言版本号真的是 6/7。
+    fn make_legacy_package(dir: &std::path::Path, version: u32) -> (PathBuf, [u8; 32], [u8; 32]) {
+        use common::model::{
+            Question, QuestionBody, Section, SectionPart, Session, StudentReviewPolicy,
+        };
+        let master: [u8; 32] = [0x33; 32];
+        let salt = b"legacy-fixture-salt";
+        let kdf = crypto::KdfParams {
+            m_cost: 8,
+            t_cost: 1,
+            p_cost: 1,
+        };
+        // 4 道单选题：难度 1/2 各 2 道（v7 两个部分各取 1 道）。
+        let questions: Vec<Question> = (0..4)
+            .map(|i| Question {
+                id: format!("q{i}"),
+                qtype: "single".into(),
+                stem: format!("第 {i} 题"),
+                options: vec!["1".into(), "2".into()],
+                body: QuestionBody::Text,
+                code_language: None,
+                code_languages: Vec::new(),
+                samples: Vec::new(),
+                kp: None,
+                difficulty: Some(u8::try_from(i % 2 + 1).expect("难度 1/2")),
+                answer: Some("A".into()),
+                judge: None,
+                score: 2,
+            })
+            .collect();
+        let bank = ExamBank {
+            exam_id: "m".into(),
+            title: "数学".into(),
+            pick: 4,
+            questions,
+        };
+        let sections = if version == 7 {
+            vec![Section {
+                section_id: "s1".into(),
+                title: "第1大题".into(),
+                file: "m.json".into(),
+                count: 0,
+                difficulty: 0,
+                parts: vec![
+                    SectionPart {
+                        part_id: "p1".into(),
+                        title: "第一部分".into(),
+                        count: 1,
+                        difficulty: 1,
+                    },
+                    SectionPart {
+                        part_id: "p2".into(),
+                        title: "第二部分".into(),
+                        count: 1,
+                        difficulty: 2,
+                    },
+                ],
+            }]
+        } else {
+            vec![Section {
+                section_id: "s1".into(),
+                title: "第1大题".into(),
+                file: "m.json".into(),
+                count: 2,
+                difficulty: 1,
+                parts: Vec::new(),
+            }]
+        };
+        let session = Session {
+            session_id: 1,
+            start: "2026-01-01T09:00:00+08:00".into(),
+            end: "2026-12-31T11:00:00+08:00".into(),
+            students: vec![2021001],
+            exams: Vec::new(),
+            sections,
+        };
+        let payload = container::build_payload_with_options(
+            &master,
+            &[bank],
+            &[session],
+            salt,
+            kdf,
+            true,
+            None,
+            None,
+            StudentReviewPolicy::None,
+            true,
+        )
+        .expect("构造旧包 payload 失败");
+        let actual = u32::from_le_bytes(payload[8..12].try_into().expect("版本字段"));
+        assert_eq!(actual, version, "fixture 的包版本必须真的是 v{version}");
+        let pkg = dir.join(format!("legacy-v{version}.exe"));
+        let bytes =
+            container::append_payload_to_exe(b"legacy-stub", &payload).expect("追加 payload");
+        std::fs::write(&pkg, bytes).expect("写旧包 fixture");
+        let k_manifest = container::manifest_key(&master);
+        (pkg, k_manifest, master)
+    }
+
+    /// 按旧包里的数据重算试卷，造一张已交卷答题卡。
+    fn sheet_for_legacy(pkg: &std::path::Path, k_manifest: &[u8; 32]) -> AnswerSheet {
+        use common::picker;
+        let bytes = std::fs::read(pkg).expect("读旧包");
+        let payload = container::extract_payload(&bytes).expect("提取 payload");
+        let (header, blob) = container::parse_header(payload, k_manifest).expect("解析 header");
+        let salt = hex::decode(&header.salt).expect("salt 应是 hex");
+        let session = &header.sessions[0];
+        let unlocked = container::try_unlock_session(session, &header, blob, 2021001, &salt)
+            .expect("解锁信封")
+            .expect("学号应在名单里");
+        let data = container::decrypt_data(&unlocked.session_secret, &salt, &unlocked.data_ct)
+            .expect("解密题库");
+        let paper = if unlocked.sections.iter().any(|s| !s.parts.is_empty()) {
+            picker::generate_paper_parts(2021001, 1, &salt, &data.banks, &unlocked.sections)
+                .expect("v7 按部分重算试卷")
+        } else {
+            picker::generate_paper_sections(2021001, 1, &salt, &data.banks, &unlocked.sections)
+                .expect("v6 按大题重算试卷")
+        };
+        let mut sheet = AnswerSheet::from_paper(&paper, 2021001, 1, 1_700_000_000);
+        sheet.set_answer(0, Some("A".into()), 1_700_000_100);
+        sheet.freeze(1_700_000_200);
+        sheet
+    }
+
+    /// 旧包 v6/v7 fixture：`check_binding` 必须按包内 sections/parts 重算试卷并判定一致。
+    #[test]
+    fn check_binding_accepts_legacy_v6_and_v7_packages() {
+        let dir = tmpdir("legacy-v6v7");
+        for version in [6u32, 7] {
+            let (pkg, k_manifest, master) = make_legacy_package(&dir, version);
+            let sheet = sheet_for_legacy(&pkg, &k_manifest);
+            assert!(
+                check_binding(&pkg, &sheet, &k_manifest, &master).expect("旧包应能解析"),
+                "v{version} 旧包：按包内 section/parts 重算的试卷必须与答题卡绑定一致"
+            );
+            // 版本分支真的走到了：题目数/指纹与卡对得上。
+            assert_eq!(
+                sheet.qids.len(),
+                2,
+                "v{version} fixture 应抽出 2 道题（与卡一致）"
+            );
+        }
         std::fs::remove_dir_all(&dir).ok();
     }
 }

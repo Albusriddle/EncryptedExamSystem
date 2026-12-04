@@ -51,8 +51,13 @@ impl FocusAudit {
     }
 
     /// 设置落盘路径（解锁成功、答题卡路径确定后调用）。
+    ///
+    /// 同时从已存在的 `focus-*.jsonl` 统计 `blur` 行来**回填**计数：学生重启客户端
+    /// （或先崩溃再启动）后，内存计数从 0 开始，但之前的切屏记录还在磁盘上。
+    /// 不回填的话，界面显示与最终写进答题卡的 `focus_lost` 都会少算之前那部分。
     pub fn set_path(&mut self, path: Option<PathBuf>) {
         self.path = path;
+        self.merge_count_from_log();
     }
 
     pub fn blur_count(&self) -> u32 {
@@ -65,6 +70,25 @@ impl FocusAudit {
     /// 用同一个入口，避免以后新增计数口径时两处对不上。
     pub fn count(&self) -> u32 {
         self.blur_count
+    }
+
+    /// 从 JSONL 里统计的 blur 行数（原始值，不做合并）。
+    pub fn logged_blur_count(&self) -> u32 {
+        self.path.as_deref().map(count_blur_lines).unwrap_or(0)
+    }
+
+    /// 把日志里已有的 blur 行数合并进内存计数（取最大值，绝不回退）。
+    fn merge_count_from_log(&mut self) {
+        let logged = self.logged_blur_count();
+        self.blur_count = self.blur_count.max(logged);
+    }
+
+    /// 冻结进答题卡用的计数：`max(内存计数, JSONL 里的 blur 行数)`。
+    ///
+    /// 为什么不是直接用内存值：路径就绪前/写盘失败时的记录可能只落在其中一边；
+    /// 两者取最大才能保证「卡里的次数」不少于任何一份可核对的历史记录。
+    pub fn count_for_freeze(&self) -> u32 {
+        self.count().max(self.logged_blur_count())
     }
 
     /// 喂入当前焦点状态。返回是否发生了跳变。
@@ -173,6 +197,33 @@ fn append_line(path: &Path, line: &str) -> std::io::Result<()> {
         .append(true)
         .open(path)?;
     file.write_all(line.as_bytes())
+}
+
+/// 回填时读取的审计日志大小上限：异常大的文件（被脚本刷爆/不是本程序写的）
+/// 直接放弃统计，避免启动时读几百 MB 卡住。
+const MAX_AUDIT_LOG_BYTES: u64 = 16 * 1024 * 1024;
+
+/// 统计一份 `focus-*.jsonl` 里合法的 `blur` 行数（无法解析的行忽略）。
+fn count_blur_lines(path: &Path) -> u32 {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return 0;
+    };
+    if meta.len() > MAX_AUDIT_LOG_BYTES {
+        return 0;
+    }
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return 0;
+    };
+    let count = text.lines().filter(|line| line_is_blur(line)).count();
+    u32::try_from(count).unwrap_or(u32::MAX)
+}
+
+/// 一行是否是本程序写的 blur 事件（只认 JSON 的 `event == "blur"`）。
+fn line_is_blur(line: &str) -> bool {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
+        return false;
+    };
+    value.get("event").and_then(serde_json::Value::as_str) == Some("blur")
 }
 
 /// 本机当前时间（Unix 秒）。审计用；与网络时间门禁无关。
@@ -343,5 +394,101 @@ mod tests {
         assert!(text.contains("切屏审计写入失败"), "{text}");
         assert!(text.contains("不影响作答"), "{text}");
         assert!(text.contains("focus-*.jsonl"), "{text}");
+    }
+
+    /// 启动时从已存在的 JSONL 回填 blur 计数：重启客户端不代表之前没切过屏。
+    #[test]
+    fn initializes_blur_count_from_existing_jsonl() {
+        let path = tmp("backfill");
+        std::fs::write(
+            &path,
+            "{\"at\":10,\"event\":\"blur\"}\n\
+             {\"at\":11,\"event\":\"focus\"}\n\
+             {\"at\":12,\"event\":\"blur\"}\n\
+             not-json\n\
+             {\"at\":13,\"event\":\"visible\"}\n",
+        )
+        .unwrap();
+
+        let mut audit = FocusAudit::new();
+        audit.set_path(Some(path.clone()));
+        assert_eq!(
+            audit.blur_count(),
+            2,
+            "必须从 JSONL 回填已有的 blur 行（坏行/其它事件不计）"
+        );
+
+        // 回填后继续计数不会从 0 重新数。
+        assert!(!audit.update(true, 20), "第一帧只记状态");
+        assert!(audit.update(false, 21));
+        assert_eq!(audit.blur_count(), 3);
+        assert_eq!(
+            read_lines(&path).len(),
+            6,
+            "新事件追加在原日志后：{:?}",
+            read_lines(&path)
+        );
+    }
+
+    /// 冻结计数取 `max(内存, JSONL)`：任何一边多记了都不能漏。
+    #[test]
+    fn freeze_count_is_max_of_memory_and_jsonl() {
+        // 情况 1：JSONL 比内存多（例如上次进程崩溃前写进日志、内存没算上）。
+        let path = tmp("freeze-max-log");
+        std::fs::write(
+            &path,
+            "{\"at\":1,\"event\":\"blur\"}\n{\"at\":2,\"event\":\"blur\"}\n",
+        )
+        .unwrap();
+        let mut audit = FocusAudit::new();
+        audit.set_path(Some(path.clone()));
+        assert_eq!(audit.count_for_freeze(), 2);
+        // 再手动往日志追加一条（模拟其它实例/上次会话写入），内存仍是 2。
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        std::io::Write::write_all(&mut file, b"{\"at\":3,\"event\":\"blur\"}\n").unwrap();
+        assert_eq!(audit.count(), 2, "内存计数不变");
+        assert_eq!(audit.logged_blur_count(), 3);
+        assert_eq!(audit.count_for_freeze(), 3, "冻结必须取 max(内存, JSONL)");
+
+        // 情况 2：内存比 JSONL 多（日志写盘失败时仍要按内存计数冻结）。
+        let blocker = PathBuf::from("target")
+            .join("focus-audit-tests")
+            .join("freeze-max-blocker");
+        let _ = std::fs::remove_dir_all(&blocker);
+        std::fs::create_dir_all(blocker.parent().unwrap()).unwrap();
+        std::fs::write(&blocker, b"x").unwrap();
+        let mut audit = FocusAudit::new();
+        audit.set_path(Some(blocker.join("focus.jsonl")));
+        audit.update(true, 1);
+        audit.update(false, 2);
+        assert_eq!(audit.count(), 1);
+        assert_eq!(
+            audit.count_for_freeze(),
+            1,
+            "日志写不进去时也必须按内存计数冻结"
+        );
+
+        // 没有路径时就是内存计数。
+        let mut audit = FocusAudit::new();
+        audit.update(true, 1);
+        audit.update(false, 2);
+        assert_eq!(audit.count_for_freeze(), 1);
+    }
+
+    /// 不存在的日志 / 超大日志都不能影响启动（返回 0，不 panic）。
+    #[test]
+    fn missing_log_contributes_zero() {
+        let dir = PathBuf::from("target")
+            .join("focus-audit-tests")
+            .join("missing-log");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut audit = FocusAudit::new();
+        audit.set_path(Some(dir.join("focus-none.jsonl")));
+        assert_eq!(audit.blur_count(), 0);
+        assert_eq!(audit.count_for_freeze(), 0);
     }
 }

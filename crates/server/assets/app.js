@@ -470,10 +470,27 @@ function terminationReason() {
   return 'time';
 }
 
+/// 已交卷回看页是否已到「收起」时刻（纯函数，便于单测/排查）。
+///
+/// 只有「已交卷 + 配置了结束时间 + 已到点」三者同时成立才收起：未交卷的到点由
+/// 下面的自动交卷分支处理；没有结束时间（endUnix=0）的场次不存在「到点」。
+function reviewExpired(isSubmitted, nowUnix, endUnixValue) {
+  return !!(isSubmitted && endUnixValue && nowUnix >= endUnixValue);
+}
+
 function updateClock() {
   const tick = () => {
     const remaining = endUnix ? endUnix - serverNow() : 0;
     $('clock').textContent = endUnix ? '剩余 ' + fmt(remaining) : '';
+    // 已交卷但允许回看（review=free）：到点必须收起卷面，不能停在只读回看页上继续看题。
+    // 服务端结束后会吊销会话，留在回看页既不符合「考后不再看题」，15 s 轮询还会反复
+    // 提示「登录已失效」。终态复用 showDone 的到点分支（标题「考试已结束」）。
+    if (reviewExpired(submitted, serverNow(), endUnix)) {
+      // 终态页不该还挂着「登录已失效/与服务器断开」横幅：收回看时顺手清掉。
+      setNet('');
+      showDone(me, 'time');
+      return;
+    }
     if (endUnix && remaining <= 0 && !submitted && Date.now() >= autoSubmitAt) {
       autoSubmitAt = Date.now() + autoSubmitDelay;
       autoSubmitDelay = Math.min(autoSubmitDelay * 2, 20000);
@@ -733,6 +750,9 @@ function showSwitchCount(n) {
   if (!el) return;
   // 客观陈述，不吓人：只在真的切过之后才显示。
   el.textContent = n > 0 ? `离开页面 ${n} 次` : '';
+  // 术语对齐：网页顶栏叫「离开页面」，桌面端叫「切屏」，是同一个计数；悬停给出
+  // 结论口径（只用于考务核对、不自动判罚），也便于学生/监考对上说法。
+  el.title = '切屏次数（离开页面次数）：仅用于考务核对，不自动判罚。';
 }
 function reportPageEvent(kind) {
   if (!me || submitted) return;

@@ -305,6 +305,14 @@ struct State {
     /// 语义：**重登 / 换设备不清零，服务进程重启清零**（纯内存表）。
     /// key 带 `session_id`：同一学生不同场次不串数据（监考看的是「本场累计」）。
     switch_totals: HashMap<(u64, u32), (u32, u64)>,
+    /// 「封存中」标记：`(学号, 场次)` → 锁外密封正在进行。
+    ///
+    /// 交卷/自动收卷的第一段会先置 `submitted=true` 抢锁，然后**在锁外**做加密与
+    /// 写盘（几十毫秒）。如果学生恰好在这段时间重登，`load_state` 可能读到旧的
+    /// `submitted=false` 状态文件，新 `Student` 就回到可作答状态——而答题卡其实
+    /// 已经/正在封存。登录时用这个标记把新会话强制标成已交卷，第三段再回填
+    /// `exported` / `submitted_at`。
+    pending_seal: HashSet<(u64, u32)>,
 }
 
 struct Student {
@@ -1665,6 +1673,18 @@ fn login(app: &App, req: &Request) -> Response {
                 student.submitted_at = restored.submitted_at;
             }
             let mut state = app.lock_state();
+            // 锁外密封窗口（#4 竞态）：交卷/自动收卷的第一段已经把内存里的 `submitted`
+            // 置位，但真正写状态文件是在锁外的 `seal_and_export` 里。如果学生恰好在这
+            // 个窗口重登，`load_state` 读到的还是旧的 `submitted=false`——必须用内存
+            // 里的「封存中」标记纠正，否则新 `Student` 会回到可作答状态，而答题卡已经
+            // 封存。`exported` / `submitted_at` 由交卷第三段回填（若密封失败，第三段
+            // 会把 submitted 再撤回 false）。
+            if state
+                .pending_seal
+                .contains(&(student_id, student.session_id))
+            {
+                student.submitted = true;
+            }
             // **权威**的封禁检查：上面那次是为了「不消耗限速额度」的快速失败，但它与这里
             // 之间隔着限速与 KDF（几十毫秒）。监考恰好在这个窗口点「终止」的话，那次检查
             // 会放一个已被终止的学生进来——所以必须在这段锁里再查一次（同一段锁里写 token，
@@ -2165,9 +2185,23 @@ fn submit(app: &App, req: &Request) -> Response {
     );
 
     // 第三段（持锁）：回填结果。
+    //
+    // 锁外密封期间学生可能重登（浏览器刷新、Wi-Fi 重连、换设备）：登录会顶掉旧
+    // token、新建一个 `Student`，这里再按旧 token 找就找不到了。**必须**按
+    // `(student_id, session_id)` 找回新会话并回填 submitted/exported/submitted_at，
+    // 否则新会话停留在「未交卷」——学生能继续改答案，而卡已经封存。
     let mut state = app.lock_state();
-    let Some(st) = state.students.get_mut(&snapshot.token) else {
-        // 锁外被重新登录顶掉：卡已经写出、事件也记了，无需回填。
+    let seal_key = (snapshot.student_id, snapshot.session_id);
+    state.pending_seal.remove(&seal_key);
+    let Some(replaced) = backfill_sealed_student(
+        &mut state,
+        &snapshot.token,
+        snapshot.student_id,
+        snapshot.session_id,
+        &result,
+        now,
+    ) else {
+        // 锁外被清理（长时间无活动）且没有新会话：卡已经写出、事件也记了，无需回填。
         return match result {
             Ok(name) => Response::json(200, json!({"ok": true, "file": name})),
             Err(e) => Response::error(500, e),
@@ -2175,16 +2209,22 @@ fn submit(app: &App, req: &Request) -> Response {
     };
     match result {
         Ok(name) => {
-            st.exported = Some(name.clone());
-            st.submitted_at = now;
-            st.last_seen = now;
-            Response::json(200, json!({"ok": true, "file": name}))
-                .with_cookie(post_submit_cookie(app, &token))
+            // 旧 token 已被重登顶掉：不能把新会话 token 发给旧客户端，回一个过期 cookie。
+            let cookie = if replaced {
+                expired_session_cookie(app)
+            } else {
+                post_submit_cookie(app, &snapshot.token)
+            };
+            Response::json(200, json!({"ok": true, "file": name})).with_cookie(cookie)
         }
         Err(e) => {
-            st.submitted = false; // 撤回抢占：让学生能再试一次
-            // 交卷失败、学生还要继续答：会话必须留着。
-            Response::error(500, e).with_cookie(session_cookie(app, &token))
+            // 交卷失败、学生还要继续答：会话必须留着（被顶掉时旧会话已失效）。
+            let cookie = if replaced {
+                expired_session_cookie(app)
+            } else {
+                session_cookie(app, &snapshot.token)
+            };
+            Response::error(500, e).with_cookie(cookie)
         }
     }
 }
@@ -2343,14 +2383,70 @@ fn claim_for_export(state: &mut State, token: &str) -> SubmitClaim {
     // 抢占：先把 submitted 置位，避免与自动收卷同时冻结（会写出两份同名校验一致的
     // .eea，事件日志也会重复）。失败时回滚，见第三段。
     student.submitted = true;
-    SubmitClaim::Snapshot(FreezeSnapshot {
+    let snapshot = FreezeSnapshot {
         token: token.to_string(),
         student_id: student.student_id,
         session_id: student.session_id,
         switches: student.switches,
         paper: student.paper.clone(),
         answers: student.answers.clone(),
-    })
+    };
+    // 标记「锁外密封进行中」：这期间重登的学生必须被强制标成已交卷（见 login）。
+    state
+        .pending_seal
+        .insert((snapshot.student_id, snapshot.session_id));
+    SubmitClaim::Snapshot(snapshot)
+}
+
+/// 把一次锁外封存的结果回填到内存（交卷第三段与自动收卷共用）。
+///
+/// 按 `(student_id, session_id)` 找回当前会话：锁外密封期间学生可能重登，
+/// 旧 token 已被顶掉。返回 `Some(replaced)` 表示找到了可回填的会话
+/// （`replaced` = 用的 token 是否不是发起封存的那个）；`None` = 当前没有任何
+/// 会话可回填（被清理且未重登）。
+///
+/// 成功时**显式**置 `submitted = true`：登录时若读到旧的 `submitted=false` 状态文件，
+/// login 只会按 `pending_seal` 临时强制，这里才是最终一致性的落点；失败时撤回抢占。
+fn backfill_sealed_student(
+    state: &mut State,
+    token: &str,
+    student_id: u64,
+    session_id: u32,
+    result: &Result<String, String>,
+    now: u64,
+) -> Option<bool> {
+    let target_token: Option<String> = match state.students.get(token) {
+        Some(st) if st.student_id == student_id && st.session_id == session_id => {
+            Some(token.to_string())
+        }
+        _ => state
+            .tokens_by_student
+            .get(&student_id)
+            .cloned()
+            .filter(|candidate| {
+                state
+                    .students
+                    .get(candidate)
+                    .is_some_and(|st| st.session_id == session_id)
+            }),
+    };
+    let replaced = target_token
+        .as_deref()
+        .is_some_and(|candidate| candidate != token);
+    let student = target_token.and_then(|candidate| state.students.get_mut(&candidate))?;
+    match result {
+        Ok(name) => {
+            student.submitted = true;
+            student.exported = Some(name.clone());
+            student.submitted_at = now;
+            student.last_seen = now;
+        }
+        Err(_) => {
+            // 撤回抢占：让学生能再试一次（否则他会一直显示已交卷却没有答题卡）。
+            student.submitted = false;
+        }
+    }
+    Some(replaced)
 }
 
 /// 把「状态说已交卷、但卡坏了」的学生退回可交卷状态。返回是否真的退回了。
@@ -2747,6 +2843,10 @@ fn sweep_tick(app: &App) {
             if let Some(st) = state.students.get_mut(&snap.token) {
                 st.submitted = true;
             }
+            // 封存中：与交卷接口同一套语义，重登时 login 据此强制 submitted=true。
+            state
+                .pending_seal
+                .insert((snap.student_id, snap.session_id));
         }
 
         // 待冻结的学生不能当「无活动」清掉：清掉就没人回填 `exported` 了，
@@ -2775,15 +2875,25 @@ fn sweep_tick(app: &App) {
             now,
         );
         let mut state = app.lock_state();
-        let Some(st) = state.students.get_mut(&snap.token) else {
-            // 锁外被清理或被重新登录顶掉：答题卡与事件已经落盘，不必再回填内存。
+        state
+            .pending_seal
+            .remove(&(snap.student_id, snap.session_id));
+        // 锁外被清理或被重新登录顶掉：按 (学号, 场次) 找回新会话回填；
+        // 找不到就跳过（答题卡与事件已经落盘，不必再回填内存）。
+        if backfill_sealed_student(
+            &mut state,
+            &snap.token,
+            snap.student_id,
+            snap.session_id,
+            &result,
+            now,
+        )
+        .is_none()
+        {
             continue;
-        };
+        }
         match result {
-            Ok(name) => {
-                st.exported = Some(name);
-                st.submitted_at = now;
-                st.last_seen = now;
+            Ok(_) => {
                 let mut retry = app
                     .finalize_retry
                     .lock()
@@ -2791,8 +2901,7 @@ fn sweep_tick(app: &App) {
                 retry.remove(&snap.student_id);
             }
             Err(e) => {
-                // 撤回抢占，让下一轮重试；否则这个学生会一直显示「已交卷」却没有答题卡。
-                st.submitted = false;
+                // 抢占已由 backfill 撤回（submitted=false），下一轮 sweep 会重试。
                 let mut retry = app
                     .finalize_retry
                     .lock()

@@ -1452,6 +1452,201 @@ fn relogin_after_submit_restores_answers() {
 }
 
 // ---------------------------------------------------------------------------
+// 6.5 密封窗口竞态（#4）：交卷/自动收卷锁外密封期间重登
+// ---------------------------------------------------------------------------
+
+/// 锁外密封期间重登（**真实并发**）：旧 token 被顶掉后，新会话必须仍是「已交卷」，
+/// 且交卷第三段按 `(学号, 场次)` 回填 `exported` / `submitted_at`。
+///
+/// 为什么必须盖住：旧实现在第三段只按旧 token 找 `Student`，找不到就提前返回；
+/// 而登录读到的是密封前写下的旧状态文件（`submitted=false`）。结果是内存里
+/// 「未交卷」、磁盘上答题卡已封存——学生刷新一下就能继续改答案并二次交卷。
+#[test]
+fn concurrent_relogin_during_seal_keeps_submitted_state() {
+    use std::sync::Barrier;
+
+    let mut f = Fixture::new("seal-relogin");
+    let old_token = f.login_ok(STUDENT);
+    assert_status(&f.save(&old_token, "q-single", "B"), 200, "保存应成功");
+    // 两笔切屏：封存后计数必须冻结（与卡里的 focus_lost 一致，不能继续涨）。
+    assert_status(&f.web_event(&old_token, "blur"), 200, "切屏 1");
+    f.pass_switch_throttle(&old_token);
+    assert_status(&f.web_event(&old_token, "hidden"), 200, "切屏 2");
+    assert_eq!(f.switches_of(&old_token), 2, "封存前应有 2 次切屏");
+    // 允许回看：这样「cookie 是否被换成过期」才是可断言的差异（正常路径会给会话 cookie）。
+    f.set_review(common::model::StudentReviewPolicy::Free);
+
+    let app_submit = Arc::clone(&f.app);
+    let app_login = Arc::clone(&f.app);
+    let submit_token = old_token.clone();
+
+    // 密封开始/登录完成两个屏障：让「密封进行中」与「重登」真正重叠，且时序确定。
+    let seal_started = Arc::new(Barrier::new(2));
+    let login_done = Arc::new(Barrier::new(2));
+    let _hook = HookGuard;
+    {
+        let started = Arc::clone(&seal_started);
+        let done = Arc::clone(&login_done);
+        seal_hook::set(Some(Arc::new(move |is_started: bool| {
+            if is_started {
+                // 这里在锁外密封阶段（不持 state 锁），允许另一个线程重登。
+                started.wait();
+                done.wait();
+            }
+        })));
+    }
+
+    let submit_thread = std::thread::spawn(move || {
+        route(
+            &app_submit,
+            &post_json("/api/submit", json!({}), peer(1))
+                .csrf()
+                .token(&submit_token),
+        )
+    });
+
+    // 等密封真的开始，再重登——这正是旧实现的竞态窗口。
+    seal_started.wait();
+    let login_resp = route(
+        &app_login,
+        &post_json("/api/login", json!({"student_id": STUDENT}), peer(2)).csrf(),
+    );
+    assert_status(&login_resp, 200, "密封期间重登必须成功");
+    let new_token = token_from_cookie(&login_resp);
+    assert_ne!(new_token, old_token, "重登必须换新 token");
+
+    // 此刻密封还没完成（submit 线程被屏障挡着）：新会话必须已经是「已交卷」。
+    // 这证明 login 真的用 pending_seal 纠正了旧状态文件里的 submitted=false。
+    let paper = f.paper_json(&new_token);
+    assert_eq!(
+        paper["submitted"],
+        json!(true),
+        "密封进行中重登，新会话必须立即按已交卷处理（否则学生能继续作答）"
+    );
+
+    login_done.wait();
+    let submit_resp = submit_thread.join().expect("交卷线程不应 panic");
+    assert_status(&submit_resp, 200, "交卷应成功");
+    // 旧 token 被顶掉后，交卷响应不能再把新会话 cookie 发给旧客户端。
+    assert!(
+        set_cookie(&submit_resp).contains("Max-Age=0"),
+        "被重登顶掉后，交卷响应必须过期旧 cookie：{}",
+        set_cookie(&submit_resp)
+    );
+
+    {
+        let state = app_login.lock_state();
+        let st = state
+            .students
+            .get(&new_token)
+            .expect("重登后的 Student 应仍在内存");
+        assert!(st.submitted, "密封完成后新会话必须已交卷");
+        assert!(st.exported.is_some(), "交卷第三段必须回填 exported");
+        assert!(st.submitted_at > 0, "交卷第三段必须回填 submitted_at");
+        assert!(state.pending_seal.is_empty(), "封存标记必须清掉");
+    }
+
+    // 新会话不能再改答案；重复交卷幂等，且只能有一份答题卡。
+    let qid = f.qids(&new_token)[0].clone();
+    assert_status(&f.save(&new_token, &qid, "C"), 409, "已交卷不能再改");
+    let again = f.submit(&new_token);
+    assert_status(&again, 200, "重复交卷应幂等");
+    assert_eq!(json_body(&again)["already"], json!(true));
+    assert_eq!(f.eea_files().len(), 1, "只能有一份答题卡");
+
+    // /api/time 也必须报告已交卷（前端据此切到「已交卷」页）。
+    let time = f.route(&get_csrf("/api/time", peer(2)).token(&new_token));
+    assert_status(&time, 200, "重登后取时应成功");
+    assert_eq!(
+        json_body(&time)["submitted"],
+        json!(true),
+        "/api/time 必须报告已交卷（否则页面停留在可作答状态）"
+    );
+
+    // 封存后切屏计数必须冻结在封存那一刻（不能因为重登/继续上报而涨）。
+    f.pass_switch_throttle(&new_token);
+    let frozen = f.web_event(&new_token, "blur");
+    assert_status(&frozen, 200, "封存后上报仍应返回 200");
+    assert_eq!(
+        json_body(&frozen)["switches"],
+        json!(2),
+        "封存后切屏计数必须冻结在 2（与卡里的 focus_lost 一致）"
+    );
+
+    // 磁盘状态文件也必须是 submitted=true：重启后不能回到可作答状态。
+    let disk = f
+        .app
+        .load_state(STUDENT, SESSION_ID)
+        .expect("状态文件应存在");
+    assert!(disk.submitted, "磁盘状态必须是已交卷");
+    assert!(disk.exported.is_some(), "磁盘状态必须带导出文件名");
+}
+
+/// `now == end` 的自动收卷集成用例：边界那一秒必须真的冻结（不是只有纯函数断言）。
+///
+/// 不 sleep：直接把窗口改成 `end = 当前秒`，`sweep_tick` 内部 `now >= end` 必成立；
+/// 与客户端 `[start, end)` 同口径。
+#[test]
+fn sweep_freezes_when_now_equals_window_end() {
+    let mut f = Fixture::new("freeze-at-end");
+    let token = f.login_ok(STUDENT);
+    let qid = f.qids(&token)[0].clone();
+    assert_status(&f.save(&token, &qid, "B"), 200, "保存应成功");
+
+    let now = f.app.now();
+    // 窗口 [now-600, now)：此刻 now == end，按半开区间必须算「已结束」。
+    f.set_window(now.saturating_sub(600), now);
+    sweep_tick(&f.app);
+
+    let files = f.eea_files();
+    assert_eq!(
+        files.len(),
+        1,
+        "now == end 必须触发自动收卷，实际 {files:?}"
+    );
+    let state = f.app.state.lock().unwrap();
+    let st = state.students.get(&token).expect("学生应仍在内存");
+    assert!(st.submitted, "收卷后必须标记已交卷");
+    assert!(st.exported.is_some(), "收卷后必须回填导出文件名");
+    assert!(state.pending_seal.is_empty(), "封存标记必须清掉");
+}
+
+/// 到点补交回归：交卷**不受场次时间窗限制**（自动收卷失败时的补救手段），
+/// 到点后提交仍必须把已保存的答案封存进答题卡，且只写一份。
+#[test]
+fn late_submit_after_window_end_is_still_sealed() {
+    let mut f = Fixture::new("late-submit");
+    let token = f.login_ok(STUDENT);
+    // 用单选 q-single：答案不会被 normalize 成 JSON 数组，断言更直观。
+    let qid = f
+        .qids(&token)
+        .into_iter()
+        .find(|qid| qid == "q-single")
+        .expect("测试卷里应有 q-single");
+    assert_status(&f.save(&token, &qid, "B"), 200, "保存应成功");
+    f.expire_session();
+
+    let resp = f.submit(&token);
+    assert_status(&resp, 200, "到点后补交必须成功（交卷不受时间窗限制）");
+    let files = f.eea_files();
+    assert_eq!(files.len(), 1, "补交应写出 1 份答题卡");
+    let bytes = std::fs::read(&files[0]).expect("读答题卡");
+    let sheet = common::answer_sheet::open(&f.app.k_manifest, &bytes).expect("补交的卡必须可解密");
+    assert!(sheet.submitted, "补交的卡必须是已冻结状态");
+    let idx = sheet.index_of(&qid).expect("卡里应有 q-single");
+    assert_eq!(
+        sheet.answers[idx].as_deref(),
+        Some("B"),
+        "补交必须带上到点前保存的答案：qid={qid} answers={:?}",
+        sheet.answers
+    );
+
+    // 之后 sweep 不得重复收卷/写出第二份。
+    sweep_tick(&f.app);
+    assert_eq!(f.eea_files().len(), 1, "已交卷后 sweep 不得重复收卷");
+}
+
+// ---------------------------------------------------------------------------
 // 7. 读接口与首页
 // ---------------------------------------------------------------------------
 

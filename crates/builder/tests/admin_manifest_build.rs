@@ -236,3 +236,112 @@ fn verify_answer_sheet_shows_focus_lost_in_text_output() {
         "focus_lost=0 时不应显示切屏行，实际：{text}"
     );
 }
+
+/// 跑真实 `exam-builder verify-answer-sheet --json`。
+///
+/// `clear_master_env` 用来构造「没给 --master-file 且环境变量也没有」的缺 master 场景。
+fn run_verify_answer_sheet_json(
+    file: &Path,
+    pkg: &Path,
+    master_file: Option<&Path>,
+    clear_master_env: bool,
+) -> std::process::Output {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_exam-builder"));
+    cmd.args([
+        "verify-answer-sheet",
+        file.to_str().expect("路径应为 UTF-8"),
+        "--package",
+        pkg.to_str().expect("路径应为 UTF-8"),
+        "--json",
+    ]);
+    if let Some(master_file) = master_file {
+        cmd.args([
+            "--master-file",
+            master_file.to_str().expect("路径应为 UTF-8"),
+        ]);
+    }
+    if clear_master_env {
+        cmd.env_remove("EXAM_MASTER");
+    }
+    cmd.output().expect("应能启动 exam-builder")
+}
+
+/// `--json` 输出：`sheet.focus_lost` 在 3 时必须存在、在 0 时必须省略，
+/// 且 stdout 是**可解析的 JSON**（管理端脚本按 stdout 解析）。
+#[test]
+fn verify_answer_sheet_json_reports_focus_lost_and_omits_zero() {
+    let (pkg, k_manifest) = build_package("focus-json", true);
+    let dir = pkg.parent().expect("包路径应有父目录").to_path_buf();
+    let master_file = dir.join("master.txt");
+    std::fs::write(&master_file, "11".repeat(32)).expect("写密钥文件");
+
+    for (focus_lost, expect_present) in [(3u32, true), (0u32, false)] {
+        let sheet_path = dir.join(format!("answers-2021001-1-focus{focus_lost}.eea"));
+        std::fs::write(
+            &sheet_path,
+            sealed_sheet_with_focus_lost(&pkg, &k_manifest, focus_lost),
+        )
+        .expect("写答题卡");
+        let output = run_verify_answer_sheet_json(&sheet_path, &pkg, Some(&master_file), true);
+        assert!(
+            output.status.success(),
+            "带切屏次数={focus_lost} 的卡应校验通过：stdout={} stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let value: serde_json::Value = serde_json::from_str(stdout.trim())
+            .unwrap_or_else(|e| panic!("stdout 必须是合法 JSON：{e}，实际：{stdout}"));
+        assert_eq!(value["ok"], serde_json::json!(true), "{value}");
+        assert_eq!(value["binding"], serde_json::json!(true), "{value}");
+        let sheet = value["sheet"].as_object().expect("sheet 应为对象");
+        if expect_present {
+            assert_eq!(
+                sheet.get("focus_lost"),
+                Some(&serde_json::json!(3)),
+                "focus_lost=3 时 JSON 必须带该字段：{value}"
+            );
+        } else {
+            assert!(
+                !sheet.contains_key("focus_lost"),
+                "focus_lost=0 时 JSON 必须省略该字段：{value}"
+            );
+        }
+    }
+}
+
+/// 缺 master 的 `--json` 用法：退出码必须是 5，且 stdout 仍有 JSON
+/// （不能是一条都没有的「静默失败」，管理端会把它当成解析错误）。
+#[test]
+fn verify_answer_sheet_json_missing_master_exits_5_with_json() {
+    let (pkg, k_manifest) = build_package("json-no-master", true);
+    let dir = pkg.parent().expect("包路径应有父目录").to_path_buf();
+    let sheet_path = dir.join("answers-2021001-1-nomaster.eea");
+    std::fs::write(
+        &sheet_path,
+        sealed_sheet_with_focus_lost(&pkg, &k_manifest, 0),
+    )
+    .expect("写答题卡");
+
+    // 既不给 --master-file，也清掉 EXAM_MASTER：真正的「缺 master」。
+    let output = run_verify_answer_sheet_json(&sheet_path, &pkg, None, true);
+    assert_eq!(
+        output.status.code(),
+        Some(5),
+        "缺 master 的退出码必须是 5：stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let value: serde_json::Value = serde_json::from_str(stdout.trim())
+        .unwrap_or_else(|e| panic!("缺 master 时 stdout 仍必须是 JSON：{e}，实际：{stdout}"));
+    assert_eq!(value["ok"], serde_json::json!(false), "{value}");
+    assert_eq!(value["sheet"], serde_json::Value::Null, "{value}");
+    assert!(
+        value["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("主密钥"),
+        "JSON message 必须说清缺 master：{value}"
+    );
+}
