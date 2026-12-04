@@ -5,6 +5,18 @@ on:
   push:
     branches: [main]
 
+# 最小权限：CI 只读仓库内容（只有 release.yml 需要 contents: write）。
+# 以前不声明时，触发来源不同会继承仓库默认权限，属于不必要的授权面。
+# pull-requests: read 供 PR 事件里的扫描类 action（gitleaks）读取 PR 元数据。
+permissions:
+  contents: read
+  pull-requests: read
+
+# 同一分支/PR 的连续推送取消旧运行，避免重复占用 runner（P3-11 供应链加固）。
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 # 保留 Linux / Windows 回归；AppImage 单独构建并验收真实产物。
 jobs:
   rust:
@@ -169,9 +181,13 @@ jobs:
   # 管理端打包：PyInstaller 的坑（漏 --add-data、漏依赖）只有真打一次才暴露，
   # 而 release 只在打 tag 时才构建——历史上因此发生过"exe 一启动就崩"。
   # 这里在每次 PR/push 就按发布的方式打一遍，并跑 --selftest / --version。
+  #
+  # I-P2-2：教师 ZIP（make-release-zip.sh）过去只在 release 阶段生成，
+  # 改文档/题库/模板/压缩分支时 PR 可能全绿、打 tag 才红。这里把 ZIP 生成与
+  # 结构断言也放进 CI（产物不上传，只做回归）。
   admin-package:
     # 没有超时会一直占着 runner 到默认 6 小时上限，把队列堵死。
-    timeout-minutes: 40
+    timeout-minutes: 45
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -186,41 +202,95 @@ jobs:
       - name: Rust 测试（Windows，含只在该平台编译的用例）
         run: cargo test --workspace
       - name: 安装管理端依赖（GUI + 打包）
-        run: cd admin && uv sync --extra gui --extra build
+        run: cd admin && uv sync --locked --extra gui --extra build
       - name: 打包并自检
         run: cd admin && uv run python buildtools/build_exe.py
-      # Windows 上跑一遍测试。
-      #
-      # 为什么必须在这个 job 里跑：v0.3.1 的收卷页用了 subprocess.run(text=True)
-      # 没指定 encoding，中文 Windows 上按 GBK 解 UTF-8 输出，异常在读取线程里
-      # 被吞掉，界面只显示"无输出"。ubuntu 的 python/e2e job 永远绿——只有
-      # Windows locale 能暴露这类问题。
-      - name: 测试（Windows locale）
-        working-directory: admin
-        # 只看测试结果，不看进程退出码。
-        #
-        # 为什么：PySide6 在 Windows 上解释器退出阶段会崩（本机 offscreen 退出码 127、
-        # CI 上原生平台退出码 1），但用例本身全部通过。用 junitxml 判定"有没有失败"，
-        # 顺带断言用例数没有因为中途崩溃而变少——这比 `|| true` 安全。
+      # I-P2-2：与 Release 完全同一个脚本生成教师 ZIP，并做包内自检
+      # （stub 密钥状态 / 三个 exe 版本 / 文档死链与冲突标记 / ZIP 结构）。
+      - name: 生成教师发布 ZIP（与 Release 同一脚本，含自检）
+        shell: bash
+        env:
+          PYTHONIOENCODING: utf-8
+        run: bash scripts/make-release-zip.sh "$(tr -d '[:space:]' < VERSION)"
+      - name: 断言教师 ZIP 结构与 exe（Windows）
+        shell: bash
+        env:
+          PYTHONIOENCODING: utf-8
+        run: |
+          set -euo pipefail
+          VERSION_NUM="$(tr -d '[:space:]' < VERSION)"
+          ZIP="$(ls -t dist/ExamAdmin-v*-windows.zip 2>/dev/null | head -1 || true)"
+          if [ -z "$ZIP" ] || [ ! -f "$ZIP" ]; then
+            echo "✗ 未生成教师 ZIP（dist/ExamAdmin-v*-windows.zip 不存在）"
+            exit 1
+          fi
+          rm -rf target/zip-check && mkdir -p target/zip-check
+          python - "$ZIP" "target/zip-check" <<'PY'
+          import sys
+          import zipfile
+          from pathlib import Path
+
+          zip_path, extract_dir = Path(sys.argv[1]), Path(sys.argv[2])
+          with zipfile.ZipFile(zip_path) as zf:
+              names = set(zf.namelist())
+              roots = {name.split("/", 1)[0] for name in names}
+              if len(roots) != 1:
+                  print(f"✗ ZIP 顶层不是单一目录：{sorted(roots)}")
+                  raise SystemExit(1)
+              root = roots.pop()
+              required = [
+                  f"{root}/开始这里.md",
+                  f"{root}/使用说明.md",
+                  f"{root}/风险接受记录.md",
+                  f"{root}/ExamAdmin/ExamAdmin.exe",
+                  f"{root}/ExamAdmin/stub-template.exe",
+                  f"{root}/ExamAdmin/exam-builder.exe",
+                  f"{root}/ExamAdmin/exam-server.exe",
+                  f"{root}/示例题库/数学.json",
+              ]
+              missing = [name for name in required if name not in names]
+              if missing:
+                  print(f"✗ ZIP 缺少必需条目：{missing}")
+                  raise SystemExit(1)
+              docs = [n for n in names if n.startswith(f"{root}/docs/") and n.endswith(".md")]
+              licenses = [
+                  n
+                  for n in names
+                  if n.startswith(f"{root}/ExamAdmin/licenses/") and n.endswith(".txt")
+              ]
+              if len(docs) < 10:
+                  print(f"✗ ZIP 内 docs 只有 {len(docs)} 份")
+                  raise SystemExit(1)
+              if len(licenses) < 10:
+                  print(f"✗ ZIP 内许可证只有 {len(licenses)} 份")
+                  raise SystemExit(1)
+              stub = f"{root}/ExamAdmin/stub-template.exe"
+              (extract_dir / "stub-template.exe").write_bytes(zf.read(stub))
+              if b"EXAMKEY:EMBEDDED" in zf.read(stub):
+                  print("✗ 发布 ZIP 的学生端模板内嵌了 K_manifest（EXAMKEY:EMBEDDED）")
+                  raise SystemExit(1)
+              print(f"✓ ZIP 结构：{len(names)} 条目 / docs {len(docs)} / licenses {len(licenses)}")
+          PY
+          OUT="$(./target/zip-check/stub-template.exe --version 2>&1)"
+          case "$OUT" in
+            *"$VERSION_NUM"*) echo "  ✓ 模板版本：$OUT" ;;
+            *) echo "✗ 模板版本「$OUT」不是 $VERSION_NUM"; exit 1 ;;
+          esac
+      # P2-4：数量/跳过数基线与退出码判定都收进 run-admin-tests.sh（单一来源），
+      # 依赖回退导致 UI 用例整批 skip 时会红，而不是全绿。
+      - name: 测试（Windows locale，JUnit 数量基线）
         shell: bash
         env:
           # runner 的控制台是 cp1252，打印中文会 UnicodeEncodeError（这次就踩了）
           PYTHONIOENCODING: utf-8
-        run: |
-          uv run pytest -q --junitxml=pytest-win.xml || echo "pytest 退出码=$?（已知的 Qt 收尾崩溃，以 XML 为准）"
-          uv run python - <<'PY'
-          import sys, xml.etree.ElementTree as ET
-          root = ET.parse("pytest-win.xml").getroot()
-          cases = list(root.iter("testcase"))
-          bad = [c for c in cases if c.find("failure") is not None or c.find("error") is not None]
-          print(f"cases={len(cases)} failures={len(bad)}")
-          for c in bad[:10]:
-              print("  FAIL", c.get("name"))
-          if not cases or bad:
-              sys.exit(1)
-          PY
+        run: bash scripts/run-admin-tests.sh
 
   # 端到端：真的打一个包再用学生端解开，防止"单元测试全绿但装不起来"。
+  #
+  # P3-10 环境依赖：第 2 步（名单内解锁）与 verify-embed 会走真实的客户端时间门禁，
+  # 需要访问 3 个公网 HTTPS 时间源（README「时间门禁」）。GitHub runner 可以访问，
+  # 但网络/DNS 抖动会表现为"名单内学生未能解锁"；失败信息会区分时间源问题，
+  # 不要把它误判成产品缺陷，也不要为此在 release 构建里加旁路开关（AGENTS §5）。
   e2e:
     # 没有超时会一直占着 runner 到默认 6 小时上限，把队列堵死。
     timeout-minutes: 20
@@ -266,6 +336,33 @@ jobs:
 
           fail() { echo "✗ $1"; exit 1; }
 
+          # P3-8：负向用例不能只判退出码。release 二进制因缺库/参数解析崩溃时，
+          # 任意非零退出都会被当成"正确拒绝"。这里同时断言**退出码**与**拒绝原因关键字**，
+          # 确保是"按设计拒绝"而不是"崩了正好非 0"。
+          #   $1 描述  $2 输出关键字正则  $3 期望退出码（any = 不校验具体码）
+          expect_reject() {
+            local desc="$1" pattern="$2" want_code="$3"
+            shift 3
+            local out rc
+            set +e
+            out=$("$@" 2>&1)
+            rc=$?
+            set -e
+            if [ "$rc" -eq 0 ]; then
+              printf '%s\n' "$out" | tail -20 >&2
+              fail "$desc：命令竟然成功（期望拒绝）"
+            fi
+            if [ "$want_code" != "any" ] && [ "$rc" -ne "$want_code" ]; then
+              printf '%s\n' "$out" | tail -20 >&2
+              fail "$desc：退出码 $rc，期望 $want_code（疑似崩溃而非按设计拒绝）"
+            fi
+            if ! printf '%s\n' "$out" | grep -Eq "$pattern"; then
+              printf '%s\n' "$out" | tail -20 >&2
+              fail "$desc：拒绝信息里没有预期关键字 /$pattern/（可能不是按设计拒绝）"
+            fi
+            echo "  ✓ $desc（exit=$rc，命中 /$pattern/）"
+          }
+
           echo "--- 1) 学号不得出现在包里 ---"
           if grep -aq "2021001" ./StudentClient; then fail "包中出现学号明文"; fi
           echo "  ✓ 无学号明文"
@@ -273,35 +370,36 @@ jobs:
           echo "--- 2) 名单内 + 时间窗内 → 应解锁 ---"
           EXAM_MASTER="$MASTER" ./StudentClient --student 2021001 --package ./StudentClient \
             | tee /tmp/ok.txt
-          grep -q "解锁成功" /tmp/ok.txt || fail "名单内学生未能解锁"
+          if ! grep -q "解锁成功" /tmp/ok.txt; then
+            # P3-10：区分"时间源/网络不可达"与产品缺陷，避免误判。
+            if grep -Eq "时间源|网络时间|取时" /tmp/ok.txt; then
+              echo "  提示：失败发生在时间门禁——本节需要访问 3 个公网 HTTPS 时间源，"
+              echo "        先确认 runner 网络/DNS 是否能到达这些时间源（不是产品缺陷）。"
+              grep -E "时间源|网络时间|取时|Error" /tmp/ok.txt | tail -5 >&2 || true
+            fi
+            fail "名单内学生未能解锁"
+          fi
           echo "  ✓ 解锁成功"
 
           echo "--- 3) 名单外 → 应拒绝 ---"
-          if EXAM_MASTER="$MASTER" ./StudentClient --student 9999999 --package ./StudentClient; then
-            fail "名单外学生竟然解锁成功"
-          fi
-          echo "  ✓ 正确拒绝"
+          expect_reject "名单外学生被拒绝" "名单中|不在.*场次" 1 \
+            env EXAM_MASTER="$MASTER" ./StudentClient --student 9999999 --package ./StudentClient
 
           echo "--- 4) 【P0-A 回归】--session 指定未来场次 → 必须拒绝 ---"
-          if EXAM_MASTER="$MASTER" ./StudentClient --student 2021001 --session 2 \
-               --package ./StudentClient; then
-            fail "显式指定场次绕过了时间门禁"
-          fi
-          echo "  ✓ 门禁未被 --session 绕过"
+          expect_reject "显式指定场次被时间门禁拒绝" "时间窗" 1 \
+            env EXAM_MASTER="$MASTER" ./StudentClient --student 2021001 --session 2 \
+              --package ./StudentClient
 
           echo "--- 5) 【P0-A 回归】--skip-timegate 在 release 中不存在 ---"
-          if EXAM_MASTER="$MASTER" ./StudentClient --student 2021001 --skip-timegate \
-               --package ./StudentClient 2>/dev/null; then
-            fail "release 构建仍接受 --skip-timegate"
-          fi
-          echo "  ✓ release 无跳过门禁的后门"
+          # clap 的"未知参数"固定退出码 2：既证明参数不存在，也排除"二进制崩溃"。
+          expect_reject "release 无跳过门禁的后门" "unexpected argument" 2 \
+            env EXAM_MASTER="$MASTER" ./StudentClient --student 2021001 --skip-timegate \
+              --package ./StudentClient
 
           echo "--- 6) 错误主密钥 → 应拒绝 ---"
           WRONG=$(printf 'ab%.0s' $(seq 1 32))
-          if EXAM_MASTER="$WRONG" ./StudentClient --student 2021001 --package ./StudentClient; then
-            fail "错误主密钥竟然能解锁"
-          fi
-          echo "  ✓ 错误密钥被拒绝"
+          expect_reject "错误主密钥被拒绝" "包内嵌的 K_manifest|K_manifest 不匹配|解析 header" 1 \
+            env EXAM_MASTER="$WRONG" ./StudentClient --student 2021001 --package ./StudentClient
 
           echo "--- 7) 确定性：两次运行指纹一致 ---"
           F1=$(EXAM_MASTER="$MASTER" ./StudentClient --student 2021001 --package ./StudentClient | grep 指纹)
@@ -339,6 +437,20 @@ jobs:
       # 与 admin/uv.lock 的 ruff 版本保持一致，避免"本地绿、CI 红"。
       - name: 安装 ruff
         run: pip install ruff==0.17.1
+      # P3-11：12 个发布/冒烟脚本过去没有任何静态门禁，语法错误只能运行到才暴露。
+      - name: shell 语法检查（bash -n）
+        run: |
+          set -euo pipefail
+          bad=0
+          for f in scripts/*.sh; do
+            if ! bash -n "$f"; then echo "✗ $f 语法错误"; bad=1; fi
+          done
+          [ "$bad" -eq 0 ]
+          echo "✓ $(ls scripts/*.sh | wc -l) 个 shell 脚本语法通过"
+      # S-P2-4 / C-P2-4：敏感输出名忽略规则与未解决的合并冲突标记。
+      # v1.13.3 的发布 ZIP 曾带着 `<<<<<<<` 发给教师，没有任何门禁拦得住。
+      - name: 发布卫生（.gitignore 红线 / 冲突标记）
+        run: bash scripts/check-release-hygiene.sh
       # 题库相关的两套脚本都是仓库资产：.agents/skills（流程）与 tools/bank_qc（口径执行）。
       - name: lint tools/bank_qc
         run: ruff check tools/bank_qc

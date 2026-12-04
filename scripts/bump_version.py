@@ -51,6 +51,19 @@ from pathlib import Path
 #: 需要同步版本的 workspace crate（Cargo.lock 里的 package 名）。
 WORKSPACE_CRATES = ("builder", "client", "common", "server")
 
+#: 5 个「版本文件」：整份/字段就是版本号本身。其余带标记位的文件算「标记文件」。
+#: 用途只是给 `--check` 输出一个有意义的分解（17 个文件 = 5 个版本文件 + 12 个
+#: 标记文件 / 16 处标记位），实际改动范围仍由 plan() 决定，不靠这份常量。
+VERSION_FILE_RELS = frozenset(
+    {
+        "VERSION",
+        "Cargo.toml",
+        "admin/pyproject.toml",
+        "admin/uv.lock",
+        "Cargo.lock",
+    }
+)
+
 #: 架构文档里两条基线数字的写法（版本跟着发版走，计数不归本脚本管）。
 ARCH_TEST_LINE = re.compile(r"(# v)(\d+\.\d+\.\d+)(：\d+ 个 #\[test\])")
 ARCH_CASES_LINE = re.compile(r"(# v)(\d+\.\d+\.\d+)(：\d+ 用例)")
@@ -84,6 +97,8 @@ class MarkerDoc:
         self.problems = problems
         self.original = ""
         self.text = ""
+        #: 本文件里被认作「版本标记位」的处数（用于打印 17 文件 / 16 标记位口径）。
+        self.markers = 0
         if not self.path.is_file():
             problems.append(f"缺少文件：{rel}")
             return
@@ -100,6 +115,7 @@ class MarkerDoc:
         new, n = re.subn(pattern, lambda m: m.group(1) + version + m.group(3), self.text)
         if n != expected:
             self.problems.append(f"{self.rel}：{label} 期望 {expected} 处，实际 {n} 处")
+        self.markers += expected
         self.text = new
 
     def section_version(self, header: str, version: str, label: str) -> None:
@@ -116,6 +132,7 @@ class MarkerDoc:
             self.problems.append(f"{self.rel}：{label} 里找不到 version 字段")
             return
         self.text = self.text[: match.start(2)] + version + self.text[match.end(2) :]
+        self.markers += 1
 
     def changed(self) -> bool:
         """内容是否与磁盘上的不同（`bump` 与 `--check` 共用同一判定）。"""
@@ -187,6 +204,8 @@ def plan(root: Path, version: str) -> tuple[list[MarkerDoc], list[str]]:
         notes.text, matched = re.subn(r"(共 )\d+( 个版本)", rf"\g<1>{count}\g<2>", notes.text)
         if matched != 1:
             problems.append(f"docs/release-notes.md：「共 N 个版本」 期望 1 处，实际 {matched} 处")
+        else:
+            notes.markers += 1
 
     # 7) 其余带「适用版本」标记的文档（历史叙述里的「vX.Y.Z 起」不在匹配范围内）
     for rel in DOC_VERSION_FILES:
@@ -203,6 +222,8 @@ def plan(root: Path, version: str) -> tuple[list[MarkerDoc], list[str]]:
             matches += n
         if matches != 1:
             problems.append(f"{rel}：「适用版本」标记期望 1 处，实际 {matches} 处")
+        else:
+            d.markers += matches
 
     return list(docs.values()), problems
 
@@ -267,7 +288,15 @@ def check(root: Path, version: str) -> int:
         _report([f"{d.rel}：{_first_diff(d.original, d.text)}" for d in stale])
         print(f"\n修法：python scripts/bump_version.py {version}")
         return 1
-    print(f"版本标记一致：{version}（{len(docs)} 个文件）")
+    # 口径分解（与 AGENTS/发布说明对齐，避免「15 个文件」这类过期数字反复漂移）：
+    # 17 个文件 = 5 个版本文件 + 12 个标记文件，共 16 处标记位。
+    marker_files = [d for d in docs if d.rel not in VERSION_FILE_RELS and not d.missing]
+    markers = sum(d.markers for d in marker_files)
+    print(
+        f"版本标记一致：{version}（{len(docs)} 个文件："
+        f"{len(VERSION_FILE_RELS)} 个版本文件 + {len(marker_files)} 个标记文件，"
+        f"共 {markers} 处标记位）"
+    )
     return 0
 
 

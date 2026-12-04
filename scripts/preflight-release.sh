@@ -1,9 +1,18 @@
 #!/usr/bin/env bash
-# 发布预检：在本地复现 release.yml 的每一步，避免只能靠打 tag 才发现问题。
+# 发布预检：把发布链路的可本地化环节变成可重复检查，避免只能靠打 tag 才发现问题。
 #
-# 背景：release 工作流曾经有三处只有「真实 CI 环境」才暴露的问题
-# （产物在 target/<triple>/release 而非 target/release、onefile 需要可写 TEMP、
-# 脚本输出编码），全部是静态审阅看不出来的。这个脚本把它们变成可重复的检查。
+# 真实范围（不要再宣传成"复现 release.yml 每一步"）：
+#   - 不跑 cargo test / cargo fmt / clippy（CI 的 rust job 与 release 的 release-gate
+#     job 负责；本脚本只做发布链路相关的定位/端到端/冒烟）；
+#   - 不跑 secret-scan、tools-scripts、Windows 管理员打包（各自有 CI job）；
+#   - 非 --full 不跑管理端 PyInstaller 打包（第 4 节计入"跳过项"，不再假装配检）；
+#   - 第 3/10/11/12 节需要访问 3 个公网 HTTPS 时间源（学生端零配置解锁必须过时间
+#     门禁），第 12 节还要求本机存在非回环网卡；环境不满足时这些节会**明确失败**，
+#     不会静默跳过。
+#
+# 跳过项单独计数并在汇总行打印（"跳过 N 项"）。正常发布环境（CI release-preflight）
+# 应做到 0 跳过；本地缺 uv/PySide6 时会显式列出跳过了什么，
+# 不会被当成"全部通过"。
 #
 # 用法：
 #   bash scripts/preflight-release.sh            # 只查 Rust 侧（快，约 1 分钟）
@@ -28,9 +37,11 @@ FULL=0
 
 PASS=0
 FAIL=0
+SKIP=0
 
 ok()   { echo "  ✓ $1"; PASS=$((PASS + 1)); }
 bad()  { echo "  ✗ $1"; FAIL=$((FAIL + 1)); }
+skip_() { echo "  ↷ $1（跳过，计入跳过项）"; SKIP=$((SKIP + 1)); }
 head_() { echo; echo "== $1 =="; }
 
 # 可执行后缀探测：两种产物布局都要看，否则在"只有 triple 目录"的
@@ -164,6 +175,19 @@ if [ "$FULL" -eq 1 ]; then
       else
         bad "exam-builder 未内嵌（教师端无法打包）"
       fi
+      # S-P2-2：发布包里的 stub 模板必须是 PLAIN（未内嵌 K_manifest）且非已打包文件。
+      # build_exe 只按 mtime 挑 target 产物；verify-embed 的中间态（带 EXAM_KEYFILE）
+      # 若残留，会把"所有包都解不开"的模板打进发布包。
+      # 优先用包内 builder 的结构级检测（check-stub，能识破"截断旧包"当模板），
+      # builder 太旧/不可用时脚本自动回退字节标记扫描。
+      STUB="$ROOT/dist/ExamAdmin/stub-template$EXE"
+      STUB_BUILDER="$ROOT/dist/ExamAdmin/_internal/exam-builder$EXE"
+      if bash "$ROOT/scripts/check-release-hygiene.sh" --stub-only \
+           --builder "$STUB_BUILDER" --stub "$STUB" >/dev/null 2>&1; then
+        ok "发布包 stub 模板为 PLAIN（未内嵌 K_manifest、未打包）"
+      else
+        bad "发布包 stub 模板状态异常（缺失/内嵌密钥/已打包）"
+      fi
     else
       bad "build_exe.py 失败：$(tail -3 "$ROOT/.preflight-build.log" | tr '\n' ' ')"
     fi
@@ -172,7 +196,7 @@ if [ "$FULL" -eq 1 ]; then
     bad "缺少 PySide6/PyInstaller，无法检查管理端打包"
   fi
 else
-  echo "  （跳过：加 --full 启用，需要 PySide6）"
+  skip_ "管理端打包（加 --full 启用，需要 PySide6/PyInstaller）"
 fi
 
 # ---------------------------------------------------------------- 5. Release 说明
@@ -223,7 +247,22 @@ rm -f "$VMARK_LOG"
 # ---------------------------------------------------------------- 8. 许可证合规
 
 head_ "8. 许可证合规（Apache-2.0 分发 + PySide6 LGPL-3.0）"
-for f in LICENSE THIRD-PARTY-NOTICES.md licenses/LGPL-3.0.txt licenses/GPL-3.0.txt licenses/ISC.txt; do
+# 清单必须与 admin/buildtools/build_exe.py::copy_legal_files 的强制清单一致：
+# 旧版这里只查 5 个文件，build_exe 却要求 12 个（含 AppImage/字体/ring 许可），
+# 结果是「预检全绿、打包缺许可证失败」。缺任何一份都发不出合规包。
+for f in \
+  LICENSE \
+  THIRD-PARTY-NOTICES.md \
+  licenses/LGPL-3.0.txt \
+  licenses/GPL-3.0.txt \
+  licenses/ISC.txt \
+  licenses/OFL-1.1-Noto.txt \
+  licenses/AppImage-runtime.txt \
+  licenses/LGPL-2.1.txt \
+  licenses/AppImage-musl.txt \
+  licenses/AppImage-squashfuse.txt \
+  licenses/AppImage-zstd.txt \
+  licenses/AppImage-zlib.txt; do
   if [ -f "$ROOT/$f" ]; then ok "存在 $f"; else bad "缺少 $f（发布包必须带上）"; fi
 done
 
@@ -242,7 +281,9 @@ if command -v uv >/dev/null 2>&1 && [ -d "$ROOT/admin" ]; then
   fi
   rm -f "$PYTEST_LOG"
 else
-  echo "  （跳过：没有 uv/admin）"
+  # 缺 uv 时 pytest 根本没跑。旧版只 echo「跳过」就继续以「预检通过」收尾，
+  # 本地用户会误以为测试也过了；现在计入跳过项，汇总行显式列出。
+  skip_ "管理端测试（本机缺少 uv 或 admin/）"
 fi
 
 # ---------------------------------------------------------------- 10. 外部证书自检冒烟
@@ -290,7 +331,7 @@ rm -f "$WEBLOG"
 # ---------------------------------------------------------------- 13. 前端自测
 
 # 学生端 / 监考页前端自测（纯函数 + 契约断言）此前只在 CI 的 web-smoke 里跑，发布预检
-# 不覆盖：改学生端文案、把事件接线删掉，本地 preflight 仍然全绿。这里补上（19 → 20 项）。
+# 不覆盖：改学生端文案、把事件接线删掉，本地 preflight 仍然全绿。这里补上。
 head_ "13. 前端自测（学生端 / 监考页）"
 FELOG="$ROOT/target/preflight-frontend.log"
 if command -v node >/dev/null 2>&1; then
@@ -304,13 +345,43 @@ else
 fi
 rm -f "$FELOG"
 
+# ---------------------------------------------------------------- 14. 发布卫生
+
+# .gitignore 红线（K_manifest/PIN/工程/答题卡）与未解决冲突标记：
+# v1.13.3 的发布 ZIP 曾带着 `<<<<<<<` 冲突标记发给教师，而当时 CI/preflight/
+# release 三道门都拦不住；本仓库也没有任何检查能发现「敏感输出名未忽略」。
+# 统一放在 scripts/check-release-hygiene.sh，CI 与 release-gate 也会直接调用。
+head_ "14. 发布卫生（敏感产物忽略 / 冲突标记）"
+HYGIENE_LOG="$ROOT/target/preflight-hygiene.log"
+if bash "$ROOT/scripts/check-release-hygiene.sh" >"$HYGIENE_LOG" 2>&1; then
+  ok "发布卫生检查通过（.gitignore 红线 / 冲突标记）"
+else
+  bad "发布卫生检查失败：$(tail -3 "$HYGIENE_LOG" | tr '\n' ' ')"
+fi
+rm -f "$HYGIENE_LOG"
+
 # ---------------------------------------------------------------- 汇总
 
 echo
 if [ "$FAIL" -eq 0 ]; then
-  echo "✓ 发布预检通过（$PASS 项）"
+  # 预期项数 = 通过项 + 跳过项。数量对不上说明某个检查被静默跳过了：
+  # 旧版有「缺 uv 只 echo 跳过、脚本仍报通过」的假绿，这一行是兜底。
+  # 非 --full：28 项通过 + 1 项按设计跳过（管理端打包）= 29 项检查；
+  # --full：33 项通过、0 跳过。
+  if [ "$FULL" -eq 1 ]; then EXPECTED=33; else EXPECTED=29; fi
+  ACTUAL=$((PASS + SKIP))
+  if [ "$ACTUAL" -ne "$EXPECTED" ]; then
+    echo "✗ 检查项数不匹配：预期 $EXPECTED 项，实际执行 $ACTUAL 项（有检查被静默跳过）"
+    exit 1
+  fi
+  if [ "$SKIP" -gt 0 ]; then
+    echo "✓ 发布预检通过（$PASS 项通过，$SKIP 项跳过；跳过项见上方 ↷ 行）"
+    echo "  注意：发布门禁（CI release-preflight / release-gate）要求 0 跳过。"
+  else
+    echo "✓ 发布预检通过（$PASS 项，0 跳过）"
+  fi
   exit 0
 else
-  echo "✗ 发布预检失败：$FAIL 项不通过（$PASS 项通过）"
+  echo "✗ 发布预检失败：$FAIL 项不通过（$PASS 项通过，$SKIP 项跳过）"
   exit 1
 fi

@@ -21,6 +21,19 @@ node_modules/
 # ---- 密钥与真题（绝不入库）----
 *.key
 *.pem
+# v1.12/v1.13 文档化的输出名：K_manifest / PIN 表 / 加密工程 / master 备份。
+# 只挡 *.key/*.pem 时，教师按手册在仓库目录里操作后 `git add -A` 就能把
+# K_manifest（= header 加密密钥 + 答题卡 IKM）与 PIN 表提交进公开仓库
+# （AGENTS §5 红线；安全检视 P2-4）。新增同类输出名时必须同步这里，
+# scripts/check-release-hygiene.sh 会用 `git check-ignore` 自检。
+kmanifest.txt
+*.kmanifest
+pins.csv
+*.eesproj
+projects/
+*.eekey
+master*.txt
+master*.hex
 secrets/
 .env
 .env.*
@@ -44,6 +57,9 @@ banks/*
 *.squashfs
 release/
 out/
+# bump_version.py 的两阶段写盘会先写 `<文件>.tmp-<pid>`；SIGKILL/断电可能
+# 留下残骸。不忽略的话，发版提交 `git add -A` 会把它带进提交（P3-13）。
+*.tmp-[0-9]*
 
 # ---- IDE / 系统 ----
 .idea/
@@ -90,6 +106,7 @@ answers/
 web-answers/
 *.eea
 events.jsonl
+receipts.jsonl
 monitor.token
 blocked.json
 roster.txt

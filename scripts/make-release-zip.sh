@@ -13,6 +13,16 @@
 #       ├── math.json
 #       └── english.json
 #
+# 命名约定（P3-9）：所有 ZIP 一律用带 v 的版本号（`ExamAdmin-vX.Y.Z-<平台>.zip`）。
+# Release 传的是 tag（vX.Y.Z），本地/CI 传的常是 VERSION（X.Y.Z）；不归一化就会
+# 同一脚本产出两种文件名。这里统一补 v 前缀，Release 与本地演练产物一致。
+#
+# 自检（失败即退出 1，不会产出「看起来正常」的坏包）：
+#   1. stub 模板必须是未内嵌 K_manifest 的 PLAIN 构建、且不是已打包文件（S-P2-2）；
+#   2. 三个原生 exe 的 --version 必须与 VERSION 一致（防止缓存里的旧产物混入）；
+#   3. 文档死链自检 + 未解决合并冲突标记扫描（v1.13.3 曾把冲突标记发给教师）；
+#   4. 最终 ZIP 的结构 / 文档份数 / 许可证份数 / exe 齐全性自检。
+#
 # 用法：bash scripts/make-release-zip.sh [版本号]
 
 set -euo pipefail
@@ -29,12 +39,16 @@ VER="${1:-$(git describe --tags --always 2>/dev/null || echo dev)}"
 # 版本号会拼进路径，而下面有 rm -rf。不放白名单的话，手动传 `../x`/`--full`
 # 这类参数会把 rm 指到非预期位置、或造出 `ExamAdmin---full` 这种怪包。
 # 允许多一段 `-N-g<sha>`（git describe 的形状），但不允许以 `-` 开头、不含空串。
+VER="${VER#v}"
 case "$VER" in
   "" | -* | *[!A-Za-z0-9._-]*)
     echo "✗ 版本号不合法：$VER（只允许字母、数字、点、下划线、连字符，且不能以 - 开头）"
     exit 1
     ;;
 esac
+# 统一为带 v 的展示形式（Release 资产名与本地演练一致，见文件头注释）。
+VERSION_NUM="$VER"
+VER="v$VER"
 OUTDIR="$ROOT/dist"
 STAGE="$OUTDIR/ExamAdmin-$VER"
 
@@ -86,6 +100,35 @@ for name in "stub-template$EXE" "exam-builder$EXE" "exam-server$EXE"; do
   [ -f "$STAGE/ExamAdmin/$name" ] || { echo "  ✗ 缺少 $name"; exit 1; }
 done
 echo "  ✓ ExamAdmin/ 内含原生学生端模板、打包器与网页服务端"
+
+# 2.1 stub 模板密钥状态闸门（S-P2-2，发布链关键防线）。
+# 历史上 `verify-embed.sh` 会临时构建一个内嵌了 K_manifest 的 client
+# （`EXAM_KEYFILE=… cargo build --release -p client`）；中途失败/Ctrl-C 就会把
+# 内嵌版留在 target/release，而 build_exe/make-release-zip 只认"文件存在"。
+# 用带真实/随机 key 的模板打出的每个包，学生端都会因「编译期嵌入的 K_manifest
+# 与包内嵌的不一致」而解不开；真实 key 还会随公开 Release 泄漏。
+bash "$ROOT/scripts/check-release-hygiene.sh" --stub-only \
+  --builder "$STAGE/ExamAdmin/exam-builder$EXE" \
+  --stub "$STAGE/ExamAdmin/stub-template$EXE" || {
+  echo "  ✗ 学生端模板状态不正确（见上）"
+  echo "    修法：cargo build --release -p client（不要设置 EXAM_KEYFILE），不要复用 verify-embed 的中间产物"
+  exit 1
+}
+
+# 2.2 随包原生 exe 的版本必须与 VERSION 一致。
+# rust-cache/多布局 target 目录会同时留下旧产物，只按 mtime 复制可能把上一版打进包。
+for name in "stub-template$EXE" "exam-builder$EXE" "exam-server$EXE"; do
+  out="$("$STAGE/ExamAdmin/$name" --version 2>&1 || true)"
+  case "$out" in
+    *"$VERSION_NUM"*) ;;
+    *)
+      echo "  ✗ $name --version 输出「$out」与 VERSION $VERSION_NUM 不一致（可能是旧产物）"
+      echo "    修法：重新 cargo build --release 后再打包"
+      exit 1
+      ;;
+  esac
+done
+echo "  ✓ 三个原生 exe 版本均为 $VERSION_NUM"
 
 # 3. 示例题库（拿来就能试）
 #
@@ -184,7 +227,8 @@ if tutorial.is_file():
 print("    链接已改写")
 PYFIX
 
-# 4.4 死链自检：发布包里任何 .md 的相对链接都必须能打开
+# 4.4 死链 + 冲突标记自检：发布包里任何 .md 的相对链接都必须能打开，
+# 且不能带着未解决的合并冲突标记（v1.13.3 的发布 ZIP 曾把冲突标记发给教师）。
 python - "$STAGE" <<'PYLINK'
 import re
 import sys
@@ -194,6 +238,12 @@ stage = Path(sys.argv[1]).resolve()
 bad = []
 for path in stage.rglob("*.md"):
     text = path.read_text(encoding="utf-8")
+    # 冲突标记只在行首：`<<<<<<<` / `>>>>>>>`。`=======` 与 Markdown 的 setext
+    # 标题下划线同形，单独扫会误报；真实冲突必然同时出现左右标记。
+    for lineno, line in enumerate(text.splitlines(), 1):
+        if line.startswith("<<<<<<<") or line.startswith(">>>>>>>"):
+            print(f"  ✗ {path.relative_to(stage)}:{lineno} 含未解决的合并冲突标记")
+            sys.exit(1)
     # 用按行状态机剥掉围栏代码块：非贪婪正则在"围栏未闭合"时会一路剥到文末，
     # 让后面的真链接静默跳过检查。围栏数量必须成对，否则直接失败。
     lines = text.splitlines(keepends=True)
@@ -226,7 +276,7 @@ if bad:
 print("    链接自检通过")
 PYLINK
 
-echo "  ✓ 使用说明.md + 风险接受记录.md + 链接自检"
+echo "  ✓ 使用说明.md + 风险接受记录.md + 链接/冲突标记自检"
 
 # 5. 入口页：告诉老师从哪开始
 cat > "$STAGE/开始这里.md" <<'DOC'
@@ -290,6 +340,69 @@ if [ "$PLATFORM" = windows ] && command -v powershell.exe >/dev/null 2>&1; then
 else
   zip -qr "$ZIP" "ExamAdmin-$VER"
 fi
+
+# 6.1 最终 ZIP 结构自检。
+# 只在 staging 目录检查不够：压缩命令本身（PowerShell 分支、中文/空格路径、
+# zip 参数）也可能出错，而这类错误过去只在打 tag 后才发现。
+DOCS_EXPECTED="$(ls "$ROOT"/docs/*.md 2>/dev/null | wc -l | tr -d ' ')"
+LICENSES_EXPECTED="$(ls "$ROOT"/licenses/*.txt 2>/dev/null | wc -l | tr -d ' ')"
+python - "$OUTDIR" "$ZIP" "$VER" "$EXE" "$DOCS_EXPECTED" "$LICENSES_EXPECTED" <<'PYZIP'
+import sys
+import zipfile
+from pathlib import Path
+
+outdir = Path(sys.argv[1])
+zip_name, ver, exe = sys.argv[2], sys.argv[3], sys.argv[4]
+docs_expected, licenses_expected = int(sys.argv[5]), int(sys.argv[6])
+root = f"ExamAdmin-{ver}"
+required = [
+    f"{root}/开始这里.md",
+    f"{root}/使用说明.md",
+    f"{root}/风险接受记录.md",
+    f"{root}/ExamAdmin/ExamAdmin{exe}",
+    f"{root}/ExamAdmin/stub-template{exe}",
+    f"{root}/ExamAdmin/exam-builder{exe}",
+    f"{root}/ExamAdmin/exam-server{exe}",
+    f"{root}/示例题库/数学.json",
+    f"{root}/示例题库/英语.json",
+    f"{root}/示例题库/README.md",
+    f"{root}/tools/bank_qc/verify_bank.py",
+]
+with zipfile.ZipFile(outdir / zip_name) as zf:
+    names = set(zf.namelist())
+    missing = [name for name in required if name not in names]
+    if missing:
+        print(f"  ✗ ZIP 缺少必需条目：{missing}")
+        sys.exit(1)
+    docs = [n for n in names if n.startswith(f"{root}/docs/") and n.endswith(".md")]
+    licenses = [
+        n
+        for n in names
+        if n.startswith(f"{root}/ExamAdmin/licenses/") and n.endswith(".txt")
+    ]
+    if len(docs) != docs_expected:
+        print(f"  ✗ ZIP 内 docs 份数 {len(docs)} ≠ 仓库 {docs_expected}（文档会缺）")
+        sys.exit(1)
+    if licenses_expected and len(licenses) != licenses_expected:
+        print(f"  ✗ ZIP 内许可证份数 {len(licenses)} ≠ 仓库 {licenses_expected}（分发合规风险）")
+        sys.exit(1)
+    if any("__pycache__" in name for name in names):
+        print("  ✗ ZIP 内包含 __pycache__")
+        sys.exit(1)
+    for name in names:
+        if not name.endswith(".md"):
+            continue
+        text = zf.read(name).decode("utf-8", errors="replace")
+        for lineno, line in enumerate(text.splitlines(), 1):
+            if line.startswith("<<<<<<<") or line.startswith(">>>>>>>"):
+                print(f"  ✗ ZIP 内 {name}:{lineno} 含未解决的合并冲突标记")
+                sys.exit(1)
+print(
+    f"  ✓ ZIP 结构自检通过（{len(names)} 个条目：docs {len(docs)} 份 / "
+    f"licenses {len(licenses)} 份 / 3 个 exe）"
+)
+PYZIP
+
 echo "  ✓ $ZIP（$(python -c "import os,sys;print(f\"{os.path.getsize(sys.argv[1])/1048576:.0f} MB\")" "$ZIP" 2>/dev/null || echo "大小未知")）"
 
 echo

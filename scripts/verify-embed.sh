@@ -151,8 +151,15 @@ grep -q "已嵌入 K_manifest" "$TMP/build-bom.log" \
   || fail "带 BOM 时 build.rs 未识别 keyfile（见 $TMP/build-bom.log）"
 
 cp "$CLIENT" "$TMP/stub_emb.exe"
-EXAM_MASTER="$MASTER" "$BUILDER" build --manifest "$TMP/live.json" --banks banks/ \
-  --stub "$TMP/stub_emb.exe" --out "$TMP/student.exe" >/dev/null 2>&1
+# 这里故意用「编译期内嵌 K_manifest」的 client 当 stub：S-P2-2 起 builder 默认
+# **拒绝**内嵌 stub（防止把真实 K_manifest 打进公开包）；本例是同一把密钥的合法
+# 路径，必须显式 `--allow-embedded-stub` 放行——否则这条能力回归用例会被误杀。
+if ! EXAM_MASTER="$MASTER" "$BUILDER" build --manifest "$TMP/live.json" --banks banks/ \
+    --stub "$TMP/stub_emb.exe" --out "$TMP/student.exe" --allow-embedded-stub \
+    > "$TMP/build-embedded-stub.log" 2>&1; then
+  tail -20 "$TMP/build-embedded-stub.log" >&2
+  fail "用编译期内嵌 client 打包失败（同一把密钥的合法路径，应可用 --allow-embedded-stub 放行）"
+fi
 
 "$TMP/student.exe" --student 2021001 --package "$TMP/student.exe" \
   | grep -c "解锁成功" >/dev/null || fail "嵌入后仍无法免密解锁"
@@ -194,10 +201,26 @@ ok "不一致的 master 被拒绝"
 cargo build --release -p client >/dev/null 2>&1
 
 echo
+echo "== 发布模板状态断言（S-P2-2）=="
+# 这一步必须放在「已还原未嵌入状态」之后：发布链（build_exe.py / make-release-zip.sh）
+# 会直接复制 target 下的 exam-client 当 stub-template。如果本脚本的中间态（带
+# EXAM_KEYFILE 的嵌 k 版）因 Ctrl-C/失败留在这里，打出的 Release 模板会让所有
+# 学生包因「编译期嵌入的 K_manifest 与包内嵌的不一致」而解不开；真实 K_manifest
+# 还会随公开 Release 泄漏。
+# 检查口径与 make-release-zip 共用 scripts/check-release-hygiene.sh：
+# 优先用 builder 的结构级检测（`exam-builder check-stub`，0=PLAIN / 2=EMBEDDED /
+# 3=无法确认），不可用时回退字节标记扫描。
+bash "$ROOT/scripts/check-release-hygiene.sh" --stub-only \
+  --builder "$BUILDER" --stub "$CLIENT" > "$TMP/stub-gate.log" 2>&1 || {
+  cat "$TMP/stub-gate.log" >&2
+  fail "发布用 exam-client 不是 PLAIN 模板（内嵌 K_manifest 或已打包），不能作为发布模板"
+}
+ok "发布用 client 为 PLAIN（未内嵌 K_manifest、未打包）"
+
+echo
 echo "== stub 身份检测（防止拿错二进制当学生端）=="
 # v3 起密钥默认写在包里，stub 是否编译期内嵌已不影响学生能否使用；
 # 这里改为验证：非本项目的 exe 必须被识别出来。
-cargo build --release -p client >/dev/null 2>&1
 OUT=$(EXAM_MASTER="$MASTER" "$BUILDER" build --manifest "$TMP/live.json" --banks banks/ \
       --stub "$CLIENT" --out "$TMP/plain.exe" 2>&1)
 echo "$OUT" | grep -c "没有密钥状态标记" >/dev/null && fail "本项目的 client 被误判为陌生 stub"

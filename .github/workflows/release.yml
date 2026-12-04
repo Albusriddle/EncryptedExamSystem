@@ -4,11 +4,24 @@ on:
   push:
     tags: ["v*"]
 
+# ⚠ 发布是不可改写的历史（AGENTS §1 / §9）：
+#   - 本工作流只读 git 历史，**不得**加入 force-push / 移动 tag / 改写提交的步骤；
+#   - `release-gate` 会校验 tag 指向的提交必须是 origin/main 的祖先，防止从
+#     被改写、未合并或本地重建的历史发版；
+#   - v1.13.3 曾发生 PR #2/#3 的 GitHub 合并提交被 force-push 重写（无产物影响）：
+#     例外记录见 docs/代码审阅报告.md，发布说明同步注明。今后只允许追加提交，
+#     不重写已推送的 main 或已发布 tag；发布失败只重跑同一 tag，不移动 tag。
+#
 # 必须显式申请 contents: write。
 # 2023 年后新建仓库的 GITHUB_TOKEN 默认只读，不声明的话
 # softprops/action-gh-release 会 403，Release 根本不会出现。
 permissions:
   contents: write
+
+# 同一个 tag 的重跑串行化：不会并发发两次 Release，也不会改 tag。
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
 
 # 打 tag 才出 Windows 包，节省 Actions 分钟。
 #
@@ -20,11 +33,84 @@ permissions:
 # ⚠ stub-template.exe 单独发给学生是**没有用**的：它没有内嵌 payload。
 #   必须先由 builder 把 payload（含密钥）打进去，产物才是学生的自解压包。
 jobs:
+  # 发布门禁（I-P2-1）：ci.yml 不监听 tag，而 release 过去只校验三处版本；
+  # 一次绕过 CI 的打 tag 就能把格式/文档/模板回归直接发出去。这里把不依赖
+  # Windows 打包的关键门禁全部前置，通过后才开始 Windows 构建。
+  #
+  # 真实范围（不夸大）：
+  #   - 本 job 不跑 preflight-release.sh 的网页/监考/TLS 冒烟与管理端打包
+  #     （那些在 CI 的 release-preflight / admin-package job 里跑）；
+  #   - build-windows 仍会跑 Windows 全量 cargo test、管理端 pytest（含数量基线）、
+  #     零配置解锁冒烟与教师 ZIP 自检。
+  release-gate:
+    timeout-minutes: 40
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # 需要完整历史才能判断 tag 是否是 main 的祖先
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+
+      # clippy/verify-embed 都要在本机编译 client（eframe → winit/glutin），
+      # ubuntu runner 需要这两个开发头文件；必须放在 clippy 之前。
+      - name: 安装 Linux GUI 构建依赖
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libxkbcommon-dev libwayland-dev
+
+      - name: 校验 tag 指向 main 的祖先（禁止从改写/未合并历史发版）
+        shell: bash
+        run: |
+          set -euo pipefail
+          git fetch --no-tags origin main
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "✗ tag $GITHUB_REF_NAME 指向的提交不在 main 历史中"
+            echo "  发布只允许从 main 打 tag；AGENTS §1 禁止 force-push main 或改写已发布 tag。"
+            exit 1
+          fi
+          echo "✓ tag $GITHUB_REF_NAME（$GITHUB_SHA）是 origin/main 的祖先"
+
+      - name: 校验版本标记（bump_version --check）
+        shell: bash
+        # 版本三处一致只是底线；文档里的「适用版本 / 当前版本 / 基线小节」
+        # 标记位漏改，过去只有 CI 的 release-preflight job 能发现，tag 能绕过。
+        run: |
+          set -euo pipefail
+          python3 scripts/bump_version.py --check
+
+      - name: 前端自测（含 node --check 与冲突标记扫描）
+        shell: bash
+        # scripts/test-frontend.mjs 由前端维护：语法检查（node --check）、
+        # 契约断言、变异自测；v1.13.3 的发布 ZIP 曾带着冲突标记，这里与
+        # 「发布卫生」一起把文档完整性纳入 tag 门禁。
+        run: node scripts/test-frontend.mjs
+
+      - name: 发布卫生（.gitignore 红线 / 冲突标记）
+        shell: bash
+        run: bash scripts/check-release-hygiene.sh
+
+      - name: fmt
+        run: cargo fmt --all -- --check
+      - name: clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      # verify-embed 会真的重建 client 并走"嵌入/未嵌入"两条解锁路径（18 项）。
+      # 依赖 3 个公网 HTTPS 时间源（客户端时间门禁），runner 需要能访问。
+      - name: 密钥嵌入验收（含发布模板 PLAIN 断言）
+        shell: bash
+        run: bash scripts/verify-embed.sh
+
   build-windows:
     # 发布链路最慢（Windows 构建 + PyInstaller + 全量测试）。没有超时会一直占着
     # runner 到默认 6 小时上限；60 分钟足够覆盖目前的实测时长。
     timeout-minutes: 60
     runs-on: windows-latest
+    # 门禁不通过就不开始 Windows 构建/发布。
+    needs: release-gate
     steps:
       - uses: actions/checkout@v4
         with:
@@ -61,8 +147,10 @@ jobs:
 
       - uses: astral-sh/setup-uv@v5
 
-      - name: 管理端测试（发布前必须全绿）
+      - name: 管理端测试（发布前必须全绿，含用例数/跳过数基线）
         shell: bash
+        env:
+          PYTHONIOENCODING: utf-8
         run: |
           set -euo pipefail
           cd admin
@@ -88,6 +176,7 @@ jobs:
 
       - name: 端到端冒烟（学生端必须零配置可解锁）
         shell: bash
+        # P3-10：本条依赖 3 个公网 HTTPS 时间源（客户端时间门禁 fail-closed）。
         run: |
           set -euo pipefail
           BIN=target/x86_64-pc-windows-msvc/release
@@ -110,31 +199,40 @@ jobs:
           echo "✓ 学生端零配置可解锁"
           rm -rf "$TMP"
 
-      - name: 安装 Python 与 PySide6
+      # I-P2-3：release 曾经用裸 pip 装"当天最新"的 PyInstaller/PySide6/
+      # cryptography，与 uv.lock（CI 环境）不一致 → 发布不可复现、CI 绿不保证
+      # 发布同构。现在与 admin-package job 完全同构：--locked 装 lockfile 精确版本。
+      - name: 安装管理端打包依赖（uv.lock 锁定，与 CI 同构）
         shell: bash
+        env:
+          PYTHONIOENCODING: utf-8
         run: |
           set -euo pipefail
-          python -m pip install --upgrade pip
-          # 必须装管理端自己的依赖（pydantic）。只装 PySide6 的话，
-          # PyInstaller 不会报错，但打出的 exe 一启动就 ModuleNotFoundError。
-          # 不装 `-e ./admin`：那需要可用的构建后端，runner 上会失败；
-          # 依赖集合与 pyproject 的 dependencies + gui extra 保持一致即可。
-          pip install "pydantic>=2.7" "PySide6>=6.7" pyinstaller \
-            "argon2-cffi>=25.1" "cryptography>=42"
+          cd admin
+          uv sync --locked --extra gui --extra build
+          # 记录实际版本，便于回看"这次 Release 用的是哪套依赖"。
+          uv run python -c "import PyInstaller, PySide6, cryptography; print('PyInstaller', PyInstaller.__version__); print('PySide6', PySide6.__version__); print('cryptography', cryptography.__version__)"
 
       - name: 打包管理端（文件夹形式）
         shell: bash
+        env:
+          PYTHONIOENCODING: utf-8
         run: |
           set -euo pipefail
-          python admin/buildtools/build_exe.py
+          cd admin
+          uv run python buildtools/build_exe.py
 
       # 复用本地同一个打包脚本，保证 CI 产物与本地演练完全一致
       # （包含 开始这里.md / 使用说明.md / 示例题库 与正确的命名）。
+      # 脚本自身会做：stub 密钥状态、三个 exe 版本、文档死链/冲突标记、
+      # 最终 ZIP 结构自检（I-P2-2 / S-P2-2）。
       - name: 生成教师发布包
         shell: bash
+        env:
+          PYTHONIOENCODING: utf-8
         run: |
           set -euo pipefail
-          bash scripts/make-release-zip.sh "${GITHUB_REF_NAME}"
+          bash scripts/make-release-zip.sh "$(tr -d '[:space:]' < VERSION)"
 
       - name: 收集产物
         shell: bash
@@ -188,3 +286,35 @@ jobs:
             release/stub-template.exe
             release/SHA256SUMS.txt
           body_path: body.md
+
+      # N-4：发布后自动回验。以前上传完就结束，资产下载不到/哈希不符只能靠人工
+      # 发现。这里把线上 4 件资产再下载一遍并核对 SHA-256；失败会让本次运行变红，
+      # 但资产已发布——修法是重跑同一 tag 的工作流（不改 tag）。
+      - name: 发布后回验资产（下载 4 件并核对 SHA-256）
+        shell: bash
+        run: |
+          set -euo pipefail
+          BASE="https://github.com/${GITHUB_REPOSITORY}/releases/download/${GITHUB_REF_NAME}"
+          mkdir -p verify-release
+          cp release/SHA256SUMS.txt verify-release/local-SHA256SUMS.txt
+          cd verify-release
+          # Release 资产刚上传时 CDN 可能有秒级延迟：重试 12 次 × 5 秒。
+          fetch() {
+            local url="$1" out="$2" i
+            for i in $(seq 1 12); do
+              if curl -fsSL --retry 2 -o "$out" "$url"; then return 0; fi
+              sleep 5
+            done
+            echo "✗ 下载失败（重试 12 次）：$url" >&2
+            return 1
+          }
+          fetch "$BASE/SHA256SUMS.txt" SHA256SUMS.txt
+          cmp SHA256SUMS.txt local-SHA256SUMS.txt \
+            || { echo "✗ 线上 SHA256SUMS.txt 与本地不一致"; exit 1; }
+          while read -r want name; do
+            [ -n "${name:-}" ] || continue
+            fetch "$BASE/$name" "$name"
+            echo "$want  $name" | sha256sum -c - \
+              || { echo "✗ $name SHA-256 与 SHA256SUMS.txt 不一致"; exit 1; }
+          done < SHA256SUMS.txt
+          echo "✓ 发布后回验通过（4 件资产，SHA-256 与发布清单一致）"
