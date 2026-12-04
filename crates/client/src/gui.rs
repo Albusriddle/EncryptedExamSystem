@@ -2679,13 +2679,14 @@ fn question_divider(ui: &mut egui::Ui) {
 /// egui 的 `Label` 默认 `selectable_labels = true`：学生可以拖选或三击选中整段
 /// 题干，再 `Ctrl+C` 原样带出考场——「防截屏」挡得住截图，却挡不住这条捷径。
 ///
-/// **只在 [`render_paper`] 入口调用**：`Ui::style_mut` 只影响该 `Ui` 及其子 `Ui`，
-/// 不碰 `Context` 的全局样式。早先是每帧在 [`eframe::App::update`] 里用
-/// `ctx.style_mut(...)` 全局关掉的，结果把 `Stage::Blocked` 拦截页的期望路径、
-/// 顶部保存失败 / 账本失败错误条也一起关进了不可复制——那些恰恰是学生要发给
-/// 监考排障的信息（路径要复制给老师找卡）。只读回看页同样走 `render_paper`，
-/// 也一并受保护。代码题的答案框是 `TextEdit`，选区由它自己维护，不受这个开关
-/// 影响，学生照样能改 / 复制自己的答案。
+/// **只在 [`render_paper`] 的题目区调用**（元数据/指纹/进度渲染之后）：`Ui::style_mut`
+/// 只影响该 `Ui` 及其子 `Ui`，不碰 `Context` 的全局样式。早先是每帧在
+/// [`eframe::App::update`] 里用 `ctx.style_mut(...)` 全局关掉的，结果把
+/// `Stage::Blocked` 拦截页的期望路径、顶部保存失败 / 账本失败错误条也一起关进了
+/// 不可复制——那些恰恰是学生要发给监考排障的信息（路径要复制给老师找卡）。
+/// 只读回看页同样走 `render_paper`，题干也一并受保护；试卷元数据（学号/场次/
+/// 网络时间/试卷指纹/作答进度）仍然可以选中复制。代码题的答案框是 `TextEdit`，
+/// 选区由它自己维护，不受这个开关影响，学生照样能改 / 复制自己的答案。
 fn lock_paper_text_selection(ui: &mut egui::Ui) {
     ui.style_mut().interaction.selectable_labels = false;
 }
@@ -2704,8 +2705,6 @@ fn render_paper(
     now_unix: u64,
     focus_lost: u32,
 ) -> (egui::Vec2, bool, Option<String>) {
-    // 入口第一行：只锁本子树（试卷）的 label 选中；调用方之后不再往同一个 Ui 画别的内容。
-    lock_paper_text_selection(ui);
     let mut changed = false;
     let mut notice: Option<String> = None;
     let mut qidx = 0usize;
@@ -2800,6 +2799,11 @@ fn render_paper(
 
         ui.add_space(12.0);
         ui.separator();
+
+        // 防复制只锁**题目区**：上面那几行元数据（学号/场次/网络时间/试卷指纹/作答进度）
+        // 是监考排障时要核对的，必须仍可选中复制；从这里往下的题干、选项、模板、
+        // 代码块、表格才不可选中。`Ui::style_mut` 只影响本 Ui 及其子 Ui，不写回 ctx。
+        lock_paper_text_selection(ui);
 
         let mut seq = 0usize;
         let mut first_section = true;
@@ -4775,7 +4779,7 @@ mod tests {
             "正向对照没选中代码块：{copied:?}"
         );
 
-        // 负向：同一份题干走真实 render_paper（入口第一行已 lock），复制不到任何内容。
+        // 负向：同一份题干走真实 render_paper（题目区已 lock），复制不到任何内容。
         let ctx = egui::Context::default();
         let (unlocked, mut sheet) = paper_with_stem(stem);
         let mut nav = crate::nav::NavState::default();
@@ -4805,6 +4809,40 @@ mod tests {
         assert!(
             copied.is_empty(),
             "试卷子树必须复制不到题干，实际剪贴板：{copied:?}"
+        );
+    }
+
+    /// 试卷元数据（学号/场次/试卷指纹）仍可复制：它们是监考对卡/排障要核对的信息。
+    ///
+    /// 防复制只锁题目区，不能把元数据一起锁掉——这是「全局关闸」方案的真实回归点。
+    #[test]
+    fn paper_metadata_can_still_be_selected_copied() {
+        let ctx = egui::Context::default();
+        let (unlocked, mut sheet) = paper_with_stem("机密题干 ABC");
+        let mut nav = crate::nav::NavState::default();
+        let mut confirm_at: Option<Instant> = None;
+        let mut paper = |ui: &mut egui::Ui| {
+            let _ = render_paper(
+                ui,
+                &unlocked,
+                &mut nav,
+                None,
+                &mut sheet,
+                true,
+                &mut confirm_at,
+                Instant::now(),
+                0,
+                0,
+            );
+        };
+        let layout = run_ui_frame(&ctx, vec![], &mut paper);
+        let fingerprint = find_text_rect(&layout, "试卷指纹 ");
+        let from = fingerprint.left_center() + egui::vec2(2.0, 0.0);
+        let to = fingerprint.right_center() - egui::vec2(2.0, 0.0);
+        let copied = drag_copy_text(&ctx, &mut paper, from, to);
+        assert!(
+            copied.contains("试卷指纹 "),
+            "试卷元数据必须仍可选中复制，实际剪贴板：{copied:?}"
         );
     }
 
