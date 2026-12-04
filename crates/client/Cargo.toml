@@ -40,4 +40,8 @@ windows-sys = { version = "0.61", features = [
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_WindowsAndMessaging",
     "Win32_System_Registry",
+    # 交卷后定位答题卡：SHParseDisplayName / SHOpenFolderAndSelectItems / ShellExecuteW
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+    "Win32_System_Com",
 ] }

@@ -24,5 +24,6 @@
       "url": "https://github.com/RobotWorkShop-BigHeroX"
     }
   ],
-  "star_hint": "如果这个项目对你有帮助，欢迎在 GitHub 点一个 ⭐ Star。"
+  "star_hint": "如果这个项目对你有帮助，欢迎在 GitHub 点一个 ⭐ Star。",
+  "answer_submit_hint": "接下来这样交卡：①打开 QQ 群，看群中的答题卡提交链接；②点开链接，在页面里上传这份 .eea 文件（在自动打开的文件夹或下方路径里）；③看到页面提示上传成功再离开考场（有疑问举手找监考老师）。不要用 QQ 直接发文件；删除它会导致无法再次提交。"
 }
