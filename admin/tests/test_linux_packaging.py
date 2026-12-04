@@ -25,9 +25,10 @@ def test_linux_release_zip_contains_native_tools(tmp_path: Path) -> None:
         return path
 
     # 发布脚本现在会调用同目录的卫生检查（stub 模板不得内嵌/已打包），夹具要一起复制。
-    for name in ("make-release-zip.sh", "check-release-hygiene.sh"):
-        script = put(f"scripts/{name}")
-        shutil.copy2(ROOT / "scripts" / name, script)
+    zip_script = put("scripts/make-release-zip.sh")
+    shutil.copy2(ROOT / "scripts" / "make-release-zip.sh", zip_script)
+    hygiene_script = put("scripts/check-release-hygiene.sh")
+    shutil.copy2(ROOT / "scripts" / "check-release-hygiene.sh", hygiene_script)
 
     def put_exe(name: str, extra: str = "") -> Path:
         # make-release-zip 会执行三个原生 exe 的 --version；夹具必须是可执行脚本。
@@ -50,7 +51,7 @@ def test_linux_release_zip_contains_native_tools(tmp_path: Path) -> None:
         put(f"banks/demo/{name}.json", json.dumps({"questions": []}).encode())
 
     result = subprocess.run(
-        ["bash", str(script), "test"],
+        ["bash", str(zip_script), "test"],
         capture_output=True,
         text=True,
         encoding="utf-8",
