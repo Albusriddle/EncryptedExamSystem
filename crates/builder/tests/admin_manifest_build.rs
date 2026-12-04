@@ -57,7 +57,10 @@ fn admin_manifest_json(capture_guard: bool) -> String {
 
 /// v1.11+ 学生端 stub 的最小替身（带密钥状态与截屏防护能力标记）。
 /// 真正跑的是 builder 的能力声明检测，不需要真实 exe。
-const STUB_BYTES: &[u8] = b"MZ EXAMKEY:EMBEDDED EES-CAPABILITY:capture-guard-v1 dummy stub";
+///
+/// 用 `EXAMKEY:PLAIN`（发布包 stub-template 的真实状态）：`EMBEDDED` 会被
+/// S-P2-2 的「内嵌密钥模板默认拒绝」挡住（见 `check_stub_cli_exit_codes`）。
+const STUB_BYTES: &[u8] = b"MZ EXAMKEY:PLAIN EES-CAPABILITY:capture-guard-v1 dummy stub";
 
 const BANK_JSON: &str = r#"{"exam_id":"m","title":"数学","pick":2,"questions":[
   {"id":"q1","type":"single","stem":"1+1?","options":["1","2"],"answer":"B","score":2},
@@ -343,5 +346,166 @@ fn verify_answer_sheet_json_missing_master_exits_5_with_json() {
             .unwrap_or_default()
             .contains("主密钥"),
         "JSON message 必须说清缺 master：{value}"
+    );
+}
+
+// ---------------------------------------------------------------- S-P2-2 / S-P2-3 门禁
+
+/// 用真实 CLI 打包任意清单，返回进程输出（不 panic，便于断言失败路径）。
+///
+/// 目录里同时准备 `banks/m.json` 与 `banks/sub/m.json`，以及 `--banks` 之外的
+/// `outside/outsidebank.json`（路径穿越用例的「外部可读文件」）。
+fn run_build(case: &str, manifest_json: &str) -> std::process::Output {
+    let dir = repo_root()
+        .join("target")
+        .join("s8-admin-manifest")
+        .join(case);
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("banks").join("sub")).expect("创建测试目录");
+    std::fs::write(dir.join("banks").join("m.json"), BANK_JSON).expect("写题库");
+    std::fs::write(dir.join("banks").join("sub").join("m.json"), BANK_JSON).expect("写子目录题库");
+    std::fs::create_dir_all(dir.join("outside")).expect("创建 --banks 之外的目录");
+    std::fs::write(
+        dir.join("outside").join("outsidebank.json"),
+        r#"{"exam_id":"outsidebank","title":"外部题库","pick":1,"questions":[
+             {"id":"q1","type":"single","stem":"外部","options":["a","b"],"answer":"A","score":1}]}"#,
+    )
+    .expect("写外部题库");
+    std::fs::write(dir.join("manifest.json"), manifest_json).expect("写清单");
+    std::fs::write(dir.join("stub.exe"), STUB_BYTES).expect("写 stub");
+    let out = dir.join("StudentClient.exe");
+    Command::new(env!("CARGO_BIN_EXE_exam-builder"))
+        .args([
+            "build",
+            "--manifest",
+            dir.join("manifest.json").to_str().expect("路径应为 UTF-8"),
+            "--banks",
+            dir.join("banks").to_str().expect("路径应为 UTF-8"),
+            "--stub",
+            dir.join("stub.exe").to_str().expect("路径应为 UTF-8"),
+            "--out",
+            out.to_str().expect("路径应为 UTF-8"),
+            "--allow-weak-kdf",
+        ])
+        .env("EXAM_MASTER", "11".repeat(32))
+        .output()
+        .expect("应能启动 exam-builder")
+}
+
+/// 把管理端清单模板里的题库 `file` 换成指定值。
+fn manifest_with_file(file: &str) -> String {
+    admin_manifest_json(false).replace("\"file\": \"m.json\"", &format!("\"file\": {file:?}"))
+}
+
+/// S-P2-3：**动态负向测试**——清单 `file: "../outside/outsidebank.json"` 必须失败。
+///
+/// 旧实现 `banks_dir.join(file)` 直接读：这个用例会成功打包，并把 `--banks`
+/// 之外的文件内容（含金丝雀）打进考试包（已在审阅里动态复现）。
+#[test]
+fn manifest_file_traversal_is_rejected() {
+    let output = run_build(
+        "traversal",
+        &manifest_with_file("../outside/outsidebank.json"),
+    );
+    assert!(
+        !output.status.success(),
+        "清单 file 越出 --banks 时 build 必须失败：stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("..") || stderr.contains("--banks"),
+        "错误必须说明路径限制：{stderr}"
+    );
+    let dir = repo_root()
+        .join("target")
+        .join("s8-admin-manifest")
+        .join("traversal");
+    assert!(
+        !dir.join("StudentClient.exe").exists(),
+        "被拒绝时不能产出包"
+    );
+}
+
+/// S-P2-3 控制组：正常相对子目录仍必须可以打包（避免修复把合法路径一起拒了）。
+#[test]
+fn manifest_file_relative_subdir_is_accepted() {
+    let output = run_build("relative-subdir", &manifest_with_file("sub/m.json"));
+    assert!(
+        output.status.success(),
+        "相对子目录的题库应可打包：stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// S-P2-2：`exam-builder check-stub` 是发布链可复用的闸门，退出码必须稳定。
+#[test]
+fn check_stub_cli_exit_codes() {
+    let dir = repo_root().join("target").join("s8-check-stub");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("创建测试目录");
+    let plain = dir.join("plain.exe");
+    let embedded = dir.join("embedded.exe");
+    let unknown = dir.join("unknown.exe");
+    std::fs::write(&plain, STUB_BYTES).expect("写 plain stub");
+    std::fs::write(&embedded, b"MZ EXAMKEY:EMBEDDED dummy stub").expect("写 embedded stub");
+    std::fs::write(&unknown, b"MZ NOT_A_CLIENT").expect("写陌生 stub");
+
+    let run = |stub: &Path| {
+        Command::new(env!("CARGO_BIN_EXE_exam-builder"))
+            .args([
+                "check-stub",
+                "--stub",
+                stub.to_str().expect("路径应为 UTF-8"),
+            ])
+            .output()
+            .expect("应能启动 exam-builder")
+    };
+    assert_eq!(run(&plain).status.code(), Some(0), "PLAIN 模板应通过");
+    let embedded_out = run(&embedded);
+    assert_eq!(
+        embedded_out.status.code(),
+        Some(2),
+        "EMBEDDED 模板必须被拒绝：stdout={} stderr={}",
+        String::from_utf8_lossy(&embedded_out.stdout),
+        String::from_utf8_lossy(&embedded_out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&embedded_out.stderr).contains("stub-template"),
+        "拒绝信息必须提示模板要求"
+    );
+    assert_eq!(
+        run(&unknown).status.code(),
+        Some(3),
+        "无法确认的模板返回 3，由脚本决定"
+    );
+
+    // 已打包的模板（含 P3-9 的「截断旧包」）也必须被 CLI 闸门拒绝。
+    // 造一个结构自洽的最小 payload（MAGIC + 版本 + header 长度 + header 密文 + key_len=0 + 数据区）。
+    let mut payload = Vec::new();
+    payload.extend_from_slice(common::container::MAGIC);
+    payload.extend_from_slice(&4u32.to_le_bytes());
+    payload.extend_from_slice(&64u32.to_le_bytes());
+    payload.extend_from_slice(&[0u8; 64]);
+    payload.extend_from_slice(&0u32.to_le_bytes());
+    payload.extend_from_slice(b"blob-area");
+    let packed_bytes =
+        common::container::append_payload_to_exe(STUB_BYTES, &payload).expect("构造已打包模板");
+    let packed = dir.join("packed.exe");
+    std::fs::write(&packed, &packed_bytes).expect("写已打包模板");
+    assert_eq!(
+        run(&packed).status.code(),
+        Some(2),
+        "已打包模板必须被拒绝（发布链不应把旧包当模板）"
+    );
+    let packed_truncated = dir.join("packed-truncated.exe");
+    std::fs::write(&packed_truncated, &packed_bytes[..packed_bytes.len() - 16])
+        .expect("写截断的已打包模板");
+    assert_eq!(
+        run(&packed_truncated).status.code(),
+        Some(2),
+        "末尾被截断 16 字节的旧包也必须被拒绝（P3-9）"
     );
 }

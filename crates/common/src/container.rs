@@ -28,6 +28,7 @@
 //! ```
 
 use std::collections::BTreeMap;
+use std::path::Path;
 
 use rayon::prelude::*;
 
@@ -46,6 +47,43 @@ pub const VERSION: u32 = 8;
 pub const MIN_SUPPORTED_VERSION: u32 = 3;
 /// 无代码题时继续使用的最高旧版本；避免把普通包全部挡在门外。
 const LEGACY_HIGH_VERSION: u32 = 7;
+
+// ---------------------------------------------------------------- 不可信文件读取上限
+//
+// 教师侧工具读的都是**别人给的文件**：学生交来的 `.eea`、答题卡目录里的
+// `receipts.jsonl`、考试包。`std::fs::read` 一个被篡改成 512 MiB 的假卡会把
+// 教师机内存吃满、工具长时间无响应（P3-4）。所有读取都先看文件长度再决定读不读。
+// 上限取「正常产物远达不到、DoS 也撑不住」的量级。
+
+/// 单张答题卡文件上限（正常卡是几十 KiB 级；整卡答案总量上限本身就是 16 MiB）。
+pub const MAX_ANSWER_SHEET_FILE_BYTES: u64 = 64 * 1024 * 1024;
+/// 考试包文件上限（单文件 exe，最大场次规模也远小于 2 GiB）。
+pub const MAX_PACKAGE_FILE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+/// 收据文件上限（`receipts.jsonl` 每场几百到几万行）。
+pub const MAX_RECEIPTS_FILE_BYTES: u64 = 16 * 1024 * 1024;
+/// 清单/密钥等小文本上限。
+pub const MAX_SMALL_TEXT_BYTES: u64 = 16 * 1024 * 1024;
+
+/// 带大小上限地读取不可信文件。
+///
+/// 先 `metadata()` 看长度，超过 `max_bytes` 直接拒绝（不分配内存）；错误信息
+/// 要能让老师判断「这是异常文件」而不是「程序坏了」。
+pub fn read_file_capped(
+    path: &Path,
+    max_bytes: u64,
+    what: &str,
+) -> Result<Vec<u8>, ContainerError> {
+    let meta = std::fs::metadata(path)?;
+    if meta.len() > max_bytes {
+        return Err(ContainerError::Format(format!(
+            "{what}文件异常大（{} 字节，上限 {} 字节），疑似损坏或伪造，已拒绝读取：{}",
+            meta.len(),
+            max_bytes,
+            path.display()
+        )));
+    }
+    Ok(std::fs::read(path)?)
+}
 
 /// 密钥区魔数：标记"这个包内嵌了 K_manifest"。
 pub const KEY_MAGIC: &[u8; 8] = b"EXAMKEY1";
@@ -681,16 +719,12 @@ fn resolve_session_picks(
 /// 两者只有字符串；共用这一个入口，避免「构建期严、运行期松」——
 /// 无偏移时间会被当成 UTC，UTC+8 的考场整体偏 8 小时且不报错。
 pub fn parse_session_window(session_id: u32, start: &str, end: &str) -> Result<(u64, u64), String> {
-    let s = crate::timegate::parse_rfc3339_strict(start).ok_or_else(|| {
-        format!(
-            "场次 #{session_id} 的开始时间必须带时区偏移（例如 +08:00）且格式合法，实际 {start:?}"
-        )
-    })?;
-    let e = crate::timegate::parse_rfc3339_strict(end).ok_or_else(|| {
-        format!(
-            "场次 #{session_id} 的结束时间必须带时区偏移（例如 +08:00）且格式合法，实际 {end:?}"
-        )
-    })?;
+    // 用 `parse_rfc3339_strict_checked` 而不是返回 `Option` 的严格版：
+    // 运行期错误要能区分「缺时区」「偏移非法」「格式非法」，老师/学生才知道下一步。
+    let s = crate::timegate::parse_rfc3339_strict_checked(start)
+        .map_err(|e| format!("场次 #{session_id} 的开始时间无效：{e}；实际 {start:?}"))?;
+    let e = crate::timegate::parse_rfc3339_strict_checked(end)
+        .map_err(|e| format!("场次 #{session_id} 的结束时间无效：{e}；实际 {end:?}"))?;
     if e <= s {
         return Err(format!(
             "场次 #{session_id} 的结束时间必须晚于开始时间（实际 {start:?} .. {end:?}）"
@@ -998,6 +1032,17 @@ fn warn_overlapping_windows(sessions: &[Session]) {
 /// - 泄漏后果：攻击者可读场次时间与人数；有合法学号的学生可解本场题干（答案/judge 已剥离），不能读其他场次或标准答案；
 /// - 对比现状：现在管理员要把 master 交给每个学生，危害大得多。
 ///
+/// **K_manifest 的用途不止「加密 header」**（文档口径曾漏写，P3-8）：
+/// 1. 本函数：header 的 AES-GCM 密钥（AAD `header-v3`）；
+/// 2. `answer_sheet::answer_key`：答题卡密钥 IKM
+///    （`HKDF(K_manifest, 试卷指纹, "ees-answer-sheet-v1")`）；
+/// 3. 客户端 `submission_ledger`：提交账本的 IKM
+///    （`HKDF(K_manifest, 学生+场次, "submitted-ledger-v1")`，账本只含
+///    学生/场次/试卷指纹/交卷时间）。
+///
+/// 账本与本机 `focus-*.jsonl` 都是**本机威慑**，不是强边界：拿到 `K_manifest`
+/// 的人可以按上面同一派生规则解密/重封答题卡、或直接重置账本（R-02 已接受）。
+///
 /// 注意：salt 必须为空串。若用真实 salt 派生，客户端会陷入
 /// "要 salt 才能解 header、要解 header 才能拿 salt"的死锁。
 pub fn manifest_key(master: &[u8; 32]) -> [u8; 32] {
@@ -1012,13 +1057,15 @@ pub fn append_payload_to_exe(stub_bytes: &[u8], payload: &[u8]) -> Result<Vec<u8
     // 新 payload 直接追加在后面 —— 旧 payload（含它自己的 K_manifest 密钥区、
     // 全部信封、题目密文）完整留在文件里。教师把成品当模板重打包，
     // 就会把上一场一起发出去，而界面上看不出任何异常。
-    if stub_bytes.len() >= MAGIC_TAIL.len()
-        && &stub_bytes[stub_bytes.len() - MAGIC_TAIL.len()..] == MAGIC_TAIL
-    {
+    //
+    // P3-9：不能只查文件尾部 8 字节。把旧包**最后 16 字节**（payload_len + EXAMTAIL）
+    // 截掉后，尾部魔数就消失，但旧 payload 仍完整留在文件里——这种「被截断/搬运不完整」
+    // 的旧包同样必须拒绝。`looks_already_packed` 会扫描全文件找结构自洽的 payload 头。
+    if looks_already_packed(stub_bytes) {
         return Err(ContainerError::Format(
-            "stub 本身已经是打包好的学生端（文件尾部有 EXAMTAIL）。\n\
+            "stub 本身已经是打包好的学生端（检测到已内嵌的 payload，文件尾部可能是 EXAMTAIL）。\n\
              请用未打包的 stub-template.exe 作为模板；\
-             把已打包的 exe 当模板会把上一场的数据一起打进新包。"
+             把已打包的 exe（包括末尾被截断的旧包）当模板会把上一场的数据一起打进新包。"
                 .into(),
         ));
     }
@@ -1027,6 +1074,143 @@ pub fn append_payload_to_exe(stub_bytes: &[u8], payload: &[u8]) -> Result<Vec<u8
     out.extend_from_slice(&(payload.len() as u64).to_le_bytes());
     out.extend_from_slice(MAGIC_TAIL);
     Ok(out)
+}
+
+// ---------------------------------------------------------------- stub 模板检测（发布链门禁）
+
+/// 学生端 stub（模板）的密钥状态。
+///
+/// 发布链（`make-release-zip` / `build_exe` / `verify-embed` / 发布预检）在选模板时
+/// **必须拒绝 [`StubKeyState::Embedded`]**：那说明模板是拿真实 `K_manifest` 编译过的
+/// 学生端，打进公开 Release 等于把该场的 header 加密密钥与答题卡 IKM 一起发出去；
+/// 即便不是真实密钥，用它打出的包也会在学生机上报
+/// 「编译期嵌入的 K_manifest 与包内嵌的不一致」。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StubKeyState {
+    /// 明确未内嵌密钥（`EXAMKEY:PLAIN` 标记）：可作发布模板。
+    Plain,
+    /// 内嵌了密钥（`EXAMKEY:EMBEDDED` 标记）：**不得**作发布模板。
+    Embedded,
+    /// 没有密钥状态标记：不是本项目 client 产物、版本过旧，或 AppImage（内容被压缩）。
+    Unknown,
+}
+
+/// 在字节流里查找子串。
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return None;
+    }
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+/// AppImage type-2 的魔数在 ELF e_ident 偏移 8 处：`AI\x02`。
+///
+/// AppImage 里的 client 二进制被 squashfs 压缩，标记扫描不可靠
+/// （外层 runtime 里可能恰好有 `EXAMKEY:PLAIN` 字符串，也可能是旧 runtime 的残留），
+/// 所以不能把 AppImage 当成可静态确认的模板。
+fn is_appimage(bytes: &[u8]) -> bool {
+    bytes.get(8..11) == Some(b"AI\x02".as_slice())
+}
+
+/// 只看字节：扫描学生端二进制里的密钥状态标记。
+///
+/// 标记约定来自 client `keys.rs::KEY_STATE_MARKER`：同一时刻只会出现
+/// `EXAMKEY:PLAIN` 或 `EXAMKEY:EMBEDDED` 其中之一（那里用 `#[used] static` +
+/// 常量折叠保证互斥，两个都出现是历史 bug）。AppImage 被 squashfs 压缩、
+/// 标记不可见，返回 `Unknown` 而不是 `Plain`——不能把「读不到」当成「没有」。
+pub fn stub_key_state(bytes: &[u8]) -> StubKeyState {
+    // AppImage 的内容被压缩，标记扫描不可靠：一律 Unknown，由调用方按
+    // 「这笔 AppImage 是不是本仓库构建流水线刚产出的」自行决定。
+    if is_appimage(bytes) {
+        return StubKeyState::Unknown;
+    }
+    let embedded = find_subslice(bytes, b"EXAMKEY:EMBEDDED").is_some();
+    let plain = find_subslice(bytes, b"EXAMKEY:PLAIN").is_some();
+    match (embedded, plain) {
+        // 两个标记同时出现说明二进制状态自相矛盾（历史误判 bug），按更保守的 Embedded 处理：
+        // 发布链会因此拒绝，宁可让维护者查清楚，也不发一个状态不明的模板。
+        (true, _) => StubKeyState::Embedded,
+        (false, true) => StubKeyState::Plain,
+        (false, false) => StubKeyState::Unknown,
+    }
+}
+
+/// stub 是否内嵌了 K_manifest（发布链必须拒绝的模板状态）。
+pub fn stub_has_embedded_key(bytes: &[u8]) -> bool {
+    stub_key_state(bytes) == StubKeyState::Embedded
+}
+
+/// 文件版本：stub 是否内嵌了 K_manifest（供脚本/发布链直接调用）。
+pub fn is_embedded_stub(path: &Path) -> std::io::Result<bool> {
+    Ok(stub_has_embedded_key(&std::fs::read(path)?))
+}
+
+/// stub 是否已经是打包好的学生端（**含尾部被截断的旧包**）。
+///
+/// 判定两步：
+/// 1. 文件以 `EXAMTAIL` 结尾 —— 完整包；
+/// 2. 否则在文件任意位置找「结构自洽的 payload 头」：`EXAMPKG3` + 受支持版本 +
+///    合理的 header 长度 + 合法密钥区。被截断 16 字节的旧包 payload 仍完整，
+///    因此会命中；普通 client 二进制里虽有 `EXAMPKG3` 字符串常量，但紧跟的字节
+///    无法同时满足这些结构约束，不会误判（单测用典型 client 常量片段守护）。
+pub fn looks_already_packed(bytes: &[u8]) -> bool {
+    if bytes.len() >= MAGIC_TAIL.len() && bytes.ends_with(MAGIC_TAIL) {
+        return true;
+    }
+    let mut search_from = 0usize;
+    while let Some(rel) = find_subslice(&bytes[search_from..], MAGIC) {
+        let at = search_from + rel;
+        if plausible_payload_header(&bytes[at..]) {
+            return true;
+        }
+        search_from = at + 1;
+    }
+    false
+}
+
+/// 判断 `rest`（从一处 `EXAMPKG3` 开始）是否像一个真实 payload 的头。
+///
+/// 不能只看魔数：client 二进制里就有 `EXAMPKG3`/`EXAMTAIL` 常量。
+/// 真实 payload 的头部字段必须自洽：
+/// - 版本在支持范围内；
+/// - header 密文长度合理（AES-GCM 至少 28 字节，JSON header 实际远大于 32）；
+/// - 密钥区长度只能是 0（未内嵌）或 `KEY_AREA_LEN`，内嵌时必须以 `EXAMKEY1` 开头；
+/// - 整个「头部 + 密钥区」必须真的落在文件内。
+fn plausible_payload_header(rest: &[u8]) -> bool {
+    const MIN_HEADER_CT_LEN: usize = 32; // 少于 nonce(12)+tag(16) 不可能是 AEAD 密文
+    if rest.len() < 20 {
+        return false;
+    }
+    let version = u32::from_le_bytes(rest[8..12].try_into().expect("4 字节"));
+    if !(MIN_SUPPORTED_VERSION..=VERSION).contains(&version) {
+        return false;
+    }
+    let header_len = u32::from_le_bytes(rest[12..16].try_into().expect("4 字节")) as usize;
+    if header_len < MIN_HEADER_CT_LEN {
+        return false;
+    }
+    let key_off = 16 + header_len;
+    // header 区必须落在文件内（留出 key_len 字段）。
+    if rest.len() < key_off + 4 {
+        return false;
+    }
+    let key_len =
+        u32::from_le_bytes(rest[key_off..key_off + 4].try_into().expect("4 字节")) as usize;
+    if key_len != 0 && key_len != KEY_AREA_LEN {
+        return false;
+    }
+    // 头 + 密钥区必须完整落在文件内（截断在密钥区中间时不能继续切片/panic）。
+    let Some(key_area_end) = key_off.checked_add(4 + key_len) else {
+        return false;
+    };
+    if rest.len() <= key_area_end {
+        return false;
+    }
+    if key_len != 0 && rest[key_off + 4..key_off + 4 + KEY_MAGIC.len()] != *KEY_MAGIC {
+        return false;
+    }
+    // 头 + 密钥区之后至少要有一点数据区（真实包至少有一场的加密题库数据）。
+    true
 }
 
 /// 把清单里的 `file` 归一成候选键（仅文件名去 `.json`）。
@@ -1092,7 +1276,7 @@ pub fn extract_payload(exe_bytes: &[u8]) -> Result<&[u8], ContainerError> {
 /// 返回：
 /// - `Ok(Some(k))`：包内嵌了密钥，学生端可直接用；
 /// - `Ok(None)`：包未内嵌密钥（`--no-embed-key` 打的包），学生需提供 master；
-/// - `Err(_)`：payload 本身损坏。
+/// - `Err(_)`：payload 本身损坏（**包括「有密钥区但被改坏」**）。
 ///
 /// 这是学生端**双击即可运行**的关键：密钥随包分发，不需要教师重新编译 client。
 pub fn embedded_k_manifest(payload: &[u8]) -> Result<Option<[u8; 32]>, ContainerError> {
@@ -1119,7 +1303,16 @@ pub fn embedded_k_manifest(payload: &[u8]) -> Result<Option<[u8; 32]>, Container
     if end > payload.len() {
         return Err(ContainerError::Format("key 区长度越界".into()));
     }
-    Ok(read_key_area(&payload[key_off + 4..end]))
+    // P3-1：key_len > 0 但密钥区魔数/长度不对时，不能静默当成「未内嵌密钥」——
+    // 那会让「包已损坏」显示成「请投放 kmanifest.txt」，把排障引向错误方向。
+    read_key_area(&payload[key_off + 4..end])
+        .map(Some)
+        .ok_or_else(|| {
+            ContainerError::Format(format!(
+                "包内密钥区损坏（key_len={key_len}，应为 {KEY_AREA_LEN} 且以 EXAMKEY1 开头），\
+             考试包可能已损坏或被篡改，请让老师重新打包"
+            ))
+        })
 }
 
 pub fn parse_header<'a>(
@@ -1328,6 +1521,156 @@ mod tests {
         assert!(out.ends_with(MAGIC_TAIL));
     }
 
+    /// P3-9：**把旧包最后 16 字节截掉**当 stub 也必须拒绝。
+    ///
+    /// 旧实现只查文件尾部 8 字节的 `EXAMTAIL`：截断后尾部魔数消失，builder 不报错，
+    /// 旧 payload（含旧 K_manifest 密钥区、全部信封、题库密文）完整留在新 exe 中间。
+    #[test]
+    fn truncated_packed_stub_is_rejected() {
+        let banks = vec![bank("math", 20)];
+        let sessions = vec![session(1, vec![2021001])];
+        let payload = build_payload(&master(), &banks, &sessions, SALT, kdf(), true).unwrap();
+        let packed = append_payload_to_exe(b"MZ real stub bytes", &payload).unwrap();
+        // 完整包：尾部魔数判定
+        assert!(looks_already_packed(&packed));
+        // 去掉 payload_len(8) + EXAMTAIL(8)
+        let truncated = &packed[..packed.len() - 16];
+        assert!(!truncated.ends_with(MAGIC_TAIL), "前提：截断后尾部已无魔数");
+        assert!(
+            looks_already_packed(truncated),
+            "截断的旧包必须被识别为已打包（不能当模板）"
+        );
+        let err = append_payload_to_exe(truncated, b"new payload").unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("stub-template") && msg.contains("payload"),
+            "错误信息必须说明原因并给出可操作建议: {msg}"
+        );
+    }
+
+    /// 普通 stub 里也含 `EXAMPKG3` / `EXAMTAIL` / `EXAMKEY1` 常量（client 要解析自身尾部），
+    /// 不能被「全文件搜字符串」误判成已打包。
+    #[test]
+    fn plain_stub_with_payload_constants_is_not_misdetected() {
+        let stub = b"MZ\x90\x00 fake client: EXAMPKG3 EXAMTAIL EXAMKEY1 EXAMKEY:PLAIN EES-CAPABILITY:capture-guard-v1".to_vec();
+        assert!(
+            !looks_already_packed(&stub),
+            "普通 stub 的常量字符串不能被当成已内嵌 payload"
+        );
+        assert_eq!(stub_key_state(&stub), StubKeyState::Plain);
+        append_payload_to_exe(&stub, b"payload").expect("普通 stub 必须可以打包");
+    }
+
+    /// S-P2-2：密钥状态标记检测（发布链门禁用）。
+    #[test]
+    fn stub_key_state_detects_markers() {
+        assert_eq!(
+            stub_key_state(b"MZ EXAMKEY:EMBEDDED ..."),
+            StubKeyState::Embedded
+        );
+        assert_eq!(stub_key_state(b"MZ EXAMKEY:PLAIN ..."), StubKeyState::Plain);
+        assert_eq!(stub_key_state(b"MZ no markers"), StubKeyState::Unknown);
+        // AppImage：内容被压缩，读不到标记 -> Unknown（不能当成 Plain 放行，也不能当 Embedded 拒绝）
+        let mut appimage = b"\x7fELF\x02\x01\x01\x00AI\x02 rest".to_vec();
+        appimage.extend_from_slice(b"EXAMKEY:PLAIN");
+        assert_eq!(stub_key_state(&appimage), StubKeyState::Unknown);
+        // 两个标记同时出现（历史误判 bug）：按更保守的 Embedded 处理
+        assert_eq!(
+            stub_key_state(b"EXAMKEY:PLAIN EXAMKEY:EMBEDDED"),
+            StubKeyState::Embedded
+        );
+        assert!(stub_has_embedded_key(b"EXAMKEY:EMBEDDED"));
+        assert!(!stub_has_embedded_key(b"EXAMKEY:PLAIN"));
+    }
+
+    /// S-P2-2：`is_embedded_stub` 从文件读并判定；发布链脚本用它即可。
+    #[test]
+    fn is_embedded_stub_reads_file() {
+        let dir = tmp_dir("stub-state");
+        let plain = dir.join("plain.exe");
+        let embedded = dir.join("embedded.exe");
+        std::fs::write(&plain, b"MZ EXAMKEY:PLAIN").unwrap();
+        std::fs::write(&embedded, b"MZ EXAMKEY:EMBEDDED").unwrap();
+        assert!(!is_embedded_stub(&plain).unwrap());
+        assert!(is_embedded_stub(&embedded).unwrap());
+        assert!(is_embedded_stub(&dir.join("missing.exe")).is_err());
+    }
+
+    /// P3-1：「有密钥区但被改坏」必须报错，不能静默当成「未内嵌密钥」。
+    #[test]
+    fn corrupted_key_area_is_rejected() {
+        let banks = vec![bank("math", 20)];
+        let payload = build_payload(
+            &master(),
+            &banks,
+            &[session(1, vec![2021001])],
+            SALT,
+            kdf(),
+            true,
+        )
+        .unwrap();
+        let header_len = u32::from_le_bytes(payload[12..16].try_into().unwrap()) as usize;
+        let key_len_off = 16 + header_len;
+        let key_area_off = key_len_off + 4;
+
+        // 1) 密钥区长度被改成 33（不足 KEY_AREA_LEN）
+        let mut bad_len = payload.clone();
+        bad_len[key_len_off..key_len_off + 4].copy_from_slice(&33u32.to_le_bytes());
+        let err = embedded_k_manifest(&bad_len).unwrap_err();
+        assert!(
+            err.to_string().contains("密钥区损坏"),
+            "长度不符必须报「密钥区损坏」: {err}"
+        );
+
+        // 2) 魔数被改坏（长度还是 40）
+        let mut bad_magic = payload.clone();
+        bad_magic[key_area_off] ^= 0xff;
+        let err = embedded_k_manifest(&bad_magic).unwrap_err();
+        assert!(
+            err.to_string().contains("密钥区损坏"),
+            "魔数不符必须报「密钥区损坏」: {err}"
+        );
+
+        // 3) 未内嵌密钥的包仍然是 Ok(None)（不能被当成损坏）
+        let no_key = build_payload(
+            &master(),
+            &banks,
+            &[session(1, vec![2021001])],
+            SALT,
+            kdf(),
+            false,
+        )
+        .unwrap();
+        assert_eq!(embedded_k_manifest(&no_key).unwrap(), None);
+    }
+
+    /// P3-4：不可信文件读取必须带大小上限，超限直接拒绝（不分配内存）。
+    #[test]
+    fn read_file_capped_rejects_oversized_file() {
+        let dir = tmp_dir("capped-read");
+        let path = dir.join("big.eea");
+        std::fs::write(&path, vec![0u8; 64]).unwrap();
+        let err = read_file_capped(&path, 4, "答题卡").unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("异常大") && msg.contains("答题卡"),
+            "超限错误必须说明是什么文件、多大: {msg}"
+        );
+        let bytes = read_file_capped(&path, 1024, "答题卡").unwrap();
+        assert_eq!(bytes.len(), 64);
+        assert!(read_file_capped(&dir.join("missing.eea"), 1024, "答题卡").is_err());
+    }
+
+    /// 测试写盘只在 `target/` 下（仓库约定，禁止 `std::env::temp_dir()`）。
+    fn tmp_dir(name: &str) -> std::path::PathBuf {
+        let dir = std::path::Path::new("target")
+            .join("container-tests")
+            .join(name);
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
     /// 不带时区偏移的时间必须拒绝（否则被当成 UTC，静默偏移 8 小时）。
     #[test]
     fn validate_sessions_requires_explicit_offset() {
@@ -1395,6 +1738,41 @@ mod tests {
         assert!(!has_explicit_offset("2026-10-23T11:00:00"));
         assert!(!has_explicit_offset("2026-10-23"));
         assert!(!has_explicit_offset("2026-10-23T11:00:00+8"));
+    }
+
+    /// S-P2-1：运行期严格解析入口必须拒绝无时区/非法偏移，并给出可行动错误。
+    #[test]
+    fn parse_session_window_is_strict_and_actionable() {
+        // 合法：Z / +08:00 / +0800 都接受
+        let (s, e) =
+            parse_session_window(1, "2026-12-20T09:00:00+08:00", "2026-12-20T11:00:00+08:00")
+                .unwrap();
+        assert_eq!(e - s, 2 * 3600);
+        assert!(parse_session_window(1, "2026-12-20T01:00:00Z", "2026-12-20T03:00:00Z").is_ok());
+        assert!(
+            parse_session_window(1, "2026-12-20T09:00:00+0800", "2026-12-20T11:00:00+0800").is_ok()
+        );
+
+        // 无时区：拒绝，错误里必须带场次号 + 可行动提示
+        let err =
+            parse_session_window(7, "2026-12-20T09:00:00", "2026-12-20T11:00:00").unwrap_err();
+        assert!(
+            err.contains("场次 #7") && err.contains("时区"),
+            "错误必须指出哪一场、缺什么: {err}"
+        );
+
+        // 非法偏移：单独一类错误，指出合法范围
+        let err = parse_session_window(3, "2026-12-20T09:00:00+15:00", "2026-12-20T11:00:00+08:00")
+            .unwrap_err();
+        assert!(
+            err.contains("场次 #3") && err.contains("偏移"),
+            "非法偏移错误必须可行动: {err}"
+        );
+
+        // 结束不晚于开始仍然是独立错误
+        let err = parse_session_window(1, "2026-12-20T11:00:00+08:00", "2026-12-20T11:00:00+08:00")
+            .unwrap_err();
+        assert!(err.contains("晚于开始"), "{err}");
     }
 
     use crate::model::{ExamBank, Question, SessionExam};

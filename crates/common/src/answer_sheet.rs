@@ -37,8 +37,17 @@ pub const MIN_SUPPORTED_VERSION: u32 = 1;
 pub const FP_LEN: usize = 64;
 /// HKDF 用途标签。
 const HKDF_INFO: &str = "ees-answer-sheet-v1";
-/// 整张答题卡答案总字节上限：1 MiB 单题 × 多题时防止无界内存。
+/// 整张答题卡**答案内容**总字节上限：防止伪造/畸形卡把解析内存放大。
+///
+/// 注意这**不是**「单题上限」：格式层只限制整卡合计 16 MiB。
+/// 「单题上限」是客户端输入控件自己的限制（代码题 1 MiB、问答 5000 字符、
+/// 填空/改错仅受整卡合计限制），非客户端写入的卡只受这里的整卡限制。
 pub const MAX_TOTAL_ANSWER_BYTES: usize = 16 * 1024 * 1024;
+/// 单个 `.eea` 文件字节上限（明文头 + 密文 + JSON 开销）。
+///
+/// 与 [`MAX_TOTAL_ANSWER_BYTES`] 是两个层次：这里是文件层 DoS 上限
+/// （教师机读卡前先判长度），16 MiB 是格式层答案内容上限。
+pub const MAX_ANSWER_SHEET_FILE_BYTES: usize = 64 * 1024 * 1024;
 
 /// 答题卡错误。
 #[derive(Debug, thiserror::Error)]
@@ -97,6 +106,12 @@ pub struct AnswerSheet {
     /// 为什么要写进答题卡：切屏审计是**同目录的另一个 JSONL 文件**，老师收卡时
     /// 可能只拿走 `.eea`；把次数写进卡里并随交卷冻结，学生事后删改审计文件也
     /// 影响不了这一项。仅作考务参考，不参与判分，不影响试卷指纹。
+    ///
+    /// **口径边界（P3-8）**：这一项只保证「改 JSONL 不影响卡里的值」。
+    /// `.eea` 的加密密钥由 `K_manifest` 派生，而 `K_manifest` 就在学生端包里
+    /// （R-01/R-02 已接受它可被提取），因此持有 `K_manifest` 的人可以解密、
+    /// 改值、重新封装这张卡——这属于 R-02「答题卡可重封」的已接受边界，
+    /// 不是本字段能防住的。别把「冻结」宣传成防篡改。
     ///
     /// 兼容性：字段是新加的，**旧卡没有它时 serde default 为 0**（旧版本学生端
     /// 不记录切屏，视为零次）；旧版 builder/校验工具反序列化时会忽略未知字段，
@@ -392,6 +407,15 @@ pub fn read_header(bytes: &[u8]) -> Result<AnswerFileHeader, AnswerSheetError> {
 /// 解密并校验答题卡。
 pub fn open(k_manifest: &[u8; 32], bytes: &[u8]) -> Result<AnswerSheet, AnswerSheetError> {
     const HEAD: usize = 8 + 4 + 8 + 4 + FP_LEN;
+    // 文件层 DoS 上限：调用方可能已经把整个文件读进内存（教师工具读学生交来的卡），
+    // 但格式层也要自己兜一道，别让「读到超大盘」只是调用方的责任。
+    if bytes.len() > MAX_ANSWER_SHEET_FILE_BYTES {
+        return Err(AnswerSheetError::BadContent(format!(
+            "答题卡文件异常大（{} 字节，上限 {} 字节），疑似损坏或伪造",
+            bytes.len(),
+            MAX_ANSWER_SHEET_FILE_BYTES
+        )));
+    }
     let header = read_header(bytes)?;
     if header.paper_fingerprint.len() != FP_LEN {
         return Err(AnswerSheetError::BadFingerprint);
@@ -623,6 +647,24 @@ mod tests {
         let half = MAX_TOTAL_ANSWER_BYTES / 2 + 1;
         s.answers = vec![Some("x".repeat(half)), Some("x".repeat(half))];
         assert!(matches!(s.validate(), Err(AnswerSheetError::BadContent(_))));
+    }
+
+    /// P3-4：`open` 自己也要兜文件层 DoS 上限，不能只依赖调用方 `fs::read` 前判大小。
+    ///
+    /// 这里构造「超过 64 MiB 的假卡」会真的分配一块 64 MiB 内存（测试机可承受），
+    /// 断言它在解密前就被拒绝、错误信息说明「异常大」。
+    #[test]
+    fn oversized_file_is_rejected_before_decrypt() {
+        let bytes = vec![0u8; MAX_ANSWER_SHEET_FILE_BYTES + 1];
+        let err = open(&[9u8; 32], &bytes).unwrap_err();
+        assert!(
+            matches!(err, AnswerSheetError::BadContent(_)),
+            "应是内容错误（异常大）而不是解密失败: {err}"
+        );
+        assert!(
+            err.to_string().contains("异常大"),
+            "错误信息必须说明文件异常大: {err}"
+        );
     }
 
     #[test]

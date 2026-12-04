@@ -477,8 +477,23 @@ pub fn verify_signed_token(config: &TimeConfig, body: &str, nonce: &str) -> Resu
         Signature::from_slice(&sig_raw).map_err(|_| "时间令牌签名长度不是 64 字节".to_string())?;
     key.verify(format!("{}:{}", token.t, token.n).as_bytes(), &sig)
         .map_err(|_| "时间令牌签名验证失败".to_string())?;
+    // `t` 由时间令牌服务给出，但「服务本身正确」不在协议保证范围内
+    // （私钥持有者/被控服务可以签任意值）。极端值会让下游时间格式化
+    // 溢出：debug 构建直接 panic、release 静默回绕成离谱时间。
+    // 这里按「现实中的考场时间」限幅，超出即拒绝（门禁 fail-closed）。
+    if !(MIN_TOKEN_UNIX..MAX_TOKEN_UNIX).contains(&token.t) {
+        return Err(format!(
+            "时间令牌的时间 t={} 超出允许范围（{} ~ {}，即 2000–2100 年）",
+            token.t, MIN_TOKEN_UNIX, MAX_TOKEN_UNIX
+        ));
+    }
     Ok(token.t)
 }
+
+/// 签名时间令牌允许的时间下限：2000-01-01T00:00:00Z。
+const MIN_TOKEN_UNIX: u64 = 946_684_800;
+/// 签名时间令牌允许的时间上限：2100-01-01T00:00:00Z（开区间）。
+const MAX_TOKEN_UNIX: u64 = 4_102_444_800;
 
 fn make_nonce() -> String {
     // 16 字节 = 32 位 hex，与协议文档/服务端示例一致。
@@ -514,11 +529,24 @@ pub fn fetch_signed_time(config: &TimeConfig) -> Result<NetworkTime, String> {
 }
 
 /// 解析 HTTP `Date` 头（RFC 7231 IMF-fixdate）。
+///
+/// **必须带 `GMT`（或 `UTC`）时区标记**：`Date` 头来自网络、是不可信输入。
+/// 旧实现只取日/月/年/时分秒、从不看第 5 段，于是
+/// `Sun, 06 Nov 1994 08:49:37 +0800` 会被当成 GMT 解释——真实时间差 8 小时，
+/// 三源里只要有一个源/中间设备返回非 GMT 写法，就会把门禁拉向误锁（可用性）
+/// 或掩盖真实的分歧（安全方向仍 fail-closed，但口径不一致）。
 fn parse_http_date(s: &str) -> Option<u64> {
     let s = s.trim();
     let rest = s.split_once(", ").map(|(_, r)| r).unwrap_or(s);
     let parts: Vec<&str> = rest.split_whitespace().collect();
-    if parts.len() < 5 {
+    // IMF-fixdate 精确形状：`06 Nov 1994 08:49:37 GMT`（去掉可选的 `Sun, `）。
+    // 多一段/少一段都不接受：多余字段可能正是 `+0800` 这类非法时区。
+    if parts.len() != 5 {
+        return None;
+    }
+    // 时区标记只认 GMT/UTC。RFC 7231 允许 obs-date 的 `UTC` 变体；
+    // 其余写法（`+0800`、`CST`、缺失）一律拒绝。
+    if parts[4] != "GMT" && parts[4] != "UTC" {
         return None;
     }
     let day: i64 = parts[0].parse().ok()?;
@@ -779,8 +807,22 @@ pub fn format_unix_utc(unix: u64) -> String {
 }
 
 /// 按指定时区偏移（秒）格式化。纯函数，便于跨时区测试。
+///
+/// 超出可表示范围的时间戳（不可信输入：签名令牌 `t`、包内 header、极端测试值）
+/// 返回人类可读的占位文本，而不是让 `unix as i64 + offset` 在 debug 构建下溢出 panic
+/// （release 下则静默回绕成离谱年份）。门禁判定本身仍由调用方按 fail-closed 处理。
 pub fn format_unix_at_offset(unix: u64, offset_secs: i32) -> String {
-    let shifted = unix as i64 + offset_secs as i64;
+    // 与 `parse_rfc3339` / `parse_http_date` 的年份范围（1..=9999）对齐。
+    const MIN_FORMATTABLE_UNIX: i64 = -62_135_596_800; // 0001-01-01T00:00:00Z
+    const MAX_FORMATTABLE_UNIX: i64 = 253_402_300_799; // 9999-12-31T23:59:59Z
+    let shifted = i64::try_from(unix)
+        .ok()
+        .and_then(|u| u.checked_add(offset_secs as i64));
+    let Some(shifted) =
+        shifted.filter(|v| (MIN_FORMATTABLE_UNIX..=MAX_FORMATTABLE_UNIX).contains(v))
+    else {
+        return format!("（时间戳 {unix} 超出可显示范围）");
+    };
     let days = shifted.div_euclid(86400);
     let secs = shifted.rem_euclid(86400);
     let (y, m, d) = civil_from_days(days);
@@ -1184,6 +1226,28 @@ mod tests {
         assert!(parse_http_date("Sun, 06 Xxx 1994 08:49:37 GMT").is_none());
     }
 
+    /// P3-3：`Date` 头必须带时区标记，且只认 `GMT` / `UTC`。
+    ///
+    /// 旧实现从不检查第 5 段：`Sun, 06 Nov 1994 08:49:37 +0800` 会被当成 GMT，
+    /// 真实时间差 8 小时。时区标记缺失/非法一律拒绝（该源不可信，交给其它源）。
+    #[test]
+    fn parse_http_date_requires_gmt_timezone() {
+        assert_eq!(parse_http_date("Sun, 06 Nov 1994 08:49:37 +0800"), None);
+        assert_eq!(parse_http_date("Sun, 06 Nov 1994 08:49:37 -0500"), None);
+        assert_eq!(parse_http_date("Sun, 06 Nov 1994 08:49:37 CST"), None);
+        assert_eq!(parse_http_date("Sun, 06 Nov 1994 08:49:37"), None);
+        assert_eq!(parse_http_date("Sun, 06 Nov 1994 08:49:37 GMT extra"), None);
+        // 标准写法与 RFC 7231 的 UTC 变体接受
+        assert_eq!(
+            parse_http_date("Sun, 06 Nov 1994 08:49:37 GMT"),
+            Some(784111777)
+        );
+        assert_eq!(
+            parse_http_date("Sun, 06 Nov 1994 08:49:37 UTC"),
+            Some(784111777)
+        );
+    }
+
     /// 东八区：UTC 时间 +8 小时，日期可能跨天。
     #[test]
     fn format_at_offset_shifts_correctly() {
@@ -1201,6 +1265,20 @@ mod tests {
             format_unix_at_offset(t, -(12 * 3600)),
             "2023-12-31 12:00:00"
         );
+    }
+
+    /// P3-2：极端时间戳不能让格式化路径在 debug 构建下溢出 panic。
+    ///
+    /// 触发源是不可信输入（签名令牌 `t`、包内 header、测试里的极端 now）。
+    /// 门禁本身仍 fail-closed；格式化只负责别 panic、给出可读占位。
+    #[test]
+    fn format_extreme_unix_does_not_panic() {
+        for t in [u64::MAX, i64::MAX as u64, u64::MAX - 1] {
+            let s = format_unix_at_offset(t, 0);
+            assert!(s.contains("超出可显示范围"), "t={t}: {s}");
+            let _ = format_unix_utc(t);
+            let _ = format_unix_local_zoned(t);
+        }
     }
 
     #[test]
@@ -1347,12 +1425,30 @@ pub fn decide_session(
     }
 }
 
-/// 解析 RFC3339 时间（供构建期校验与门禁用）。
+/// 严格 RFC3339 解析失败的原因。
+///
+/// **运行期解析包内时间必须用严格入口**（`parse_rfc3339_strict_checked`），
+/// 且错误要能直接解释给学生/老师：要区分「根本没带时区」与「时区写法非法」，
+/// 否则他们只会看到一句「时间格式错误」而不知道下一步做什么。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum Rfc3339StrictError {
+    #[error(
+        "时间缺少显式时区偏移：无偏移会被当作 UTC（UTC+8 考场会整体偏 8 小时）。\
+         请写成 2026-12-20T09:00:00+08:00 或 2026-12-20T01:00:00Z"
+    )]
+    MissingTimezone,
+    #[error("时区偏移非法：只接受 -14:00 ~ +14:00（分钟 00~59），如 +08:00、-05:30、Z")]
+    InvalidOffset,
+    #[error("时间不是合法 RFC3339：正确形式如 2026-12-20T09:00:00+08:00 或 2026-12-20T01:00:00Z")]
+    Invalid,
+}
+
+/// 解析 RFC3339 时间（**宽松**，仅用于兼容旧产物/构建期历史数据）。
 ///
 /// 支持 `2026-12-20T09:00:00+08:00`、`...Z`、`2026-12-20 09:00:00+08:00`。
 ///
 /// **注意**：为了兼容旧包，这里对「没有时区偏移」的时间按 UTC 解释（见
-/// [`parse_rfc3339_strict`] 的说明）。新调用点请优先用严格版本。
+/// [`parse_rfc3339_strict`] 的说明）。运行期从包/网络读到的时间**不得**用这个入口。
 pub fn parse_rfc3339(s: &str) -> Option<u64> {
     parse_rfc3339_impl(s, false)
 }
@@ -1364,8 +1460,43 @@ pub fn parse_rfc3339(s: &str) -> Option<u64> {
 /// 构建期已有一道校验（`container::has_explicit_offset`），但包内 header 的时间是
 /// 可被重加密的（R-04），运行期从包里读到的时间也必须按同一口径解释——用这个入口。
 /// 旧包的兼容只走 `parse_rfc3339`。
+///
+/// 需要「可行动的错误」时用 [`parse_rfc3339_strict_checked`]。
 pub fn parse_rfc3339_strict(s: &str) -> Option<u64> {
     parse_rfc3339_impl(s, true)
+}
+
+/// **运行期入口**：严格解析，并把失败原因分类成可行动的错误。
+///
+/// 客户端 `workflow` / 服务端从包内 header 读时间窗时必须用这个函数
+/// （而不是返回 `Option` 的版本）：包内时间来自不可信输入（R-04 可重加密），
+/// 失败要 fail-closed，且错误里要能看出是「缺时区」还是「格式/偏移非法」。
+///
+/// 合法写法：`2026-12-20T09:00:00+08:00`、`2026-12-20T01:00:00Z`、
+/// `2026-12-20T09:00:00+0800`、`2026-12-20 09:00:00+08:00`。
+pub fn parse_rfc3339_strict_checked(s: &str) -> Result<u64, Rfc3339StrictError> {
+    match parse_rfc3339_impl(s, true) {
+        Some(t) => Ok(t),
+        None => Err(classify_strict_parse_failure(s)),
+    }
+}
+
+/// 严格解析失败时区分「缺时区」/「偏移非法」/「格式非法」，供可行动报错使用。
+///
+/// 判据：宽松版能解析 ⇒ 唯一缺的是显式时区（最确定的结论）；
+/// 宽松版也失败 ⇒ 时间部分带 `±…` 的才是偏移非法（例如 +15:00、-1:00、+08:60）；
+/// 带 `Z` 或什么都没带而仍失败，说明日期/时分秒本身非法（例如 2026-02-31、25:00）。
+fn classify_strict_parse_failure(s: &str) -> Rfc3339StrictError {
+    if parse_rfc3339_impl(s, false).is_some() {
+        return Rfc3339StrictError::MissingTimezone;
+    }
+    let trimmed = s.trim();
+    let rest = trimmed.split_once(['T', ' ']).map(|(_, r)| r).unwrap_or("");
+    if rest.contains('+') || rest.contains('-') {
+        Rfc3339StrictError::InvalidOffset
+    } else {
+        Rfc3339StrictError::Invalid
+    }
 }
 
 fn parse_rfc3339_impl(s: &str, require_offset: bool) -> Option<u64> {
@@ -1543,6 +1674,17 @@ mod gate_tests {
         );
     }
 
+    /// P3-2：极端 now 进入 decide_session 的错误分支时也必须能格式化（而不是 panic）。
+    #[test]
+    fn decide_session_extreme_now_does_not_panic() {
+        let s = [win(1, T0900, T1100)];
+        let err = decide_session(&s, None, u64::MAX).unwrap_err();
+        assert!(
+            err.to_string().contains("超出可显示范围"),
+            "极端 now 的错误信息应给出占位而不是 panic: {err}"
+        );
+    }
+
     #[test]
     fn overlapping_windows_pick_smallest_id_and_flag() {
         let s = [win(5, T0900, T1100), win(3, T0900, T1100)];
@@ -1608,6 +1750,98 @@ mod gate_tests {
         assert_eq!(parse_rfc3339_strict("2026-12-20"), None);
         assert_eq!(parse_rfc3339_strict("not-a-date"), None);
         assert_eq!(parse_rfc3339_strict("2026-02-31T00:00:00Z"), None);
+    }
+
+    /// S-P2-1：运行期严格入口把失败原因分类成可行动错误（客户端/服务端调用点用）。
+    #[test]
+    fn parse_rfc3339_strict_checked_classifies_failures() {
+        use Rfc3339StrictError::*;
+
+        // 合法：Z / ±HH:MM / ±HHMM / 空格分隔的日期时间
+        for ok in [
+            "2026-12-20T09:00:00+08:00",
+            "2026-12-20T09:00:00+0800",
+            "2026-12-20T01:00:00Z",
+            "2026-12-20 09:00:00+08:00",
+        ] {
+            assert_eq!(
+                parse_rfc3339_strict_checked(ok),
+                Ok(T0900),
+                "合法时间必须接受: {ok}"
+            );
+        }
+
+        // 缺时区：错误必须指出「时区」，而不是笼统的格式错误
+        for missing in ["2026-12-20T09:00:00", "2026-12-20 09:00:00"] {
+            let err = parse_rfc3339_strict_checked(missing).unwrap_err();
+            assert_eq!(err, MissingTimezone, "{missing} 应判为缺时区");
+            assert!(
+                err.to_string().contains("时区"),
+                "缺时区错误必须点明时区: {err}"
+            );
+        }
+
+        // 偏移非法：单独一类，错误指出合法范围
+        for bad in [
+            "2026-12-20T09:00:00+15:00",
+            "2026-12-20T09:00:00+14:59",
+            "2026-12-20T09:00:00-1:00",
+            "2026-12-20T09:00:00+08:60",
+            "2026-12-20T09:00:00+８0",
+        ] {
+            let err = parse_rfc3339_strict_checked(bad).unwrap_err();
+            assert_eq!(err, InvalidOffset, "{bad} 应判为偏移非法");
+            assert!(
+                err.to_string().contains("偏移"),
+                "偏移错误必须点明偏移: {err}"
+            );
+        }
+
+        // 其它格式/日历非法
+        for bad in ["not-a-date", "2026-12-20", "2026-02-31T00:00:00Z"] {
+            assert_eq!(
+                parse_rfc3339_strict_checked(bad),
+                Err(Invalid),
+                "{bad} 应判为格式非法"
+            );
+        }
+    }
+
+    /// S-P2-1 兼容性：旧包（v6/v7）里合法时间的**黄金样例**必须仍按严格入口解析成功。
+    ///
+    /// 样例取自 `crates/client/src/workflow.rs::unlocks_legacy_v6_v7_packages`
+    /// 的旧包 fixture（v6/v7 构建期已有显式时区校验，所以它们都带偏移）。
+    /// 期望值是独立手算的 Unix 秒（不是用被测函数算出来的），防止解析器悄悄改语义。
+    #[test]
+    fn legacy_package_times_parse_strictly_as_golden() {
+        // 2026-01-01T09:00:00+08:00 == 2026-01-01T01:00:00Z
+        assert_eq!(
+            parse_rfc3339_strict_checked("2026-01-01T09:00:00+08:00"),
+            Ok(1_767_229_200)
+        );
+        // 2026-12-31T11:00:00+08:00 == 2026-12-31T03:00:00Z
+        assert_eq!(
+            parse_rfc3339_strict_checked("2026-12-31T11:00:00+08:00"),
+            Ok(1_798_686_000)
+        );
+        // 旧包另一种常见的 Z 写法：2026-10-23T11:00:00+08:00 == 03:00Z
+        assert_eq!(
+            parse_rfc3339_strict_checked("2026-10-23T03:00:00Z"),
+            Ok(1_792_724_400)
+        );
+        // 同一个值用 `+0800`（旧清单也用过）必须等价
+        assert_eq!(
+            parse_rfc3339_strict_checked("2026-10-23T11:00:00+0800"),
+            Ok(1_792_724_400)
+        );
+        // 宽松入口对这些合法时间当然也一致（旧客户端路径不受影响）
+        for s in [
+            "2026-01-01T09:00:00+08:00",
+            "2026-12-31T11:00:00+08:00",
+            "2026-10-23T03:00:00Z",
+        ] {
+            assert_eq!(parse_rfc3339(s), parse_rfc3339_strict(s), "{s}");
+        }
     }
 }
 
@@ -1676,6 +1910,38 @@ mod signed_token_tests {
         let nonce = "abc123";
         assert!(
             verify_signed_token(&config(&other), &body(&key, 1_760_000_000, nonce), nonce).is_err()
+        );
+    }
+
+    /// P3-2：签名合法但 `t` 极端时必须拒绝，而不是把极端值传给下游格式化。
+    ///
+    /// `t` 由签名时间服务给出；协议已声明「不保证服务本身正确」（私钥持有者可签任意值）。
+    /// 极端值会让 `format_unix_at_offset` 在 debug 构建下 panic（release 回绕），
+    /// 所以这里按 2000–2100 年限幅，边界内仍接受。
+    #[test]
+    fn rejects_extreme_token_time() {
+        let key = SigningKey::from_bytes(&[7u8; 32]);
+        let nonce = "abc123";
+        for t in [
+            0u64,
+            1,
+            946_684_799,   // 2000-01-01 前 1 秒
+            4_102_444_800, // 2100-01-01（开区间上界）
+            i64::MAX as u64,
+            u64::MAX,
+        ] {
+            let err = verify_signed_token(&config(&key), &body(&key, t, nonce), nonce)
+                .expect_err(&format!("t={t} 必须被拒绝"));
+            assert!(err.contains("超出允许范围"), "t={t} 的错误信息: {err}");
+        }
+        // 边界内仍接受
+        assert_eq!(
+            verify_signed_token(&config(&key), &body(&key, 946_684_800, nonce), nonce).unwrap(),
+            946_684_800
+        );
+        assert_eq!(
+            verify_signed_token(&config(&key), &body(&key, 4_102_444_799, nonce), nonce).unwrap(),
+            4_102_444_799
         );
     }
 }

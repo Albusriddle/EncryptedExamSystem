@@ -150,6 +150,44 @@ impl KdfParams {
     }
 }
 
+/// 构建期 KDF 内存预算（字节）。
+///
+/// 信封是 `par_iter` 并行生成的，**每个线程一份 Argon2 工作内存**（≈ `m_cost` KiB）。
+/// `m_cost` 上限本身是 1 GiB（为了兼容包内参数），但 20 线程 × 1 GiB 峰值 ≈ 20 GiB，
+/// 手工清单/管理端把参数拉满就能让教师机 OOM 或长时间无响应（P3-5）。
+/// 构建前按「线程数 × m_cost」估峰值并与本上限比较；4 GiB 覆盖生产默认
+/// （64 MiB × 全核）与正常调参，又能拦住明显会 OOM 的组合。
+pub const MAX_BUILD_KDF_PEAK_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+
+/// 估算并行生成信封时的峰值内存（字节）。
+///
+/// `parallel_threads` 应取实际并行度（rayon 默认 = 可用核数）与信封数中的较小者。
+/// 每线程除 Argon2 工作内存外再加 1 MiB 保守结构开销（栈/临时缓冲）。
+pub fn estimate_kdf_peak_bytes(kdf: KdfParams, parallel_threads: usize) -> u64 {
+    let threads = parallel_threads.max(1) as u64;
+    threads.saturating_mul((kdf.m_cost as u64) * 1024 + 1024 * 1024)
+}
+
+/// 构建前检查 KDF 内存预算：超出即拒绝，并给出可操作建议。
+///
+/// 只用于**构建期**（builder 打包）；读取包内 header 时仍用 [`KdfParams::validate`]
+/// 的范围校验——旧包参数是既成事实，不能因为构建机内存不同就拒绝解开旧包。
+pub fn check_build_kdf_budget(kdf: KdfParams, parallel_threads: usize) -> Result<(), CryptoError> {
+    kdf.validate()?;
+    let peak = estimate_kdf_peak_bytes(kdf, parallel_threads);
+    if peak > MAX_BUILD_KDF_PEAK_BYTES {
+        return Err(CryptoError::Kdf(format!(
+            "KDF 内存预算超限：Argon2id m_cost={} KiB × {parallel_threads} 个并行线程 ≈ {} GiB，\
+             超过构建安全上限 {} GiB。请把 m_cost 降到 262144 KiB（256 MiB）以内，\
+             或用环境变量 RAYON_NUM_THREADS 限制并行度后重试。",
+            kdf.m_cost,
+            peak / (1024 * 1024 * 1024),
+            MAX_BUILD_KDF_PEAK_BYTES / (1024 * 1024 * 1024)
+        )));
+    }
+    Ok(())
+}
+
 /// 从 64 位十六进制字符串解析主密钥（32 字节）。
 pub fn master_from_hex(s: &str) -> Result<Zeroizing<[u8; 32]>, CryptoError> {
     let bytes = hex::decode(s.trim())?;
@@ -432,5 +470,44 @@ mod tests {
         assert_eq!(envelope_tag(&k), envelope_tag(&k));
         assert_eq!(envelope_tag(&k).len(), TAG_LEN);
         assert_ne!(envelope_tag(&k), envelope_tag(&[4u8; 32]));
+    }
+
+    /// P3-5：并行信封生成的峰值估算与预算拒绝。
+    ///
+    /// 淘汰「m_cost=1 GiB × 20 线程 ≈ 20 GiB」的组合（会让教师机 OOM），
+    /// 同时保证生产默认参数在全核机器上仍可构建。
+    #[test]
+    fn build_kdf_memory_budget_is_enforced() {
+        let default = KdfParams::default();
+        // 生产默认 64 MiB × 20 线程 ≈ 1.25 GiB：必须放行
+        assert!(
+            check_build_kdf_budget(default, 20).is_ok(),
+            "生产默认参数在全核机器上必须可构建"
+        );
+        // 1 GiB × 20 线程 ≈ 20 GiB：必须拒绝
+        let huge = KdfParams {
+            m_cost: KdfParams::MAX_M_COST,
+            ..default
+        };
+        let err = check_build_kdf_budget(huge, 20).unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("内存预算") && msg.contains("256 MiB"),
+            "预算错误必须说明原因与可操作建议: {msg}"
+        );
+        // 1 GiB × 2 线程 ≈ 2 GiB：允许（历史上确有 1 GiB 参数的包）
+        assert!(check_build_kdf_budget(huge, 2).is_ok());
+        // 估算函数本身：线程数至少按 1 计
+        assert_eq!(
+            estimate_kdf_peak_bytes(default, 0),
+            (default.m_cost as u64) * 1024 + 1024 * 1024
+        );
+        assert!(estimate_kdf_peak_bytes(default, 20) > estimate_kdf_peak_bytes(default, 2));
+        // 越界参数仍先按 validate 拒绝
+        let bad = KdfParams {
+            m_cost: KdfParams::MAX_M_COST + 1,
+            ..default
+        };
+        assert!(check_build_kdf_budget(bad, 1).is_err());
     }
 }
