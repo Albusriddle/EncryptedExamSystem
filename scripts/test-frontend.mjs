@@ -453,6 +453,7 @@ const ANSWER_SHEET_SRC = tryRead('crates/common/src/answer_sheet.rs');
 const PREFLIGHT_SH = tryRead('scripts/preflight-release.sh');
 const TEACHER_MANUAL = tryRead('docs/教师使用手册.md');
 const SPEC_SRC = tryRead('docs/学生端交互规格.md');
+const BRANDING_SRC = tryRead('branding.json');
 
 // 断言对象一律是剥离注释后的源码。
 const GUI_CODE = GUI_SRC === null ? null : stripRustComments(GUI_SRC);
@@ -476,10 +477,12 @@ const SHARED_COPY = [
 ];
 
 /// 桌面端专有文案：[关键词, 为什么必须存在, 真实渲染/赋值片段]。
+///
+/// 注意：交卡三步指引（「接下来这样交卡」「答题卡提交链接」「删除它会导致无法再次提交」）
+/// 不再写死在 `gui.rs` 里，单一来源是 `branding.json` 的 `answer_submit_hint`，
+/// 由下面「交卡指引来自 branding.json」的断言校验（含文档与变异自测）。
 const DESKTOP_COPY = [
   ['答题卡已保存到：', '交卷/结束页大字标题', '"答题卡已保存到：".to_string()'],
-  ['请立即把该文件交给监考老师', '上传提醒', '"请立即把该文件交给监考老师'],
-  ['删除它会导致无法再次提交', '删除后果提示', '删除它会导致无法再次提交。'],
   ['复制路径', '答题卡路径操作按钮', '"复制路径"'],
   ['打开所在文件夹', '答题卡路径操作按钮', '"打开所在文件夹"'],
   ['本机已交卷，不能再次作答', '一机一次提交拦截页', 'RichText::new("本机已交卷，不能再次作答")'],
@@ -550,6 +553,38 @@ function missingSharedWeb(code) {
   );
 }
 
+// 交卡三步指引的**单一来源**是 branding.json。它是 JSON 而不是源码，所以断言要
+// 解析后校验关键片段；`gui.rs` 必须真实引用 `common::branding().answer_submit_hint`，
+// 否则「文案在 branding.json 里」只是摆设，界面仍可能显示旧文案。
+const ANSWER_HINT_FRAGMENTS = ['①', '②', '③', '不要用 QQ 直接发文件', '删除它会导致无法再次提交'];
+// 文档不需要逐字抄 branding.json，但必须写到同样的三步与两条关键后果。
+const ANSWER_HINT_DOC_FRAGMENTS = ['①', '②', '③', '不要用 QQ 直接发文件', '删除它会导致无法再次提交'];
+
+/// 校验一段 branding.json 文本；返回缺失项描述（空数组 = 合格）。
+/// 真断言与变异自测共用它，避免「测测试」另写一份实现。
+function answerHintProblems(brandingText) {
+  let parsed;
+  try {
+    parsed = JSON.parse(brandingText);
+  } catch (err) {
+    return ['branding.json 不是合法 JSON：' + (err && err.message)];
+  }
+  const hint = parsed.answer_submit_hint;
+  if (typeof hint !== 'string' || hint.length === 0) {
+    return ['branding.json 缺 answer_submit_hint（或不是非空字符串）'];
+  }
+  return ANSWER_HINT_FRAGMENTS.filter((needle) => !hint.includes(needle)).map(
+    (needle) => 'branding.json answer_submit_hint 缺 ' + JSON.stringify(needle)
+  );
+}
+
+/// 文档里的交卡片段：三步编号与两条关键后果都要出现（不要求逐字抄 branding.json）。
+function answerHintDocProblems(docText, docName) {
+  return ANSWER_HINT_DOC_FRAGMENTS.filter((needle) => !docText.includes(needle)).map(
+    (needle) => docName + ' 缺交卡关键片段 ' + JSON.stringify(needle)
+  );
+}
+
 check('学生端交互契约：共享关键词在桌面与网页源码中真实渲染（剥注释/测试段后）', () => {
   const missing = [];
   if (GUI_CODE === null) missing.push('缺少桌面源码 crates/client/src/gui.rs');
@@ -567,6 +602,33 @@ check('学生端交互契约：桌面端专有文案以真实渲染/赋值出现
 check('学生端交互契约：网页端专有文案以真实渲染/赋值出现（app.js）', () => {
   const missing = missingCopy(APP_CODE, WEB_COPY, '网页端');
   if (missing.length) throw new Error('网页端缺失 ' + missing.length + ' 项：\n  ' + missing.join('\n  '));
+});
+
+// 交卡三步指引：文案在 branding.json（Python/Rust 共用），桌面端必须真实引用它；
+// 规格与教师手册必须写出同一组关键片段，否则学生看到的指引、老师培训材料会各说各话。
+check('学生端交互契约：交卡指引来自 branding.json 且 gui.rs 真实引用', () => {
+  const missing = [];
+  if (BRANDING_SRC === null) {
+    missing.push('缺少 branding.json');
+  } else {
+    missing.push(...answerHintProblems(BRANDING_SRC));
+  }
+  if (GUI_CODE === null) {
+    missing.push('缺少桌面源码 crates/client/src/gui.rs');
+  } else if (!GUI_CODE.includes('common::branding().answer_submit_hint')) {
+    missing.push('gui.rs 未真实使用 common::branding().answer_submit_hint（文案未接到 branding.json）');
+  }
+  if (SPEC_SRC === null) {
+    missing.push('缺少 docs/学生端交互规格.md');
+  } else {
+    missing.push(...answerHintDocProblems(SPEC_SRC, 'docs/学生端交互规格.md'));
+  }
+  if (TEACHER_MANUAL === null) {
+    missing.push('缺少 docs/教师使用手册.md');
+  } else {
+    missing.push(...answerHintDocProblems(TEACHER_MANUAL, 'docs/教师使用手册.md'));
+  }
+  if (missing.length) throw new Error('缺失 ' + missing.length + ' 项：\n  ' + missing.join('\n  '));
 });
 
 check('学生端交互契约：docs/学生端交互规格.md 含状态机/文案表/差异表/验收小节', () => {
@@ -670,6 +732,28 @@ check('变异自测：只改注释不影响断言结果（注释不能算数）'
   // 注释掉的预检调用同理：`#` 注释剥掉后不得再匹配。
   const fakeSh = '#!/usr/bin/env bash\n# node "$ROOT/scripts/test-frontend.mjs"\necho ok\n';
   hasNot(stripHashComments(fakeSh), 'node "$ROOT/scripts/test-frontend.mjs"', '`#` 注释未被剥离');
+});
+
+check('变异自测：删掉 branding.json 的交卡关键片段后断言必须变红', () => {
+  if (BRANDING_SRC === null) throw new Error('缺少 branding.json，无法变异');
+  // 先确认原文件是合格的：否则下面的「变红」可能只是因为原本就不合格。
+  eq(answerHintProblems(BRANDING_SRC).length, 0, '原始 branding.json 的交卡指引本身就不合格');
+  const mutated = BRANDING_SRC.replace('不要用 QQ 直接发文件', '');
+  ok(mutated !== BRANDING_SRC, '变异失败：branding.json 里找不到「不要用 QQ 直接发文件」');
+  ok(
+    answerHintProblems(mutated).length > 0,
+    '删掉交卡关键片段后检查却仍绿（断言没有真正读 branding.json）'
+  );
+  // 反向：只删掉文档片段时，文档检查必须变红（与 branding.json 解耦）。
+  // 用 replaceAll：同一句在文档里可能出现多次（S6、文案表、修订记录），只删一处仍应判定合格。
+  if (SPEC_SRC !== null) {
+    const specMut = SPEC_SRC.replaceAll('不要用 QQ 直接发文件', '');
+    ok(specMut !== SPEC_SRC, '变异失败：规格文档里找不到「不要用 QQ 直接发文件」');
+    ok(
+      answerHintDocProblems(specMut, 'docs/学生端交互规格.md').length > 0,
+      '删掉规格文档的交卡片段后文档检查却仍绿'
+    );
+  }
 });
 
 // ---------------------------------------------------------------- 发布预检接线（v1.13.1）
