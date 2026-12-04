@@ -342,11 +342,27 @@ fn write_meta(path: &Path, hosts: &[String], not_after_unix: u64) -> Result<()> 
     Ok(())
 }
 
+/// 网络时间校准偏移（秒）。启动时由 `main` 根据 `clock` 的校准结果写入。
+///
+/// 为什么证书也要用校准后的时间：教师机系统时钟偏差大时（时间门禁 `warn` 档会放行），
+/// 用系统时钟生成的证书在**学生设备**上会显示「已过期/尚未生效」；自检再用同一个
+/// 错误时钟判断，还会给出误导性的「证书有效」结论（v1.13.3 检视 P3-06）。
+/// 原子量而不是参数：`generate` / `load_or_generate` / `check_external` 共用同一个
+/// `unix_now()`，逐个改签名会让自检与生成的口径再次分叉。
+static CLOCK_OFFSET_SECS: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+
+/// 设置证书路径使用的时钟偏移（`main` 在启动时调用一次；测试保持 0）。
+pub(crate) fn set_clock_offset(secs: i64) {
+    CLOCK_OFFSET_SECS.store(secs, std::sync::atomic::Ordering::Relaxed);
+}
+
 pub(super) fn unix_now() -> u64 {
-    std::time::SystemTime::now()
+    let base = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let offset = CLOCK_OFFSET_SECS.load(std::sync::atomic::Ordering::Relaxed);
+    (base + offset).max(0) as u64
 }
 
 /// 证书指纹：SHA-256，大写十六进制、冒号分隔（与浏览器「证书详情」里一致）。

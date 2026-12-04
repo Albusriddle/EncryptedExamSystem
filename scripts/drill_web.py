@@ -66,7 +66,14 @@ class Server:
     """exam-server 的生命周期。`crash()` 用 SIGKILL 模拟断电/被误杀。"""
 
     def __init__(
-        self, exe: Path, package: Path, keyfile: Path, port: int, answers: Path, log: Path
+        self,
+        exe: Path,
+        package: Path,
+        keyfile: Path,
+        port: int,
+        answers: Path,
+        log: Path,
+        extra_args: list[str] | None = None,
     ):
         self.exe = exe
         self.package = package
@@ -74,6 +81,7 @@ class Server:
         self.port = port
         self.answers = answers
         self.log = log
+        self.extra_args = list(extra_args or [])
         self.proc: subprocess.Popen | None = None
 
     def start(self) -> None:
@@ -103,7 +111,15 @@ class Server:
                     # scripts/smoke-web.sh（走 https）与 Rust 的 TLS 端到端用例覆盖。
                     "--tls",
                     "off",
-                ],
+                    # 本机演练的所有「学生」共用 127.0.0.1 一个源 IP：默认「每 IP 64 并发」
+                    # 会把 40 人 × 首屏 6 并发的压测挡成 503（那是生产保护，不是缺陷）。
+                    # 真实考场每人一个 IP；这里显式放开，让压测真的压到服务端。
+                    "--max-conns",
+                    "2048",
+                    "--max-conns-per-ip",
+                    "2048",
+                ]
+                + self.extra_args,
                 stdout=log,
                 stderr=subprocess.STDOUT,
             )
@@ -203,7 +219,9 @@ def summarize(label: str, values: list[float]) -> str:
 # ---------------------------------------------------------------------------
 
 
-def build_package(builder: Path, work: Path, students: list[int]) -> tuple[Path, Path, str]:
+def build_package(
+    builder: Path, work: Path, students: list[int], client: Path
+) -> tuple[Path, Path, str]:
     master = subprocess.run(
         [str(builder), "keygen"],
         capture_output=True,
@@ -246,7 +264,10 @@ def build_package(builder: Path, work: Path, students: list[int]) -> tuple[Path,
             "--banks",
             str(REPO_ROOT / "banks"),
             "--stub",
-            str(REPO_ROOT / "target" / "release" / exe_name("exam-client")),
+            # 用调用方给的 stub 路径（`--client` 以前解析了却没用，一直写死
+            # target/release/exam-client：CI 用 --target <triple> 时路径不同，演练会
+            # 用到一个不存在的文件/旧二进制）。
+            str(client),
             "--out",
             str(package),
             "--emit-keyfile",
@@ -446,6 +467,83 @@ def merge_latencies(results: list[dict], key: str) -> list[float]:
     return [item["latencies"][key] for item in results if key in item["latencies"]]
 
 
+def latency_failures(label: str, values: list[float], limit_ms: float) -> list[str]:
+    """p95 超过阈值即判失败：只打印数字不做断言时，「卡不卡」永远只是报告。"""
+    if not values:
+        return [f"{label}：没有拿到任何耗时样本"]
+    p95 = percentile(values, 95) * 1000
+    if p95 > limit_ms:
+        return [f"{label} p95={p95:.0f}ms 超过阈值 {limit_ms:.0f}ms（并发可能已经影响作答）"]
+    return []
+
+
+#: 浏览器首屏会并发的静态资源（`Connection: close` 下每资源一条连接）。
+FIRST_SCREEN_ASSETS = (
+    "/",
+    "/assets/app.css",
+    "/assets/app.js",
+    "/assets/codemirror.js",
+    "/assets/clike.js",
+    "/assets/python.js",
+)
+
+
+def _fetch_asset(port: int, path: str) -> tuple[int, float]:
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=30.0)
+    started = time.perf_counter()
+    try:
+        conn.request("GET", path)
+        resp = conn.getresponse()
+        resp.read()
+        return resp.status, time.perf_counter() - started
+    except Exception:  # noqa: BLE001 - 压测需要把失败统计成数据
+        return 0, time.perf_counter() - started
+    finally:
+        conn.close()
+
+
+def first_screen_phase(
+    port: int, tokens: dict[int, str], parallel: int, limit_ms: float
+) -> tuple[list[str], list[float]]:
+    """模拟「全班同时按 F5」：每个学生同时拉 6 个首屏资源。
+
+    v1.13.3 检视 P3-01：旧 drill 每人只用 1 条串行 TCP，测不出浏览器 6 并发 +
+    `Connection: close` 下「50 人同时刷新 ≈ 300 并发」对 256 连接上限的冲击。
+    这里按学生数 × `parallel` 真并发发请求，并对失败数/p95 做**阈值断言**。
+    """
+    jobs: list[tuple[int, str]] = []
+    for token in tokens.values():
+        if not token:
+            continue
+        for path in FIRST_SCREEN_ASSETS[: max(1, parallel)]:
+            jobs.append((token, path))
+    if not jobs:
+        return ["首屏并发阶段：没有可用的学生会话"], []
+    latencies: list[float] = []
+    failures: list[str] = []
+    with ThreadPoolExecutor(max_workers=max(1, len(jobs))) as pool:
+        # token 不参与静态资源请求（资源不需要登录），但保留按学生展开的请求数量。
+        results = list(pool.map(lambda job: _fetch_asset(port, job[1]), jobs))
+    for status, elapsed in results:
+        latencies.append(elapsed)
+        if status != 200:
+            failures.append(f"首屏资源请求失败：status={status}")
+    # 失败明细可能很多：汇总成一条，避免刷屏。
+    if failures:
+        failures = [
+            f"首屏 {len(results)} 个并发请求里 {len(failures)} 个失败（首个：{failures[0]}）"
+        ]
+    p95 = percentile(latencies, 95) * 1000
+    print(
+        f"  首屏并发：{len(results)} 请求（{len(tokens)} 学生 × {max(1, parallel)} 路），"
+        f"p50={percentile(latencies, 50) * 1000:.0f}ms p95={p95:.0f}ms "
+        f"失败={0 if not failures else '有'}"
+    )
+    if p95 > limit_ms:
+        failures.append(f"首屏并发 p95={p95:.0f}ms 超过阈值 {limit_ms:.0f}ms")
+    return failures, latencies
+
+
 # ---------------------------------------------------------------------------
 # 主流程
 # ---------------------------------------------------------------------------
@@ -477,14 +575,27 @@ def main() -> int:
     parser.add_argument("--builder", default="", help="exam-builder 路径")
     parser.add_argument("--client", default="", help="exam-client（作为 stub）路径")
     parser.add_argument("--no-restart", action="store_true", help="跳过「崩溃后重启恢复」阶段")
+    parser.add_argument(
+        "--first-screen-parallel",
+        type=int,
+        default=6,
+        help="每个学生首屏并发资源数（模拟浏览器 6 并发；默认 6）",
+    )
+    parser.add_argument(
+        "--p95-limit-ms",
+        type=float,
+        default=5000.0,
+        help="登录/取卷/保存/收卷/首屏并发各阶段 p95 阈值（毫秒，默认 5000）；超过即失败",
+    )
     args = parser.parse_args()
 
     work = (REPO_ROOT / args.work).resolve()
     binary_dir = REPO_ROOT / "target" / "release"
     server_exe = Path(args.server) if args.server else binary_dir / exe_name("exam-server")
     builder_exe = Path(args.builder) if args.builder else binary_dir / exe_name("exam-builder")
+    client_exe = Path(args.client) if args.client else binary_dir / exe_name("exam-client")
 
-    for exe in (server_exe, builder_exe):
+    for exe in (server_exe, builder_exe, client_exe):
         if not exe.is_file():
             print(
                 f"缺少二进制：{exe}\n先跑：cargo build --release -p server -p builder -p client",
@@ -501,7 +612,7 @@ def main() -> int:
     answers_dir = work / "answers"
 
     print(f"演练：{len(students)} 名学生，端口 {port}，工作目录 {work}")
-    package, keyfile, master = build_package(builder_exe, work, students)
+    package, keyfile, master = build_package(builder_exe, work, students, client_exe)
     print(f"考试包：{package}（{package.stat().st_size / 1024:.0f} KB）")
 
     server = Server(server_exe, package, keyfile, port, answers_dir, work / "server.log")
@@ -518,9 +629,19 @@ def main() -> int:
                 summarize(k, merge_latencies(results, k)) for k in ("login", "paper", "save")
             )
         )
+        # 阈值断言：只打印 p95 不做断言时，「并发会不会卡」永远只是报告。
+        for key in ("login", "paper", "save"):
+            failures += latency_failures(key, merge_latencies(results, key), args.p95_limit_ms)
         if errors:
             failures += errors[:10]
         tokens = {item["student"]: item.get("token", "") for item in results}
+
+        # ---- 阶段 1b：全班同时按 F5（每生 6 路首屏并发）----
+        print("\n[1b/4] 首屏并发（每生 6 路静态资源，模拟同时刷新）…")
+        screen_failures, _ = first_screen_phase(
+            port, tokens, args.first_screen_parallel, args.p95_limit_ms
+        )
+        failures += screen_failures[:10]
 
         # ---- 阶段 2：进程崩溃 + 重启恢复 ----
         tokens = {item["student"]: item.get("token", "") for item in results}
@@ -541,6 +662,7 @@ def main() -> int:
         print("\n[3/4] 并发交卷…")
         submit_lat, submit_errors = submit_all(port, students, tokens, workers)
         print("  " + summarize("submit", submit_lat[:-1]))
+        failures += latency_failures("submit", submit_lat[:-1], args.p95_limit_ms)
         if submit_errors:
             failures += submit_errors[:10]
 

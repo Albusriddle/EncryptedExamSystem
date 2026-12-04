@@ -67,14 +67,41 @@ impl Fixture {
         Self::with_questions(tag, 3, Some(PIN.to_string()))
     }
 
+    /// 额外带一道改错题（网页 fill/fix 格式校验的 HTTP 用例用）。
+    fn with_fix_question(tag: &str) -> Self {
+        let mut bank = demo_bank(3);
+        bank.questions.push(Question {
+            id: "q-fix".into(),
+            qtype: "fix".into(),
+            stem: "改错：把 x+x 改成 x*x".into(),
+            options: Vec::new(),
+            body: QuestionBody::Code {
+                code: vec!["int f() {".into(), "  return x+x;".into(), "}".into()],
+                blank_count: 1,
+            },
+            code_language: None,
+            code_languages: Vec::new(),
+            samples: Vec::new(),
+            kp: None,
+            difficulty: Some(1),
+            answer: None,
+            judge: None,
+            score: 2,
+        });
+        Self::with_banks(tag, vec![bank], None)
+    }
+
     fn with_questions(tag: &str, count: usize, pin: Option<String>) -> Self {
+        Self::with_banks(tag, vec![demo_bank(count)], pin)
+    }
+
+    fn with_banks(tag: &str, banks: Vec<ExamBank>, pin: Option<String>) -> Self {
         let serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let dir = test_dir(tag);
         let answers_dir = dir.join("answers");
         let state_dir = answers_dir.join("state");
         std::fs::create_dir_all(&state_dir).expect("创建测试目录失败");
 
-        let banks = vec![demo_bank(count)];
         let pins = pin.map(|p| {
             let mut map = container::PinMap::new();
             map.insert((SESSION_ID, STUDENT), p);
@@ -106,6 +133,10 @@ impl Fixture {
             tmp_seq: std::sync::atomic::AtomicU64::new(0),
             // 真实默认是 60；这里收窄到 20，让「第 21 次 429」的用例短一点。
             login_rate_limit: 20,
+            max_conns: 512,
+            max_conns_per_ip: 64,
+            conns_by_ip: std::sync::Mutex::new(HashMap::new()),
+            persist_seqs: std::sync::Mutex::new(HashMap::new()),
             state: Mutex::new(State::default()),
             windows,
             finalize_retry: Mutex::new(HashMap::new()),
@@ -124,6 +155,7 @@ impl Fixture {
             roster: HashSet::new(),
             roster_known: false,
             roster_len: 0,
+            pin_enabled: pins.is_some(),
         });
 
         Self {
@@ -160,6 +192,10 @@ impl Fixture {
             write_locks: Mutex::new(HashMap::new()),
             tmp_seq: std::sync::atomic::AtomicU64::new(0),
             login_rate_limit: old.login_rate_limit,
+            max_conns: 512,
+            max_conns_per_ip: 64,
+            conns_by_ip: std::sync::Mutex::new(HashMap::new()),
+            persist_seqs: std::sync::Mutex::new(HashMap::new()),
             state: Mutex::new(State::default()),
             windows: old.windows.clone(),
             finalize_retry: Mutex::new(HashMap::new()),
@@ -174,6 +210,7 @@ impl Fixture {
             roster: old.roster.clone(),
             roster_known: old.roster_known,
             roster_len: old.roster_len,
+            pin_enabled: old.pin_enabled,
         });
     }
 
@@ -193,6 +230,13 @@ impl Fixture {
     fn login_ok(&self, student: u64) -> String {
         let resp = self.login(student);
         assert_status(&resp, 200, "名单内学号应登录成功");
+        token_from_cookie(&resp)
+    }
+
+    /// 带 PIN 登录并返回 token（断言 200）。
+    fn login_ok_pin(&self, student: u64, pin: Option<&str>) -> String {
+        let resp = self.login_from(peer(1), student, pin);
+        assert_status(&resp, 200, "正确 PIN 应登录成功");
         token_from_cookie(&resp)
     }
 
@@ -267,6 +311,7 @@ impl Fixture {
                 answers: BTreeMap::new(),
                 submitted: false,
                 exported: None,
+                sealed: false,
                 last_seen: now,
                 logged_in_at: now,
                 submitted_at: 0,
@@ -565,7 +610,14 @@ fn demo_bank(count: usize) -> ExamBank {
             qtype: qtype.into(),
             stem: format!("第 {index} 题：1+1=?"),
             options,
-            body: QuestionBody::Text,
+            // 填空给一个真实的 `blank_count`：网页端按空补行/校验行数的逻辑依赖它。
+            body: match index {
+                1 => QuestionBody::Template {
+                    template: "____①____ ____②____".into(),
+                    blank_count: 2,
+                },
+                _ => QuestionBody::Text,
+            },
             code_language: None,
             code_languages: Vec::new(),
             samples: Vec::new(),
@@ -1080,7 +1132,7 @@ fn request_peer_comes_from_the_socket() {
         .write_all(b"GET / HTTP/1.1\r\nHost: drill\r\n\r\n")
         .expect("发送请求");
     let expected_peer = target.parse::<IpAddr>().expect("本机地址应能解析");
-    let req = match read_request(&mut accepted, expected_peer).expect("解析请求") {
+    let req = match read_request(&mut accepted, None, expected_peer).expect("解析请求") {
         ReadOutcome::Request(req) => req,
         other => panic!(
             "应解析出一个请求，实际 {}",
@@ -1088,6 +1140,9 @@ fn request_peer_comes_from_the_socket() {
                 ReadOutcome::Closed => "Closed",
                 ReadOutcome::Oversized(_) => "Oversized",
                 ReadOutcome::Chunked => "Chunked",
+                ReadOutcome::BadRequest(_) => "BadRequest",
+                ReadOutcome::LengthRequired => "LengthRequired",
+                ReadOutcome::TimedOut => "TimedOut",
                 ReadOutcome::Request(_) => unreachable!(),
             }
         ),
@@ -1184,7 +1239,7 @@ fn single_answer_over_one_mib_is_rejected() {
     let too_big = f.save(&token, &qid, &"x".repeat(1024 * 1024 + 1));
     assert_status(&too_big, 413, "单题超过 1 MiB 必须 413");
     assert!(
-        err_msg(&too_big).contains("1 MiB"),
+        err_msg(&too_big).contains("1024 KiB"),
         "实际：{}",
         err_msg(&too_big)
     );
@@ -1823,6 +1878,9 @@ fn stale_snapshot_cannot_overwrite_submitted_state() {
             None,
             0,
             true,
+            // 测试的是「交卷后旧快照被丢弃」：序号取一个普通值即可（交卷后的
+            // submitted 复查会先命中）。
+            1,
         )
         .expect("写盘不应报错");
     assert_eq!(
@@ -2059,10 +2117,13 @@ fn concurrent_saves_and_a_submit_leave_a_submitted_state() {
                     .csrf()
                     .token(&token);
                     let resp = route(&app, &req);
-                    // 交卷之后返回 409 是预期；其它状态码都是缺陷。
+                    // 交卷之后返回 409 是预期；同一学生短时间 100 次保存会撞上
+                    // 「每生保存限速」返回 429（v1.13.4 新增，见 SAVE_RATE_MAX），
+                    // 也是预期。其它状态码都是缺陷。本用例的硬断言在下面：最终磁盘
+                    // 状态必须是已交卷、卡必须可打开——限速不改变这两个不变量。
                     assert!(
-                        resp.status == 200 || resp.status == 409,
-                        "保存只能是 200 或 409，实际 {}",
+                        resp.status == 200 || resp.status == 409 || resp.status == 429,
+                        "保存只能是 200 / 409 / 429，实际 {}",
                         resp.status
                     );
                 }
@@ -2165,7 +2226,10 @@ fn paper_exposes_display_text_for_fill_and_fix() {
     );
 }
 
-/// 默认策略（仅教师可查看原卷）：交卷后不再下发卷面。
+/// 默认策略（仅教师可查看原卷）：交卷后会话随交卷失效（401），且不下发卷面。
+///
+/// v1.13.4 起不再返回「200 + paper=null + 续期 cookie」：只清 cookie 而服务端 token
+/// 仍有效，等于交卷后还能拿会话调接口到 2 小时（v1.13.3 检视 P3-02）。
 #[test]
 fn submitted_paper_is_hidden_when_review_is_teacher_only() {
     let f = Fixture::new("review-none");
@@ -2173,21 +2237,28 @@ fn submitted_paper_is_hidden_when_review_is_teacher_only() {
     assert_status(&f.save(&token, "q-single", "B"), 200, "保存应成功");
     assert_status(&f.submit(&token), 200, "交卷应成功");
 
-    let data = f.paper_json(&token);
-    assert_eq!(data["submitted"], true);
-    assert_eq!(data["review"], "none");
-    assert!(data["paper"].is_null(), "默认策略下交卷后不得下发卷面");
-    assert!(data["answers"].is_null(), "默认策略下交卷后不得下发作答");
+    let resp = f.route(&get_csrf("/api/paper", peer(1)).token(&token));
+    assert_status(&resp, 401, "交卷后会话必须立即失效");
+    assert!(
+        !String::from_utf8_lossy(&resp.body).contains("q-single"),
+        "401 响应里不得带卷面/答案"
+    );
+    assert!(
+        set_cookie(&resp).contains("Max-Age=0"),
+        "必须回过期 cookie（让浏览器丢掉旧 token）：{}",
+        set_cookie(&resp)
+    );
 }
 
 /// 策略为「允许回看」且未到结束时间：交卷后仍可看到卷面（只读）。
 #[test]
 fn submitted_paper_is_visible_when_review_is_free() {
     let mut f = Fixture::new("review-free");
+    // 回看策略必须在**交卷前**设置：交卷那一刻按当时的策略决定会话是否失效。
+    f.set_review(common::model::StudentReviewPolicy::Free);
     let token = f.login_ok(STUDENT);
     assert_status(&f.save(&token, "q-single", "B"), 200, "保存应成功");
     assert_status(&f.submit(&token), 200, "交卷应成功");
-    f.set_review(common::model::StudentReviewPolicy::Free);
 
     let data = f.paper_json(&token);
     assert_eq!(data["review"], "free");
@@ -2214,12 +2285,12 @@ fn fill_answer_text_round_trips_with_blank_count() {
         samples: Vec::new(),
         score: 2,
     };
-    let stored = normalize_answer(&item, "a\nb");
+    let stored = answer_parse::normalize(&item, "a\nb").expect("填空格式合法");
     assert_eq!(stored, r#"["a","b",""]"#, "不足 blank_count 必须补齐");
     assert_eq!(answer_text(&item, &stored), "a\nb\n");
     // 再存一次必须稳定（幂等），否则学生每改一次就会多一个空
     assert_eq!(
-        normalize_answer(&item, &answer_text(&item, &stored)),
+        answer_parse::normalize(&item, &answer_text(&item, &stored)).expect("回显再解析应成功"),
         stored
     );
 }
@@ -2691,6 +2762,10 @@ fn plaintext_on_tls_port_is_rejected_without_panic() {
 }
 
 /// `/api/time` 必须报告 `submitted`：前端靠它发现「服务端已经自动收卷」。
+///
+/// 注意：学生**主动交卷**会随交卷使会话失效（401，见 P3-02），所以这里验证的是
+/// 前端真正依赖的路径——**监考强制收卷**（不置 sealed）后 `/api/time` 必须仍可用并
+/// 报告 submitted=true；主动交卷那条单独断言 401 + 过期 cookie。
 #[test]
 fn time_info_reports_submitted() {
     let f = Fixture::new("time-submitted");
@@ -2700,15 +2775,36 @@ fn time_info_reports_submitted() {
     assert_eq!(body_json(&before)["submitted"], false);
 
     assert_status(&f.save(&token, "q-single", "B"), 200, "保存应成功");
-    assert_status(&f.submit(&token), 200, "交卷应成功");
+    // 监考强制收卷：学生会话仍在（学生端要靠这个接口发现「已被收卷」）。
+    let collected = f.monitor_post("/api/monitor/collect", json!({"student_id": STUDENT}));
+    assert_status(&collected, 200, "监考收卷应成功");
 
     let after = f.route(&get_csrf("/api/time", peer(1)).token(&token));
-    assert_status(&after, 200, "交卷后取时仍应成功");
+    assert_status(&after, 200, "监考收卷后取时仍应成功");
     assert_eq!(
         body_json(&after)["submitted"],
         true,
         "必须报告已交卷，前端才能切到已交卷页"
     );
+}
+
+/// 学生主动交卷（默认策略）：会话立即失效，`/api/time` 与 `/api/paper` 都 401。
+#[test]
+fn voluntary_submit_revokes_session() {
+    let f = Fixture::new("submit-revokes");
+    let token = f.login_ok(STUDENT);
+    assert_status(&f.save(&token, "q-single", "B"), 200, "保存应成功");
+    assert_status(&f.submit(&token), 200, "交卷应成功");
+
+    for path in ["/api/time", "/api/paper"] {
+        let resp = f.route(&get_csrf(path, peer(1)).token(&token));
+        assert_status(&resp, 401, &format!("{path} 在交卷后必须 401"));
+        assert!(
+            set_cookie(&resp).contains("Max-Age=0"),
+            "{path} 必须回过期 cookie：{}",
+            set_cookie(&resp)
+        );
+    }
 }
 
 /// 首页提示随模式变化：TLS 说自签，明文说「仅限排障」。
@@ -2827,14 +2923,17 @@ fn code_editor_is_initialised_only_after_the_textarea_is_in_the_dom() {
         "renderText 里不能直接初始化 CodeMirror：那时 textarea 还不一定在 DOM 里"
     );
     let append = js
-        .find("q.appendChild(ta)")
-        .expect("render() 必须先把 textarea 挂到 DOM");
+        .find("q.appendChild(widget)")
+        .expect("render() 必须先把控件（含 textarea）挂到 DOM");
+    let ta_from_widget = js
+        .find("const ta = widget.querySelector('textarea')")
+        .expect("结构化控件包装后，仍要取出真正的 textarea");
     let init = js
         .find("initCodeEditor(ta, item)")
         .expect("render() 必须在挂载后初始化编辑器");
     assert!(
-        append < init,
-        "必须先 appendChild(ta) 再 initCodeEditor(ta, item)"
+        append < ta_from_widget && ta_from_widget < init,
+        "必须先 appendChild(widget) 再取 textarea 并 initCodeEditor(ta, item)"
     );
 }
 
@@ -4352,5 +4451,732 @@ fn re_export_after_damaged_sheet_links_chain() {
             first_hash, &name, sha, at, STUDENT, SESSION_ID
         )),
         "链式哈希必须覆盖 prev"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 13. v1.13.4：监考收卷 pending_seal / block-unblock 行 / 慢连接 / 保存限速
+// ---------------------------------------------------------------------------
+
+/// 构造带监考令牌的写请求（给需要在线程里发起的用例；`Fixture::monitor_post` 借用 &self）。
+fn monitor_write_req(app: &App, path: &str, body: Value) -> Request {
+    let mut req = post_json(path, body, peer(1)).csrf();
+    req.headers
+        .insert("x-monitor-token".into(), app.monitor_token.clone());
+    req
+}
+
+/// 答卷内容转成「按题目 id 可读的字符串」，供断言封存后的答案。
+fn sheet_answer(sheet: &common::answer_sheet::AnswerSheet, qid: &str) -> Option<String> {
+    let index = sheet.qids.iter().position(|id| id == qid)?;
+    sheet.answers.get(index).cloned().flatten()
+}
+
+/// P1-2：监考**单人收卷**的锁外密封窗口内学生重登，新会话必须仍是已交卷；
+/// 否则学生能继续改答案、二次交卷覆盖已封存的 `.eea`（收据按「最后一条为准」静默接受）。
+#[test]
+fn monitor_collect_relogin_during_seal_stays_submitted() {
+    use std::sync::Barrier;
+
+    let mut f = Fixture::new("collect-seal-relogin");
+    // 允许回看：这样「重登后取卷」才能返回 200 并让断言看到 submitted（默认策略下
+    // 重登后 paper 仍是 200 + paper=null，也能断言 submitted，但回看模式更接近真实竞态场景）。
+    f.set_review(common::model::StudentReviewPolicy::Free);
+    let old_token = f.login_ok(STUDENT);
+    assert_status(&f.save(&old_token, "q-single", "B"), 200, "保存应成功");
+
+    let app_collect = Arc::clone(&f.app);
+    let app_login = Arc::clone(&f.app);
+    let seal_started = Arc::new(Barrier::new(2));
+    let login_done = Arc::new(Barrier::new(2));
+    let _hook = HookGuard;
+    {
+        let started = Arc::clone(&seal_started);
+        let done = Arc::clone(&login_done);
+        seal_hook::set(Some(Arc::new(move |is_started: bool| {
+            if is_started {
+                started.wait();
+                done.wait();
+            }
+        })));
+    }
+
+    let collect_thread = std::thread::spawn(move || {
+        route(
+            &app_collect,
+            &monitor_write_req(
+                &app_collect,
+                "/api/monitor/collect",
+                json!({"student_id": STUDENT}),
+            ),
+        )
+    });
+
+    seal_started.wait();
+    // 密封进行中重登：login 必须按 pending_seal 把新会话强制标成已交卷。
+    let login_resp = route(
+        &app_login,
+        &post_json("/api/login", json!({"student_id": STUDENT}), peer(2)).csrf(),
+    );
+    assert_status(&login_resp, 200, "密封期间重登必须成功");
+    let new_token = token_from_cookie(&login_resp);
+    assert_ne!(new_token, old_token, "重登必须换新 token");
+    let during = f.paper_json(&new_token);
+    assert_eq!(
+        during["submitted"],
+        json!(true),
+        "密封窗口内重登，新会话必须立即按已交卷处理"
+    );
+
+    login_done.wait();
+    let collected = collect_thread.join().expect("收卷线程不应 panic");
+    assert_status(&collected, 200, "监考收卷应成功");
+
+    // 收卷完成：新会话保持已交卷，不能再保存；重复交卷幂等；只有一份卡。
+    let after = f.paper_json(&new_token);
+    assert_eq!(after["submitted"], json!(true), "收卷完成仍须是已交卷");
+    assert_status(
+        &f.save(&new_token, "q-single", "C"),
+        409,
+        "封存后不能再改答案",
+    );
+    let again = f.submit(&new_token);
+    assert_status(&again, 200, "重复交卷应幂等");
+    assert_eq!(json_body(&again)["already"], json!(true));
+    let files = f.eea_files();
+    assert_eq!(files.len(), 1, "只能有一份答题卡，实际 {files:?}");
+    // 卡里的答案仍是首次封存的 B，没被二次写入的 C 覆盖。
+    let bytes = std::fs::read(&files[0]).expect("读答题卡");
+    let sheet = answer_sheet::open(&f.app.k_manifest, &bytes).expect("答题卡应可校验");
+    assert_eq!(
+        sheet_answer(&sheet, "q-single").as_deref(),
+        Some("B"),
+        "已封存答题卡的内容不得被覆盖"
+    );
+    assert!(
+        f.app.lock_state().pending_seal.is_empty(),
+        "收卷第三段必须清掉 pending_seal"
+    );
+}
+
+/// P1-2：批量收卷同样要在锁内登记 `pending_seal`（修复只覆盖单收会漏掉 collect-all）。
+#[test]
+fn monitor_collect_all_relogin_during_seal_stays_submitted() {
+    use std::sync::Barrier;
+
+    let mut f = Fixture::new("collect-all-seal-relogin");
+    f.set_review(common::model::StudentReviewPolicy::Free);
+    let old_token = f.login_ok(STUDENT);
+    assert_status(&f.save(&old_token, "q-single", "B"), 200, "保存应成功");
+
+    let app_collect = Arc::clone(&f.app);
+    let app_login = Arc::clone(&f.app);
+    let seal_started = Arc::new(Barrier::new(2));
+    let login_done = Arc::new(Barrier::new(2));
+    let _hook = HookGuard;
+    {
+        let started = Arc::clone(&seal_started);
+        let done = Arc::clone(&login_done);
+        seal_hook::set(Some(Arc::new(move |is_started: bool| {
+            if is_started {
+                started.wait();
+                done.wait();
+            }
+        })));
+    }
+
+    let collect_thread = std::thread::spawn(move || {
+        route(
+            &app_collect,
+            &monitor_write_req(
+                &app_collect,
+                "/api/monitor/collect-all",
+                json!({"confirm": "收卷"}),
+            ),
+        )
+    });
+
+    seal_started.wait();
+    let login_resp = route(
+        &app_login,
+        &post_json("/api/login", json!({"student_id": STUDENT}), peer(2)).csrf(),
+    );
+    assert_status(&login_resp, 200, "密封期间重登必须成功");
+    let new_token = token_from_cookie(&login_resp);
+    login_done.wait();
+    let collected = collect_thread.join().expect("批量收卷线程不应 panic");
+    assert_status(&collected, 200, "批量收卷应成功");
+    assert_eq!(
+        json_body(&collected)["collected"],
+        json!([STUDENT]),
+        "该生应被收卷：{}",
+        String::from_utf8_lossy(&collected.body)
+    );
+    assert_eq!(
+        f.paper_json(&new_token)["submitted"],
+        json!(true),
+        "批量收卷后重登会话必须仍是已交卷"
+    );
+    assert_status(&f.save(&new_token, "q-single", "C"), 409, "封存后不能再改");
+    assert_eq!(f.eea_files().len(), 1, "只能有一份答题卡");
+}
+
+/// P1-2 配套：密封期间重登后，监考**终止**仍必须生效（最终 403 + 卡未被覆盖）。
+#[test]
+fn monitor_block_during_seal_cannot_be_undone_by_relogin() {
+    use std::sync::Barrier;
+
+    let f = Fixture::new("block-seal-relogin");
+    let old_token = f.login_ok(STUDENT);
+    assert_status(&f.save(&old_token, "q-single", "B"), 200, "保存应成功");
+
+    let app_block = Arc::clone(&f.app);
+    let app_login = Arc::clone(&f.app);
+    let seal_started = Arc::new(Barrier::new(2));
+    let login_done = Arc::new(Barrier::new(2));
+    let _hook = HookGuard;
+    {
+        let started = Arc::clone(&seal_started);
+        let done = Arc::clone(&login_done);
+        seal_hook::set(Some(Arc::new(move |is_started: bool| {
+            if is_started {
+                started.wait();
+                done.wait();
+            }
+        })));
+    }
+
+    let block_thread = std::thread::spawn(move || {
+        route(
+            &app_block,
+            &monitor_write_req(
+                &app_block,
+                "/api/monitor/block",
+                json!({"student_id": STUDENT, "reason": "违纪"}),
+            ),
+        )
+    });
+
+    seal_started.wait();
+    let login_resp = route(
+        &app_login,
+        &post_json("/api/login", json!({"student_id": STUDENT}), peer(2)).csrf(),
+    );
+    assert_status(&login_resp, 200, "密封期间重登必须成功");
+    let new_token = token_from_cookie(&login_resp);
+    login_done.wait();
+    let blocked = block_thread.join().expect("终止线程不应 panic");
+    assert_status(&blocked, 200, "终止应成功");
+
+    // 终止生效：旧/新 token 都失效，重新登录 403，答题卡内容仍是 B。
+    assert_status(
+        &f.route(&get("/api/paper", peer(1)).token(&old_token)),
+        401,
+        "旧 token 必须失效",
+    );
+    assert_status(
+        &f.route(&get("/api/paper", peer(2)).token(&new_token)),
+        401,
+        "终止时吊销所有会话（含密封期间新建的）",
+    );
+    let relogin = f.login(STUDENT);
+    assert_status(&relogin, 403, "被终止的学生不能重新登录");
+    let files = f.eea_files();
+    assert_eq!(files.len(), 1, "终止只写一份卡");
+    let bytes = std::fs::read(&files[0]).expect("读答题卡");
+    let sheet = answer_sheet::open(&f.app.k_manifest, &bytes).expect("答题卡应可校验");
+    assert_eq!(
+        sheet_answer(&sheet, "q-single").as_deref(),
+        Some("B"),
+        "终止封存的卡内容不得被覆盖"
+    );
+}
+
+/// P1-4：有名单时，被终止学生必须仍以 `state=blocked` 出现在表格里，
+/// `counts.blocked` 与行状态一致；解除后恢复为未登录。
+#[test]
+fn monitor_snapshot_lists_blocked_student_with_roster() {
+    let mut f = Fixture::new("block-row-roster");
+    f.set_roster(&[STUDENT, 2021002]);
+    let token = f.login_ok(STUDENT);
+    assert!(!token.is_empty());
+
+    assert_status(
+        &f.monitor_post(
+            "/api/monitor/block",
+            json!({"student_id": STUDENT, "reason": "违纪"}),
+        ),
+        200,
+        "终止应成功",
+    );
+
+    let stats = f.monitor_stats();
+    let rows = stats["students"].as_array().expect("students 数组");
+    let row = rows
+        .iter()
+        .find(|row| row["id"] == json!(STUDENT))
+        .unwrap_or_else(|| panic!("被终止学生必须仍有一行：{stats}"));
+    assert_eq!(row["state"], "blocked", "被终止学生必须输出 blocked 状态");
+    assert_eq!(row["session"], 0, "无活动会话时 session 必须是 0");
+    assert_eq!(row["answered"], 0);
+    assert_eq!(row["total"], 0);
+    assert!(row["last_seen"].is_null(), "无会话时 last_seen 为 null");
+    assert!(
+        row["blocked_reason"]["reason"] == json!("违纪"),
+        "必须保留终止原因对象：{row}"
+    );
+    assert_eq!(
+        stats["counts"]["blocked"],
+        json!(1),
+        "counts.blocked 必须与 blocked 行数一致：{stats}"
+    );
+    assert_eq!(stats["counts"]["not_logged_in"], json!(1), "另一位未登录");
+
+    // 解除：行恢复为未登录（没有会话、没被终止），计数归零。
+    assert_status(
+        &f.monitor_post("/api/monitor/unblock", json!({"student_id": STUDENT})),
+        200,
+        "解除应成功",
+    );
+    let stats = f.monitor_stats();
+    let rows = stats["students"].as_array().expect("students 数组");
+    let row = rows
+        .iter()
+        .find(|row| row["id"] == json!(STUDENT))
+        .expect("解除后名单里的学生仍应有一行");
+    assert_eq!(row["state"], "not_logged_in", "解除后应回到未登录");
+    assert!(row["blocked_reason"].is_null(), "解除后不得再有终止原因");
+    assert_eq!(stats["counts"]["blocked"], json!(0));
+}
+
+/// P1-4 补漏：**没有 `--roster`** 时，被终止学生原来会整行从表格消失
+/// （`students=[]` 而 `counts.blocked=1`），老师连「谁被终止」都看不到。
+#[test]
+fn monitor_snapshot_lists_blocked_student_without_roster() {
+    let f = Fixture::new("block-row-no-roster");
+    assert!(!f.app.roster_known, "fixture 默认没有名单");
+    let _token = f.login_ok(STUDENT);
+    assert_status(
+        &f.monitor_post(
+            "/api/monitor/block",
+            json!({"student_id": STUDENT, "reason": "监护终止"}),
+        ),
+        200,
+        "终止应成功",
+    );
+
+    let stats = f.monitor_stats();
+    let rows = stats["students"].as_array().expect("students 数组");
+    assert_eq!(rows.len(), 1, "无名单时被终止学生仍必须列出：{stats}");
+    assert_eq!(rows[0]["id"], json!(STUDENT));
+    assert_eq!(rows[0]["state"], "blocked");
+    assert_eq!(stats["counts"]["blocked"], json!(1));
+    assert_eq!(
+        stats["counts"]["not_logged_in"],
+        json!(0),
+        "没有人处于未登录（只有一行 blocked）"
+    );
+    assert_eq!(stats["roster_known"], json!(false), "仍要标明名单未提供");
+
+    // 解除后：没有会话、没有名单、也不再被封禁 → 表格为空（回到「只列已登录」）。
+    assert_status(
+        &f.monitor_post("/api/monitor/unblock", json!({"student_id": STUDENT})),
+        200,
+        "解除应成功",
+    );
+    let stats = f.monitor_stats();
+    assert_eq!(
+        stats["students"].as_array().map(Vec::len),
+        Some(0),
+        "解除后无会话无名单时应没有行：{stats}"
+    );
+    assert_eq!(stats["counts"]["blocked"], json!(0));
+}
+
+/// V-P2-2：同一学生短时间刷保存必须被按学生限速挡下（429），正常前端远达不到。
+#[test]
+fn save_rate_limit_blocks_burst_saves() {
+    let f = Fixture::new("save-rate-limit");
+    let token = f.login_ok(STUDENT);
+    let mut hit_limit = false;
+    for index in 0..SAVE_RATE_MAX + 5 {
+        let resp = f.save(&token, "q-single", &format!("A{index}"));
+        if resp.status == 429 {
+            hit_limit = true;
+            assert!(
+                err_msg(&resp).contains("保存太频繁"),
+                "429 文案要说清限速：{}",
+                err_msg(&resp)
+            );
+            break;
+        }
+        assert_status(&resp, 200, "未到限速前保存应成功");
+    }
+    assert!(hit_limit, "连续 {} 次保存必须触发限速", SAVE_RATE_MAX);
+}
+
+/// P3-08：并发保存的磁盘丢更新——旧序号快照不得覆盖新序号快照。
+#[test]
+fn stale_snapshot_seq_cannot_overwrite_newer_state() {
+    let f = Fixture::new("persist-seq");
+    let token = f.login_ok(STUDENT);
+    let newer = BTreeMap::from([("q-single".to_string(), "A".to_string())]);
+    let older = BTreeMap::from([("q-single".to_string(), "B".to_string())]);
+    assert_eq!(
+        f.app
+            .persist_state(
+                Some(&token),
+                STUDENT,
+                SESSION_ID,
+                &newer,
+                false,
+                None,
+                0,
+                false,
+                5,
+            )
+            .expect("新序号写盘"),
+        PersistOutcome::Written
+    );
+    assert_eq!(
+        f.app
+            .persist_state(
+                Some(&token),
+                STUDENT,
+                SESSION_ID,
+                &older,
+                false,
+                None,
+                0,
+                false,
+                3,
+            )
+            .expect("旧序号写盘"),
+        PersistOutcome::SkippedStale,
+        "更旧的快照必须被丢弃"
+    );
+    let restored = f.app.load_state(STUDENT, SESSION_ID).expect("状态文件");
+    assert_eq!(
+        restored.answers.get("q-single").map(String::as_str),
+        Some("A"),
+        "磁盘上必须是最新快照的内容"
+    );
+}
+
+/// V-P2-1：慢连接必须撞「请求头绝对截止时间」而不是靠单次 read 超时无限维持。
+///
+/// 两种确定性验证（都不 sleep）：
+/// 1. 截止时间已经过去 → 第一次循环就返回 `TimedOut`（与「read 有没有返回数据」无关）；
+/// 2. 读超时（真实环境由 socket 的 SO_RCVTIMEO 产生 `WouldBlock`/`TimedOut`）→ 同样
+///    收敛成 `TimedOut`，由 `serve` 回 408 而不是静默断开。
+#[test]
+fn slow_connection_is_bounded_by_absolute_deadline() {
+    struct TimeoutReader;
+    impl std::io::Read for TimeoutReader {
+        fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "模拟 socket 读超时（slowloris）",
+            ))
+        }
+    }
+    let now = std::time::Instant::now();
+    let outcome = read_request_with_deadlines(
+        &mut TimeoutReader,
+        None,
+        peer(1),
+        now + std::time::Duration::from_secs(5),
+        now + std::time::Duration::from_secs(10),
+    )
+    .expect("超时不是 IO 错误，应返回 TimedOut");
+    assert!(
+        matches!(outcome, ReadOutcome::TimedOut),
+        "单次读超时必须被识别为 TimedOut（serve 回 408）"
+    );
+
+    // 绝对截止时间已过：即使对端能立刻返回数据，也必须超时。
+    struct OneByteThenTimeout(bool);
+    impl std::io::Read for OneByteThenTimeout {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if !self.0 {
+                self.0 = true;
+                buf[0] = b'G'; // 只发一个字节，永远凑不出请求头结束标记
+                return Ok(1);
+            }
+            Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "再等就超时",
+            ))
+        }
+    }
+    let expired = now
+        .checked_sub(std::time::Duration::from_millis(1))
+        .unwrap_or(now);
+    let outcome = read_request_with_deadlines(
+        &mut OneByteThenTimeout(false),
+        None,
+        peer(1),
+        expired,
+        expired,
+    )
+    .expect("解析不应 panic");
+    assert!(
+        matches!(outcome, ReadOutcome::TimedOut),
+        "请求头绝对截止时间已过时必须 TimedOut（不能靠每次 read 重新计时）"
+    );
+}
+
+/// P3-04：HTTP 解析边界——重复 / 非法 Content-Length、版本、缺 CL、TE+CL。
+#[test]
+fn read_request_rejects_malformed_http() {
+    use std::io::Cursor;
+
+    let parse = |bytes: &[u8]| {
+        let now = std::time::Instant::now();
+        read_request_with_deadlines(
+            &mut Cursor::new(bytes.to_vec()),
+            None,
+            peer(1),
+            now + std::time::Duration::from_secs(5),
+            now + std::time::Duration::from_secs(5),
+        )
+        .expect("解析不应 panic")
+    };
+    let cases: Vec<(&[u8], &str)> = vec![
+        (
+            b"POST /api/login HTTP/1.1\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\n{}",
+            "重复的 Content-Length",
+        ),
+        (
+            b"POST /api/login HTTP/1.1\r\nContent-Length: abc\r\n\r\n",
+            "Content-Length 不是合法数字",
+        ),
+        (
+            b"GET / HTTP/2.0\r\nHost: x\r\n\r\n",
+            "不支持的 HTTP 版本",
+        ),
+        (
+            b"POST /api/login HTTP/1.1\r\nTransfer-Encoding: chunked\r\nContent-Length: 3\r\n\r\nabc",
+            "同时出现 Transfer-Encoding 与 Content-Length",
+        ),
+        (
+            b"POST /api/login HTTP/1.1\r\nHost: x\r\n\r\n",
+            "缺少 Content-Length",
+        ),
+    ];
+    for (raw, expected) in cases {
+        match parse(raw) {
+            ReadOutcome::BadRequest(why) => {
+                assert!(
+                    why.contains(expected),
+                    "错误应包含「{expected}」，实际：{why}"
+                )
+            }
+            ReadOutcome::LengthRequired => {
+                assert!(
+                    expected.contains("缺少 Content-Length"),
+                    "实际：LengthRequired"
+                )
+            }
+            other => panic!(
+                "畸形请求应被拒绝（{expected}），实际 {}",
+                match other {
+                    ReadOutcome::Request(_) => "Request".to_string(),
+                    ReadOutcome::Oversized(_) => "Oversized".to_string(),
+                    ReadOutcome::Chunked => "Chunked".to_string(),
+                    ReadOutcome::BadRequest(why) => why,
+                    ReadOutcome::LengthRequired => "LengthRequired".to_string(),
+                    ReadOutcome::TimedOut => "TimedOut".to_string(),
+                    ReadOutcome::Closed => "Closed".to_string(),
+                }
+            ),
+        }
+    }
+}
+
+/// P3-04：HEAD / OPTIONS 必须是 405（而不是带 body 的 404），并给 Allow 头。
+#[test]
+fn head_and_options_get_405_with_allow() {
+    let f = Fixture::new("http-methods");
+    for method in ["HEAD", "OPTIONS"] {
+        let resp = f.route(&request(method, "/", peer(1), Vec::new()));
+        assert_status(&resp, 405, &format!("{method} 必须 405"));
+        assert!(
+            resp.headers
+                .iter()
+                .any(|(k, v)| k == "Allow" && v.contains("GET")),
+            "{method} 响应必须带 Allow 头：{:?}",
+            resp.headers
+        );
+    }
+}
+
+/// P3-10：状态文件里的 `exported` 文件名必须过白名单，不得被拼成路径。
+#[test]
+fn valid_sheet_name_rejects_path_components() {
+    assert!(valid_sheet_name("answers-2021001-1-0123abcd.eea"));
+    for bad in [
+        "../answers-2021001-1-0123abcd.eea",
+        "answers-2021001-1-0123abcd.eea/../../x",
+        "answers-2021001-1-0123abcd.EEA",
+        "answers-9999999999999-1-0123abcd.eea.exe",
+        "answers--1-0123abcd.eea",
+        "answers-2021001-1-0123abcd-.eea",
+        "answers-2021001-1-0123abcde.eea",
+        "answers-2021001-1-zzzzzzzz.eea",
+    ] {
+        assert!(!valid_sheet_name(bad), "文件名应被拒绝：{bad}");
+    }
+}
+
+/// P3-07：封存阶段 panic 必须回滚抢占，学生能继续答题/重试交卷，而不是永久 503。
+#[test]
+fn seal_panic_rolls_back_and_allows_retry() {
+    let f = Fixture::new("seal-panic");
+    let token = f.login_ok(STUDENT);
+    assert_status(&f.save(&token, "q-single", "B"), 200, "保存应成功");
+
+    let _hook = HookGuard;
+    seal_hook::set(Some(Arc::new(|started: bool| {
+        if started {
+            panic!("模拟封存阶段第三方代码 panic");
+        }
+    })));
+    let resp = f.submit(&token);
+    assert_status(&resp, 500, "panic 必须被收敛为一次普通失败");
+    assert!(
+        f.app.lock_state().pending_seal.is_empty(),
+        "panic 后封存标记必须被清掉（否则该生永久 Busy）"
+    );
+    // 学生还能继续作答并重试交卷。
+    seal_hook::set(None);
+    assert_status(
+        &f.save(&token, "q-single", "C"),
+        200,
+        "panic 后应能继续保存",
+    );
+    assert_status(&f.submit(&token), 200, "panic 后重试交卷应成功");
+    assert_eq!(f.eea_files().len(), 1, "重试只写一份卡");
+}
+
+/// P1-3：网页填空/改错格式错误必须明确 400（不再静默存下错误格式、判 0 分）。
+#[test]
+fn fill_answer_with_too_many_lines_is_rejected_over_http() {
+    let f = Fixture::new("fill-format");
+    let token = f.login_ok(STUDENT);
+    let bad = f.save(&token, "q-fill", "一\n二\n三");
+    assert_status(&bad, 400, "超过空数的填空行必须拒绝");
+    assert!(
+        err_msg(&bad).contains("2 个空"),
+        "错误要说明本题空数：{}",
+        err_msg(&bad)
+    );
+    let ok = f.save(&token, "q-fill", "一\n二");
+    assert_status(&ok, 200, "合法填空应保存");
+}
+
+/// P1-3：改错题无行号（多行代码无法推断）必须明确 400；带行号（含全角冒号）接受。
+#[test]
+fn fix_answer_format_is_validated_over_http() {
+    let f = Fixture::with_fix_question("fix-format");
+    let token = f.login_ok(STUDENT);
+    let qids = f.qids(&token);
+    assert!(qids.iter().any(|q| q == "q-fix"), "测试卷应含改错题");
+
+    let no_line = f.save(&token, "q-fix", "return x*x;");
+    assert_status(&no_line, 400, "无行号的改错答案必须明确拒绝");
+    assert!(
+        err_msg(&no_line).contains("行号") && err_msg(&no_line).contains("未保存"),
+        "错误要说明格式与后果：{}",
+        err_msg(&no_line)
+    );
+    for (input, label) in [
+        ("2 return x*x;", "半角空格"),
+        ("2：return x*x;", "全角冒号"),
+        ("第 2 处：return x*x;", "处标记"),
+    ] {
+        let ok = f.save(&token, "q-fix", input);
+        assert_status(&ok, 200, &format!("{label} 应被接受"));
+        let data = f.paper_json(&token);
+        assert_eq!(
+            data["answer_text"]["q-fix"].as_str(),
+            Some("2 return x*x;"),
+            "{label} 回显不应变形"
+        );
+    }
+}
+
+/// P3-03：被终止学生的登录原因只在 PIN 正确时返回；PIN 错时与普通失败同样文案，
+/// 未认证脚本无法枚举「谁被终止、原因是什么」。
+#[test]
+fn blocked_login_requires_correct_pin_before_revealing_reason() {
+    let f = Fixture::with_pins("block-pin");
+    let token = f.login_ok_pin(STUDENT, Some(PIN));
+    assert!(!token.is_empty());
+    assert_status(
+        &f.monitor_post(
+            "/api/monitor/block",
+            json!({"student_id": STUDENT, "reason": "携带小抄"}),
+        ),
+        200,
+        "终止应成功",
+    );
+
+    let wrong_pin = f.login_from(peer(3), STUDENT, Some("000000"));
+    assert_status(&wrong_pin, 401, "PIN 错应 401");
+    assert!(
+        !err_msg(&wrong_pin).contains("监考"),
+        "PIN 错时不得泄露「已被终止」：{}",
+        err_msg(&wrong_pin)
+    );
+
+    let correct_pin = f.login_from(peer(3), STUDENT, Some(PIN));
+    assert_status(&correct_pin, 403, "正确 PIN 后应知道被终止");
+    assert!(
+        err_msg(&correct_pin).contains("携带小抄"),
+        "应给出终止原因：{}",
+        err_msg(&correct_pin)
+    );
+}
+
+/// P3-09：登录/保存限速表必须按窗口清理，长期运行不缓慢增长。
+#[test]
+fn prune_rate_tables_drops_expired_entries() {
+    let mut state = State::default();
+    let now = 10_000;
+    state.attempts.insert(peer(1), (3, now - 1));
+    state.attempts.insert(peer(2), (3, now - 120));
+    state.attempts_student.insert(STUDENT, (3, now - 120));
+    state.save_rate.insert(STUDENT, (now - 1, 3));
+    state.save_rate.insert(999, (now - 100, 3));
+    prune_rate_tables(&mut state, now);
+    assert!(state.attempts.contains_key(&peer(1)), "窗口内的条目应保留");
+    assert!(!state.attempts.contains_key(&peer(2)), "过期 IP 条目应清理");
+    assert!(
+        !state.attempts_student.contains_key(&STUDENT),
+        "过期学号条目应清理"
+    );
+    assert!(state.save_rate.contains_key(&STUDENT), "窗口内保存计数保留");
+    assert!(!state.save_rate.contains_key(&999), "过期保存计数应清理");
+}
+
+/// 登录页必须按包内 header 告诉学生「本场是否启用 PIN」（P3 UX）。
+#[test]
+fn index_html_reports_pin_requirement() {
+    // `Fixture` 持有全局 `SERIAL` 锁到用例结束；两个 fixture 必须串行创建，
+    // 否则第二个会在 `SERIAL.lock()` 上自锁（本仓库 fixture 的已约定用法）。
+    {
+        let f = Fixture::new("index-pin-none");
+        let html = index_html(&f.app);
+        assert!(
+            html.contains("本场未启用 PIN"),
+            "无 PIN 包应有「PIN 留空即可」提示"
+        );
+    }
+    let pinned = Fixture::with_pins("index-pin-on");
+    let html = index_html(&pinned.app);
+    assert!(
+        html.contains("本场启用了 PIN"),
+        "有 PIN 包应提示输入 6 位 PIN"
     );
 }

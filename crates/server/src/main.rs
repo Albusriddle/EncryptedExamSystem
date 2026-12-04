@@ -39,6 +39,44 @@ const CONTENT_SECURITY_POLICY: &str = "default-src 'none'; script-src 'self'; st
 const MAX_BODY_ANSWER: usize = 4 * 1024 * 1024;
 const MAX_BODY_DEFAULT: usize = 64 * 1024;
 
+/// 单题答案上限（与离线端代码题输入上限同口径）。
+///
+/// 这是**业务层**的上限，校验点尽量靠前（拿到 JSON 后、进全局锁之前）：
+/// 它决定单次请求最坏能在全局锁里搬多少字节，不能只写在答题卡格式层。
+const MAX_ANSWER_BYTES: usize = 1024 * 1024;
+/// 整卡答案上限（`common::answer_sheet` 格式层同口径）。
+///
+/// 故意保持 16 MiB 不变：改了会让已发放的答题卡/客户端口径分叉；这里只是把
+/// 「每次保存最多搬多少」用常量写死，防止将来有人把上限调大却没评估锁持有时间。
+const MAX_TOTAL_ANSWER_BYTES: usize = 16 * 1024 * 1024;
+
+/// 请求头必须在该时长内收完（slowloris 防护）。
+///
+/// 为什么不是「每次 read 10 s 超时」：那个超时每次 read 成功都会重新计时，攻击者
+/// 每 9 秒发一个字节就能把连接维持几天（v1.13.3 检视实测：每 4 秒 1 字节即可长期
+/// 占满全部槽位）。这里用**从请求开始算起**的绝对截止时间。
+const HEADER_DEADLINE: Duration = Duration::from_secs(5);
+/// 单条请求从开始到 body 收完的总时限（也是绝对截止时间）。
+const REQUEST_DEADLINE: Duration = Duration::from_secs(10);
+/// 全局并发连接上限（默认值，可用 `--max-conns` 调整）。
+///
+/// 从 256 提到 512：浏览器首屏要并发拉 7 个资源（`Connection: close` 下每个资源一条
+/// 连接），50 人同时刷新时理论峰值会撞旧上限；超限的连接只能被静默关闭，现场表现是
+/// 「部分学生打不开」。
+const MAX_CONNS: usize = 512;
+/// 单个 peer IP 的并发连接上限（默认值，可用 `--max-conns-per-ip` 调整）。
+///
+/// 有了它，一台机器占不满全部槽位。默认 64 而不是 16：学生全部在同一个 NAT/出口 IP
+/// 后面的网络很常见，16 会让「50 人同时刷新」被自己的限流挡掉。64 仍能把单机
+/// slowloris 压到全局的 1/8。
+const MAX_CONNS_PER_IP: usize = 64;
+/// 保存限速：窗口（秒）与窗口内允许的保存次数（按「学号+场次」）。
+///
+/// 前端 600 ms 防抖且逐题串行 PUT，正常作答远低于此；限速只挡「脚本反复写整卡」
+/// 这种把全局锁与磁盘写放大成攻击面的行为。
+const SAVE_RATE_WINDOW_SECS: u64 = 5;
+const SAVE_RATE_MAX: u32 = 60;
+
 /// 某条路径允许的请求体上限。
 fn max_body_for(path: &str) -> usize {
     if path == "/api/answer" {
@@ -48,6 +86,7 @@ fn max_body_for(path: &str) -> usize {
     }
 }
 
+mod answer_parse;
 mod clock;
 mod monitor;
 mod receipt;
@@ -151,6 +190,14 @@ struct Cli {
     /// 外部证书自检严格程度：warn（默认，过期/SAN 缺失只告警）/ strict（同样拒绝启动）
     #[arg(long, value_enum, default_value_t = TlsCheck::Warn)]
     tls_check: TlsCheck,
+    /// 外部证书自检的地址白名单（可多次）。
+    ///
+    /// 默认自检会尝试「探测到的全部本机 IPv4 + 主机名解析出的地址 + 学生访问地址 +
+    /// 回环 + bind」——教师机带 Hyper-V/Docker/WSL 虚拟网卡时，外部证书通常只覆盖
+    /// 机房 LAN 地址，`--tls-check strict` 会被与考试无关的虚拟网卡地址卡死。
+    /// 给了这个参数后**只自检这些地址**（SAR 仍按全部地址生成/校验）。
+    #[arg(long = "tls-check-host")]
+    tls_check_hosts: Vec<String>,
     /// 明文 301 跳转端口（只回 301 到 https，便于旧书签；0 = 关闭）
     #[arg(long, default_value_t = 8080)]
     http_redirect_port: u16,
@@ -202,6 +249,15 @@ struct Cli {
     /// 而监考最想看的恰恰是「谁还没进来」。
     #[arg(long)]
     roster: Option<PathBuf>,
+    /// 全局并发连接上限（默认 512；`--port`/监听层资源受限时可调小）。
+    #[arg(long, default_value_t = MAX_CONNS)]
+    max_conns: usize,
+    /// 同一 peer IP 的并发连接上限（默认 64）。
+    ///
+    /// 全班都在同一个 NAT/出口 IP 后面时，64 可能不够 50 台设备 × 首屏 6 并发；
+    /// 这种网络应调高（例如 512）。调低则单机 slowloris 能更快占满。
+    #[arg(long, default_value_t = MAX_CONNS_PER_IP)]
+    max_conns_per_ip: usize,
 }
 
 /// 每个学生的写盘锁：`(学号, 场次)` → 锁。
@@ -242,11 +298,25 @@ struct App {
     /// 状态文件临时名序号：并发写各自的 `.tmp`，避免互相 rename 掉。
     tmp_seq: std::sync::atomic::AtomicU64,
     conns: std::sync::atomic::AtomicUsize,
+    /// 全局并发连接上限（见 `MAX_CONNS`；可由 `--max-conns` 覆盖）。
+    max_conns: usize,
+    /// 每 peer IP 并发连接上限（见 `MAX_CONNS_PER_IP`；可由 `--max-conns-per-ip` 覆盖）。
+    max_conns_per_ip: usize,
+    /// 每个 peer IP 当前占用的连接数（见 `MAX_CONNS_PER_IP`）。
+    ///
+    /// 只按 TCP 对端计：与登录限速同一口径，不信任 `X-Forwarded-For`。
+    conns_by_ip: std::sync::Mutex<HashMap<IpAddr, usize>>,
     /// 因超过并发上限被拒绝的连接数（横幅/监考页看不到，只用于日志与 stats 诊断）。
     ///
     /// 沉默丢弃会让「部分学生打不开」变成无法排查的现场问题：日志里有计数才知道
     /// 是「上限撞了」还是「防火墙拦了」。
     rejected_conns: std::sync::atomic::AtomicUsize,
+    /// `(学号, 场次)` 已落盘的状态序号。
+    ///
+    /// 并发保存时，先取的旧快照可能后拿到写锁、把新快照覆盖回磁盘（内存永远是对的，
+    /// 只有「旧快照最后落盘 + 崩溃」这一小窗口会丢答案）。保存时分配单调序号，
+    /// 写盘前比较：比已落盘序号小的快照直接跳过。
+    persist_seqs: std::sync::Mutex<HashMap<(u64, u32), u64>>,
     gate: Gate,
     state: Mutex<State>,
     /// 场次时间窗缓存（payload 在进程生命周期内不变，没必要每个请求解密 header）。
@@ -282,6 +352,8 @@ struct App {
     /// 名单人数：给了 `--roster` 就是文件行数，否则取当前场次的信封数
     /// （信封匿名，只能知道「有多少人」，不知道「是谁」）。
     roster_len: usize,
+    /// 本场是否启用了每生 PIN（只用于登录页提示，不参与校验）。
+    pin_enabled: bool,
 }
 
 #[derive(Default)]
@@ -313,16 +385,31 @@ struct State {
     /// 已经/正在封存。登录时用这个标记把新会话强制标成已交卷，第三段再回填
     /// `exported` / `submitted_at`。
     pending_seal: HashSet<(u64, u32)>,
+    /// 保存限速：学号 → (窗口开始时刻, 窗口内已保存次数)。
+    ///
+    /// 放 `State` 里而不是 `Student`：重新登录会新建 `Student`，限速不能靠重登绕过。
+    /// 超过窗口的条目由 `sweep_tick` 定期清理（见 `prune_login_attempts`）。
+    save_rate: HashMap<u64, (u64, u32)>,
+    /// 状态快照的单调序号（见 `App::persist_seqs`）。
+    persist_seq_counter: u64,
 }
 
 struct Student {
     student_id: u64,
     session_id: u32,
-    paper: picker::Paper,
+    /// 卷面在**登录时生成一次**，之后不变。用 `Arc` 是为了让 `/api/paper` 序列化时
+    /// 不必在全局锁里深拷贝整卷（最坏几百 KB～MB 级、每次取卷都拷一次）。
+    paper: Arc<picker::Paper>,
     answers: BTreeMap<String, String>,
     submitted: bool,
     /// 已导出的答题卡文件名（幂等，避免重复写盘）
     exported: Option<String>,
+    /// 会话是否已随交卷一起失效（默认「仅教师可看原卷」策略下，学生主动交卷后设置）。
+    ///
+    /// 交卷后的 token 若继续有效，从 DevTools 抄走 cookie 的人还能调 `/api/time` /
+    /// `/api/monitor/event` 到 2 小时（v1.13.3 检视 P3-02）。标记后这些接口直接 401；
+    /// 监考强制收卷不走这里——学生端要靠 `/api/time` 得知「已被收卷」并切到终态页。
+    sealed: bool,
     last_seen: u64,
     /// 首次登录时刻（重登不刷新，见 `State::first_login_at`）。
     logged_in_at: u64,
@@ -366,6 +453,12 @@ struct Response {
     headers: Vec<(String, String)>,
     /// 缓存策略见 `CACHE_NO_STORE` / `CACHE_VENDORED`。
     cache_control: &'static str,
+    /// 尚未序列化的 JSON body（`/api/paper` 用）。
+    ///
+    /// 为什么延后：`/api/paper` 在**持有全局状态锁**时构造响应。若在锁内 `to_string()`
+    /// 一份最大 16 MiB 的作答，整场所有人的请求都要等这一次序列化（v1.13.3 检视
+    /// P2-2）。这里先记下 `Value`，等 `route()` 返回、锁已经放下之后再序列化。
+    deferred_body: Option<Value>,
 }
 
 impl Response {
@@ -376,7 +469,26 @@ impl Response {
             body: value.to_string().into_bytes(),
             headers: Vec::new(),
             cache_control: CACHE_NO_STORE,
+            deferred_body: None,
         }
+    }
+    /// 惰性 JSON：序列化推迟到锁外（见 `deferred_body`）。
+    fn json_deferred(status: u16, value: Value) -> Self {
+        Self {
+            status,
+            content_type: "application/json; charset=utf-8",
+            body: Vec::new(),
+            headers: Vec::new(),
+            cache_control: CACHE_NO_STORE,
+            deferred_body: Some(value),
+        }
+    }
+    /// 把惰性 JSON 真正序列化。`route()` 在返回前统一调用（此时各 handler 的锁已放下）。
+    fn materialize(mut self) -> Self {
+        if let Some(value) = self.deferred_body.take() {
+            self.body = value.to_string().into_bytes();
+        }
+        self
     }
     fn error(status: u16, msg: impl Into<String>) -> Self {
         Self::json(status, json!({"error": msg.into()}))
@@ -388,6 +500,7 @@ impl Response {
             body: body.as_bytes().to_vec(),
             headers: Vec::new(),
             cache_control: CACHE_NO_STORE,
+            deferred_body: None,
         }
     }
     /// 第三方 vendored 资源：允许缓存 1 小时（见 `CACHE_VENDORED`）。
@@ -404,10 +517,15 @@ impl Response {
             body: body.into_bytes(),
             headers: Vec::new(),
             cache_control: CACHE_NO_STORE,
+            deferred_body: None,
         }
     }
     fn with_cookie(mut self, cookie: String) -> Self {
         self.headers.push(("Set-Cookie".into(), cookie));
+        self
+    }
+    fn with_header(mut self, name: &str, value: &str) -> Self {
+        self.headers.push((name.to_string(), value.to_string()));
         self
     }
 }
@@ -644,10 +762,28 @@ fn main() -> Result<()> {
     };
 
     // ---- 外部证书自检（只对外部证书跑：自签证书是本机生成的，没有「配置错」这回事） ----
+    // 证书自检的 host 列表可收窄（见 `--tls-check-host`）：只影响「自检哪些地址」，
+    // 不改变证书本身与学生实际访问的地址集合。
+    let check_hosts: Vec<String> = if cli.tls_check_hosts.is_empty() {
+        hosts.clone()
+    } else {
+        let mut narrowed = Vec::new();
+        for raw in &cli.tls_check_hosts {
+            let host = tls::normalize_host(raw);
+            anyhow::ensure!(
+                !host.is_empty() && !host.contains(['/', '?', '#', '@', '\\']),
+                "--tls-check-host 只填主机名或 IP（不要协议/端口/路径）：{raw:?}"
+            );
+            if !narrowed.contains(&host) {
+                narrowed.push(host);
+            }
+        }
+        narrowed
+    };
     let cert_check = match (&cli.tls, cert_pair) {
         (TlsMode::Auto, Some((cert, key))) => {
             let check: tls::CertCheck =
-                tls::check_external(cert, key, cli.tls_ca.as_deref(), &hosts)?;
+                tls::check_external(cert, key, cli.tls_ca.as_deref(), &check_hosts)?;
             // 致命项存在时**也把警告打出来**：否则老师修完致命项重启，才发现还有两条警告，
             // 白折腾一轮。
             if !check.passed() {
@@ -704,6 +840,10 @@ fn main() -> Result<()> {
             None
         }
     };
+    // 自签证书的有效期用**校准后**的时钟：教师机系统时钟偏差大时（时间门禁 warn 档
+    // 会放行），若用系统时钟生成证书，学生设备上会看到「已过期/尚未生效」；自检再用
+    // 同一个错误时钟判断也会给出误导结论（v1.13.3 检视 P3-06）。
+    tls::set_clock_offset(server_clock.offset_secs());
     // 显式标注类型：`TlsMaterial` 由 `tls` 模块 `pub use` 出来（保持 `crate::tls::TlsMaterial`
     // 这个对外路径），不标注的话那个重导出在 bin crate 里无人具名引用，会触发 unused_imports。
     let tls_material: Option<tls::TlsMaterial> = match cli.tls {
@@ -733,7 +873,11 @@ fn main() -> Result<()> {
         time_mode: cli.time_check,
         login_rate_limit: cli.login_rate_limit,
         conns: std::sync::atomic::AtomicUsize::new(0),
+        max_conns: cli.max_conns.max(1),
+        max_conns_per_ip: cli.max_conns_per_ip.max(1),
+        conns_by_ip: std::sync::Mutex::new(HashMap::new()),
         rejected_conns: std::sync::atomic::AtomicUsize::new(0),
+        persist_seqs: std::sync::Mutex::new(HashMap::new()),
         gate: Gate::new(4),
         event_log: Mutex::new(()),
         receipt_log: Mutex::new(()),
@@ -756,6 +900,7 @@ fn main() -> Result<()> {
         roster,
         roster_known: roster_given,
         roster_len,
+        pin_enabled: header.pins_ct.is_some(),
     });
 
     let listener = bind_listener(&cli.bind, cli.port)?;
@@ -852,6 +997,9 @@ fn main() -> Result<()> {
     }
     // 监考页：地址里带令牌，方便老师直接点开；令牌同时在文件里（重启不变）。
     let token_path = monitor::token_path(&cli.answers_dir);
+    // 令牌 = 替全班收卷/终止的权限。它只该出现在教师屏幕与 `monitor.token` 文件里：
+    // 一旦被截图/录屏/重定向进共享日志，等于把管理员口令交出去（v1.13.3 检视 P3-11、R-06）。
+    println!("⚠ 监考令牌等同管理员口令：勿截图、勿把启动输出重定向到共享日志/聊天工具");
     println!(
         "监考页：{scheme}://{}:{}/monitor?t={}",
         url_host(&advertise),
@@ -1444,31 +1592,88 @@ fn harden_state_dir(dir: &std::path::Path) {
     }
 }
 
+/// 连接槽位：全局 + 每 IP 两份计数，Drop 时都归还。
+///
+/// 为什么必须 RAII：一次连接处理里任何 panic 都不能让计数永久 +1（否则几次之后
+/// 所有新连接都会被判「超限」而拒绝，和 `Gate` 是同一个教训）。
+struct ConnSlot<'a> {
+    app: &'a App,
+    peer: IpAddr,
+}
+
+impl<'a> ConnSlot<'a> {
+    fn acquire(app: &'a App, peer: IpAddr) -> Option<Self> {
+        use std::sync::atomic::Ordering;
+        // 先占全局槽位：`fetch_add` 的返回值是「加之前的值」，所以 >= 上限就是超限。
+        if app.conns.fetch_add(1, Ordering::SeqCst) >= app.max_conns {
+            app.conns.fetch_sub(1, Ordering::SeqCst);
+            return None;
+        }
+        let mut by_ip = app
+            .conns_by_ip
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let count = by_ip.entry(peer).or_insert(0);
+        if *count >= app.max_conns_per_ip {
+            drop(by_ip);
+            app.conns.fetch_sub(1, Ordering::SeqCst);
+            return None;
+        }
+        *count += 1;
+        Some(Self { app, peer })
+    }
+}
+
+impl Drop for ConnSlot<'_> {
+    fn drop(&mut self) {
+        use std::sync::atomic::Ordering;
+        self.app.conns.fetch_sub(1, Ordering::SeqCst);
+        let mut by_ip = self
+            .app
+            .conns_by_ip
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(count) = by_ip.get_mut(&self.peer) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                by_ip.remove(&self.peer);
+            }
+        }
+    }
+}
+
 fn handle(app: Arc<App>, mut stream: TcpStream) -> Result<()> {
     use std::sync::atomic::Ordering;
-    if app.conns.fetch_add(1, Ordering::SeqCst) >= 256 {
-        app.conns.fetch_sub(1, Ordering::SeqCst);
-        // 静默丢弃会让现场彻底无法排查：学生只看到「连接被中止」，服务端一行日志都没有。
-        // 采样打印（前 5 次 + 每 100 次），并把累计数暴露到监考页 stats。
-        let peer = peer_ip(&stream);
+    let peer = peer_ip(&stream);
+    let Some(_slot) = ConnSlot::acquire(&app, peer) else {
+        // 超限时**尽量回一个可读的 503**，而不是静默断开：学生只会看到「连接被中止」，
+        // 服务端一行日志都没有的现场问题已经踩过一次。
+        // TLS 连接此时还没握手，无法写出合法 HTTPS 响应（浏览器会把它当协议错误），
+        // 只能直接关闭——但计数与日志照记。
         let current = app.conns.load(Ordering::Relaxed);
         let n = app.rejected_conns.fetch_add(1, Ordering::Relaxed) + 1;
         if n <= 5 || n.is_multiple_of(100) {
             eprintln!(
-                "⚠ 并发连接超过上限 256，已拒绝（peer={peer}，当前并发={current}，累计拒绝={n}）：\
-                 学生可能看到「连接被中止」；先确认没有异常客户端/扫描器，再考虑分批开考"
+                "⚠ 并发连接超过上限 {}（或单 IP 超过 {}），已拒绝\
+                 （peer={peer}，当前并发={current}，累计拒绝={n}）：\
+                 学生可能看到「连接被中止」；先确认没有异常客户端/扫描器，再考虑分批开考\
+                 （可用 --max-conns / --max-conns-per-ip 调整）",
+                app.max_conns, app.max_conns_per_ip
             );
         }
-        return Ok(());
-    }
-    struct Guard<'a>(&'a std::sync::atomic::AtomicUsize);
-    impl Drop for Guard<'_> {
-        fn drop(&mut self) {
-            self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        if app.tls.is_none() {
+            let resp = Response::error(
+                503,
+                "考场服务当前连接数过多，请稍后刷新重试；若持续出现，请举手告诉监考。",
+            );
+            let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+            let _ = write_response(&mut stream, resp);
         }
-    }
-    let _guard = Guard(&app.conns);
-    stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+        return Ok(());
+    };
+    // 握手阶段也受读超时约束：单次 5 s。请求头另有「从请求开始算起」的绝对截止时间，
+    // 由 `read_request` 执行（见 HEADER_DEADLINE 的注释）。
+    stream.set_read_timeout(Some(HEADER_DEADLINE))?;
     // 写也要有超时：对端不读、发送缓冲又满时，`close_notify` 的 flush 会无限阻塞，
     // 线程就一直挂在这个连接上（读超时管不到写）。
     stream.set_write_timeout(Some(Duration::from_secs(10)))?;
@@ -1496,14 +1701,40 @@ fn handle(app: Arc<App>, mut stream: TcpStream) -> Result<()> {
 /// 处理一条已建立（可能已加密）的连接的请求。
 ///
 /// 泛化成 `Read + Write` 是为了同一套代码同时跑明文与 TLS；`peer` 由调用方从裸 TCP 取。
+/// `ctl` 是裸 socket 的克隆句柄：`read_request` 用它按剩余预算动态设置读超时。
 fn serve(
     app: &App,
     stream: &mut (impl Read + Write),
     peer: IpAddr,
     ctl: Option<&TcpStream>,
 ) -> Result<()> {
-    match read_request(stream, peer)? {
+    match read_request(stream, ctl, peer)? {
         ReadOutcome::Closed => Ok(()),
+        ReadOutcome::TimedOut => {
+            // 慢连接超时：给一个明确状态码，而不是让客户端看到无响应的断开。
+            let resp = Response::error(
+                408,
+                "请求超时（请求头须在 5 秒内发完、整个请求须在 10 秒内发完）",
+            );
+            let _ = write_response(stream, resp);
+            Ok(())
+        }
+        ReadOutcome::BadRequest(why) => {
+            let resp = Response::error(400, why);
+            let _ = write_response(stream, resp);
+            if ctl.is_some() {
+                with_short_read_timeout(ctl, || drain_briefly(stream));
+            }
+            Ok(())
+        }
+        ReadOutcome::LengthRequired => {
+            let resp = Response::error(411, "缺少 Content-Length（本服务不支持分块传输）");
+            let _ = write_response(stream, resp);
+            if ctl.is_some() {
+                with_short_read_timeout(ctl, || drain_briefly(stream));
+            }
+            Ok(())
+        }
         ReadOutcome::Oversized(limit) => {
             // 先回状态码，再把没读的 body 短暂读掉：直接 close 会发 RST，
             // 客户端可能只看到「连接被重置」而不是 413。
@@ -1543,6 +1774,25 @@ fn with_short_read_timeout(ctl: Option<&TcpStream>, f: impl FnOnce()) {
 }
 
 fn route(app: &App, req: &Request) -> Response {
+    // 不支持的 HTTP 方法给明确的 405（而不是落到 404 并带一个 JSON body）：
+    // HEAD 以前会走 GET 路由吗？不会——它落到 `_` 分支 404，但 404 还带 body，
+    // 与 HEAD「响应不能有 body」的语义矛盾（v1.13.3 检视 P3-04）。
+    let method = req.method.as_str();
+    let resp = if method == "HEAD" || method == "OPTIONS" {
+        Response::error(
+            405,
+            "不支持该 HTTP 方法：本服务只处理 GET / POST / PUT（网页客户端不会发 HEAD/OPTIONS）",
+        )
+        .with_header("Allow", "GET, POST, PUT")
+    } else {
+        route_inner(app, req)
+    };
+    // 序列化统一在这里做：`/api/paper` 的 `Value` 是在持全局状态锁时构造的，
+    // 等 handler 返回（锁已放下）再 `to_string()`，避免锁内序列化整卡作答。
+    resp.materialize()
+}
+
+fn route_inner(app: &App, req: &Request) -> Response {
     match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/") => Response::html_owned(index_html(app)),
         ("GET", "/assets/app.css") => {
@@ -1620,10 +1870,12 @@ fn login(app: &App, req: &Request) -> Response {
     };
     let pin = body.get("pin").and_then(Value::as_str).map(str::to_string);
 
-    // 监考终止过的学生：直接 403，连解锁都不做（也不消耗限速额度——他再试也没用）。
-    if let Some(reason) = monitor::blocked_reason(app, student_id) {
-        return Response::error(403, format!("已被监考终止作答：{reason}"));
-    }
+    // 不再在限速/KDF **之前**按学号返回「已被监考终止：<原因>」。
+    //
+    // 旧顺序有两个问题（v1.13.3 检视 P3-03）：① 未认证脚本只要带 CSRF 头、枚举学号
+    // 就能读出谁被终止、以及教师填的原因原文；② 这个分支在限速之前，不消耗额度。
+    // 现在统一走到下面的 `unlock()` 之后：必须持有正确 PIN（或未启用 PIN 的场次）
+    // 才会看到终止原因；错误 PIN 一律「学号或 PIN 不正确」。
 
     // 按 IP 的计数放在「请求体解析成功、学号已拿到」之后。
     //
@@ -1778,6 +2030,7 @@ impl App {
             None => header.sessions.iter().map(|s| s.session_id).collect(),
         };
         let salt = hex::decode(&header.salt).map_err(|e| format!("salt 解码失败：{e}"))?;
+        let mut any_window_open = false;
         for sid in ids {
             let Some(session) = header.sessions.iter().find(|s| s.session_id == sid) else {
                 continue;
@@ -1793,6 +2046,7 @@ impl App {
             if !window_open(now, start, end) {
                 continue;
             }
+            any_window_open = true;
             let Ok(Some(unlocked)) = container::try_unlock_session_with_pin(
                 session, &header, blob, student_id, &salt, pin,
             ) else {
@@ -1832,10 +2086,11 @@ impl App {
             let student = Student {
                 student_id,
                 session_id: unlocked.session_id,
-                paper,
+                paper: Arc::new(paper),
                 answers: BTreeMap::new(),
                 submitted: false,
                 exported: None,
+                sealed: false,
                 last_seen: now,
                 // 真正的「首次登录时刻」在 `login()` 里按 `first_login_at` 覆盖：
                 // 重登时会沿用第一次的值，不刷新。
@@ -1846,7 +2101,48 @@ impl App {
             };
             return Ok((token, student));
         }
-        Err("学号或 PIN 不正确，或不在考试时间窗内".into())
+        // 三种失败分开报（不泄露名单存在性）：
+        // - 时间窗外：场次时间是启动配置，学生本来就该知道「还没开始/已经结束」；
+        // - 窗口内：只说学号/PIN 不正确。
+        // 以前一律回「学号或 PIN 不正确，或不在考试时间窗内」，现场学生分不清
+        // 「PIN 输错」和「我早到了」，会反复重试直到撞上学号限速（v1.13.3 检视 P3-09）。
+        if any_window_open {
+            Err("学号或 PIN 不正确".into())
+        } else {
+            Err(self.closed_window_message(now))
+        }
+    }
+
+    /// 当前不在任何考试时间窗内时给学生的提示（列出场次与时间）。
+    ///
+    /// 时间用 UTC 并显式标注：服务端没有时区库，按 UTC 格式化最不容易误导；
+    /// 老师/学生按本机时区换算即可（与客户端时间门禁的提示口径一致）。
+    fn closed_window_message(&self, now: u64) -> String {
+        let mut windows: Vec<(u32, u64, u64)> = self
+            .windows
+            .iter()
+            .map(|(session_id, &(start, end))| (*session_id, start, end))
+            .collect();
+        windows.sort_unstable_by_key(|(session_id, start, _)| (*start, *session_id));
+        let schedule: Vec<String> = windows
+            .iter()
+            .map(|(session_id, start, end)| {
+                format!(
+                    "场次 #{session_id}：{} ～ {}",
+                    format_utc_datetime(*start),
+                    format_utc_datetime(*end)
+                )
+            })
+            .collect();
+        format!(
+            "当前不在考试时间窗内：{}（服务端时间 {} UTC）。请到开考时间再登录；若已结束，请联系监考。",
+            if schedule.is_empty() {
+                "本包没有可用场次".to_string()
+            } else {
+                schedule.join("；")
+            },
+            format_utc_datetime(now)
+        )
     }
 }
 
@@ -1868,7 +2164,15 @@ fn index_html(app: &App) -> String {
     } else {
         "<div class=\"note\">⚠ 当前为明文 HTTP（老师用 --tls off 启动）：仅限排障；请让学生先和监考确认后再作答。</div>"
     };
-    INDEX_HTML.replace("<!--TLS_HINT-->", hint)
+    // PIN 是否启用由服务端按包内 header 注入：旧页面只有「未启用 PIN 时留空」的
+    // placeholder，学生分不清「本场不用 PIN」和「PIN 输错了」——输错一次后又只能
+    // 看到通用错误（v1.13.3 检视 UX P3-6）。这句只影响提示，不泄露任何名单信息。
+    let pin_hint = if app.pin_enabled {
+        "<p class=\"muted mt-10\">本场启用了 PIN：请输入 6 位 PIN（由监考发给你）。</p>"
+    } else {
+        "<p class=\"muted mt-10\">本场未启用 PIN：PIN 留空即可。</p>"
+    };
+    INDEX_HTML.replace("<!--TLS_HINT-->", &format!("{hint}{pin_hint}"))
 }
 
 fn paper(app: &App, req: &Request) -> Response {
@@ -1888,6 +2192,12 @@ fn paper(app: &App, req: &Request) -> Response {
     };
     if !csrf_ok(req) {
         return Response::error(403, "缺少 CSRF 头");
+    }
+    // 学生主动交卷且策略为「仅教师可查看原卷」时，会话已随交卷失效（见 `Student::sealed`）：
+    // 旧 token 不能再用来取卷/续期。给过期 cookie，让浏览器立刻丢掉它。
+    if st.sealed {
+        return Response::error(401, "已交卷：会话已失效，如需核对请联系监考")
+            .with_cookie(expired_session_cookie(app));
     }
     let now = app.now();
     st.last_seen = now;
@@ -1913,7 +2223,8 @@ fn paper(app: &App, req: &Request) -> Response {
             map.insert("answers".into(), Value::Null);
             map.insert("answer_text".into(), Value::Null);
         }
-        return Response::json(200, base).with_cookie(session_cookie(app, &token));
+        // 交卷后不该再有可续的会话：返回过期 cookie 而不是续期。
+        return Response::json_deferred(200, base).with_cookie(expired_session_cookie(app));
     }
     let answer_text: HashMap<&str, String> = st
         .paper
@@ -1926,12 +2237,14 @@ fn paper(app: &App, req: &Request) -> Response {
         })
         .collect();
     if let Some(map) = base.as_object_mut() {
-        map.insert("paper".into(), json!(st.paper));
+        // 卷面用 `&*` 序列化（`Arc` 里那份不深拷贝）；序列化本身也推迟到锁外
+        //（`json_deferred` + `route()` 的 `materialize`）。
+        map.insert("paper".into(), json!(&*st.paper));
         map.insert("answers".into(), json!(st.answers));
         map.insert("answer_text".into(), json!(answer_text));
     }
     // 每次取卷都续一次期：学生只要还在答题，会话就不会因为「60 分钟」被掐断。
-    Response::json(200, base).with_cookie(session_cookie(app, &token))
+    Response::json_deferred(200, base).with_cookie(session_cookie(app, &token))
 }
 
 /// 回看策略的线上表示。
@@ -1958,47 +2271,45 @@ fn answer_text(item: &picker::PaperItem, raw: &str) -> String {
     }
 }
 
-/// 填空/改错在离线端是 JSON 编码；网页端按「每行一个」转换。
-///
-/// 填空按 `blank_count` 补齐空行：学生只填前两个空时长度会短于期望值，
-/// 补齐后判分口径与离线端一致（缺的算错）。
-fn normalize_answer(item: &picker::PaperItem, value: &str) -> String {
-    match item.qtype.as_str() {
-        "fill" => {
-            let mut parts: Vec<String> = value
-                .split('\n')
-                .map(|line| line.trim_end_matches('\r').to_string())
-                .collect();
-            if let common::model::QuestionBody::Template { blank_count, .. } = item.body
-                && blank_count > 0
-                && parts.len() < blank_count as usize
-            {
-                parts.resize(blank_count as usize, String::new());
-            }
-            answer_sheet::encode_parts(&parts)
-        }
-        "fix" => {
-            let mut fixes: Vec<(String, String)> = Vec::new();
-            for line in value.lines() {
-                let line = line.trim();
-                if line.is_empty() {
-                    continue;
-                }
-                let (no, ans) = line.split_once([' ', '\t', ':']).unwrap_or((line, ""));
-                fixes.push((no.trim().to_string(), ans.trim().to_string()));
-            }
-            answer_sheet::encode_fixes(&fixes)
-        }
-        _ => value.to_string(),
-    }
-}
-
 /// 某场次的时间窗；查启动时缓存的表。
 ///
 /// 返回 `Option` 而不是 `(0, 0)`：缺失是「缓存与 payload 不同源」的实现错误，
 /// 用 0 隐式表达会让三个调用方各自猜（有人放行、有人从不收卷）。
 fn session_window(app: &App, session_id: u32) -> Option<(u64, u64)> {
     app.windows.get(&session_id).copied()
+}
+
+/// 清理过期的限速表条目（登录 IP / 学号 / 保存限速）。
+///
+/// 为什么必须有：这些 map 只增不减（每个不同学号/IP 一行，成功后也保留）。50 人一场
+/// 可忽略，但服务长期复用（多天、多场次）会缓慢增长；攻击者也能每分钟塞 60 个不同
+/// 学号（v1.13.3 检视 P3-09）。
+fn prune_rate_tables(state: &mut State, now: u64) {
+    const LOGIN_WINDOW_SECS: u64 = 60;
+    state
+        .attempts
+        .retain(|_, (_, at)| now.saturating_sub(*at) <= LOGIN_WINDOW_SECS);
+    state
+        .attempts_student
+        .retain(|_, (_, at)| now.saturating_sub(*at) <= LOGIN_WINDOW_SECS);
+    state
+        .save_rate
+        .retain(|_, (start, _)| now.saturating_sub(*start) < SAVE_RATE_WINDOW_SECS);
+}
+
+/// 保存限速检查：窗口内超过 `SAVE_RATE_MAX` 次返回剩余秒数（`Err`）。
+///
+/// 按学号计数（不是按 token）：重登会换 token，按 token 计数等于「刷新即可重置」。
+fn check_save_rate(state: &mut State, student_id: u64, now: u64) -> Result<(), u64> {
+    let entry = state.save_rate.entry(student_id).or_insert((now, 0));
+    if now.saturating_sub(entry.0) >= SAVE_RATE_WINDOW_SECS {
+        *entry = (now, 0);
+    }
+    if entry.1 >= SAVE_RATE_MAX {
+        return Err((entry.0 + SAVE_RATE_WINDOW_SECS).saturating_sub(now).max(1));
+    }
+    entry.1 = entry.1.saturating_add(1);
+    Ok(())
 }
 
 /// 从 header 算出所有场次的时间窗（启动时调用一次）。
@@ -2040,14 +2351,34 @@ fn save_answer(app: &App, req: &Request) -> Response {
     let Some(value) = body.get("value").and_then(Value::as_str) else {
         return Response::error(400, "缺少 value");
     };
-    if value.len() > 1024 * 1024 {
-        return Response::error(413, "单题答案超过 1 MiB");
+    // 上限尽量靠前：拿到 JSON 后、进全局锁之前就判掉，避免恶意请求把大 body 带进锁内。
+    if value.len() > MAX_ANSWER_BYTES {
+        return Response::error(
+            413,
+            format!(
+                "单题答案超过 {} KiB（请分成更小的作答，或把长内容删减后重试）",
+                MAX_ANSWER_BYTES / 1024
+            ),
+        );
     }
 
     // 校验与写入内存都在锁内完成；**克隆答案**也只是内存操作，真正的写盘放到锁外。
     // 交卷路径在 v1.4.4 已经把写盘挪出锁，保存路径同理（它是全场频率最高的写操作）。
-    let (student_id, session_id, answers) = {
+    let (student_id, session_id, answers, seq) = {
         let mut state = app.lock_state();
+        let Some(st) = state.students.get(&token) else {
+            return Response::error(401, "登录已失效");
+        };
+        let student_id = st.student_id;
+        let session_id = st.session_id;
+        // 按学生限速（见 SAVE_RATE_MAX）：脚本化「反复写整卡」会把全局锁与磁盘写放大。
+        // 正常浏览器 600 ms 防抖、逐题串行 PUT，远低于该上限。
+        if let Err(wait) = check_save_rate(&mut state, student_id, app.now()) {
+            return Response::error(
+                429,
+                format!("保存太频繁，请稍候 {wait} 秒再试（系统限速，正常作答不会触发）"),
+            );
+        }
         let Some(st) = state.students.get_mut(&token) else {
             return Response::error(401, "登录已失效");
         };
@@ -2071,7 +2402,12 @@ fn save_answer(app: &App, req: &Request) -> Response {
             return Response::error(400, "题目不在本卷中");
         };
         // 填空/改错的编码转换（与 paper 下发的 `answer_text` 互逆）。
-        let normalized = normalize_answer(item, value);
+        // 格式无法解析时**明确拒绝**：旧实现会静默存下一个行号错误的答案，
+        // 判分时永远匹配不上（学生和教师都看不出原因，v1.13.3 检视 P1-3）。
+        let normalized = match answer_parse::normalize(item, value) {
+            Ok(value) => value,
+            Err(msg) => return Response::error(400, msg),
+        };
         let value = normalized.as_str();
         // 先算「换成这一题之后」的总量，再决定写不写：v1.4.3 及以前是先 insert 再算总量，
         // 返回 413 时那份超限答案已经留在内存里了——下次交卷会被写进答题卡与状态文件、
@@ -2084,12 +2420,22 @@ fn save_answer(app: &App, req: &Request) -> Response {
             .sum::<usize>()
             .saturating_sub(previous)
             .saturating_add(value.len());
-        if total > 16 * 1024 * 1024 {
-            return Response::error(413, "整卡答案超过 16 MiB");
+        if total > MAX_TOTAL_ANSWER_BYTES {
+            return Response::error(
+                413,
+                format!(
+                    "整卡答案超过 {} MiB（已保存的部分不受影响；请精简作答后重试）",
+                    MAX_TOTAL_ANSWER_BYTES / 1024 / 1024
+                ),
+            );
         }
         st.answers.insert(qid.to_string(), value.to_string());
         st.last_seen = app.now();
-        (st.student_id, st.session_id, st.answers.clone())
+        let answers_snapshot = st.answers.clone();
+        // 单调序号：并发保存时旧快照不得覆盖新快照（见 `App::persist_seqs`）。
+        state.persist_seq_counter = state.persist_seq_counter.saturating_add(1);
+        let seq = state.persist_seq_counter;
+        (student_id, session_id, answers_snapshot, seq)
     };
 
     // 每次保存都落盘（v1.4.5）。
@@ -2108,10 +2454,13 @@ fn save_answer(app: &App, req: &Request) -> Response {
         None,
         0,
         false,
+        seq,
     ) {
         Ok(PersistOutcome::Written) => Response::json(200, json!({"ok": true})),
         // 写盘期间被交卷抢占了：以内存为准，这次保存不算数（客户端该停手了）。
         Ok(PersistOutcome::SkippedSubmitted) => Response::error(409, "已交卷，不能再修改"),
+        // 另一条并发保存已经落盘了更新的快照（包含本次改动）——对客户端仍是成功。
+        Ok(PersistOutcome::SkippedStale) => Response::json(200, json!({"ok": true})),
         // 内存里已经有了，但磁盘上没有：必须让学生知道，让他重试这一题。
         Err(e) => Response::error(
             500,
@@ -2149,7 +2498,7 @@ fn submit(app: &App, req: &Request) -> Response {
         SubmitClaim::Busy => return Response::error(503, "正在封存答题卡，请稍候"),
         SubmitClaim::Already(name) => {
             // 不能只看「文件存在」：断电可能留下半截卡，那样学生会永远交不了卷。
-            if is_valid_sheet(app, &app.answers_dir.join(&name)) {
+            if valid_sheet_name(&name) && is_valid_sheet(app, &app.answers_dir.join(&name)) {
                 return Response::json(200, json!({"ok": true, "already": true, "file": name}))
                     .with_cookie(post_submit_cookie(app, &token));
             }
@@ -2173,16 +2522,30 @@ fn submit(app: &App, req: &Request) -> Response {
     };
 
     // 第二段（不持锁）：密封 + 写盘 + 写状态 + 记事件。
+    //
+    // `catch_unwind`：封存是唯一「先占 submitted、再在锁外干活」的路径。若第三方库/
+    // 分配器在锁外 panic 而不兜底，第三段永远跑不到——该生会永久卡在
+    // 「已交卷但没有卡」（监考收卷也 Busy、sweep 跳过），只能重启服务（v1.13.3 检视
+    // P3-07）。把 panic 收敛成一次普通失败，第三段照常回滚抢占。
     let now = app.now();
-    let result = seal_and_export(
-        app,
-        snapshot.student_id,
-        snapshot.session_id,
-        &snapshot.paper,
-        &snapshot.answers,
-        snapshot.switches,
-        now,
-    );
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        seal_and_export(
+            app,
+            snapshot.student_id,
+            snapshot.session_id,
+            &snapshot.paper,
+            &snapshot.answers,
+            snapshot.switches,
+            now,
+        )
+    }))
+    .unwrap_or_else(|_| {
+        eprintln!(
+            "⚠ 封存答题卡时发生 panic（学号 {}，场次 {}）：已按失败回滚，学生可重试",
+            snapshot.student_id, snapshot.session_id
+        );
+        Err("封存答题卡时发生内部异常（答题卡未写出）：请重试；若反复出现请告诉监考".into())
+    });
 
     // 第三段（持锁）：回填结果。
     //
@@ -2200,6 +2563,7 @@ fn submit(app: &App, req: &Request) -> Response {
         snapshot.session_id,
         &result,
         now,
+        true,
     ) else {
         // 锁外被清理（长时间无活动）且没有新会话：卡已经写出、事件也记了，无需回填。
         return match result {
@@ -2207,6 +2571,18 @@ fn submit(app: &App, req: &Request) -> Response {
             Err(e) => Response::error(500, e),
         };
     };
+    // 学生主动交卷 + 默认「仅教师可查看原卷」策略：会话随交卷一起失效。
+    // 不能让 cookie 继续能调 `/api/time` / `/api/monitor/event` / `/api/paper`——那等于
+    // 「交卷后 token 仍有效到 2 小时」（v1.13.3 检视 P3-02）。监考强制收卷不置这个标记：
+    // 学生端要靠 `/api/time` 得知「已被收卷」并切到终态页。
+    if result.is_ok() && app.review == common::model::StudentReviewPolicy::None {
+        mark_sealed(
+            &mut state,
+            &snapshot.token,
+            snapshot.student_id,
+            snapshot.session_id,
+        );
+    }
     match result {
         Ok(name) => {
             // 旧 token 已被重登顶掉：不能把新会话 token 发给旧客户端，回一个过期 cookie。
@@ -2250,6 +2626,56 @@ fn is_valid_sheet(app: &App, path: &std::path::Path) -> bool {
         return false;
     };
     common::answer_sheet::open(&app.k_manifest, &bytes).is_ok()
+}
+
+/// 答题卡文件名白名单：`answers-<u64>-<u32>-<8 hex>.eea`。
+///
+/// 状态文件里的 `exported` 来自磁盘（可被本机其他账户改）。直接 `answers_dir.join(name)`
+/// 等于把「读/校验哪个文件」交给不可信数据——`../../x` 之类虽然最后只会被
+/// `answer_sheet::open` 判无效，但没必要把拼接面留着（v1.13.3 检视 P3-10）。
+fn valid_sheet_name(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix("answers-") else {
+        return false;
+    };
+    let Some(rest) = rest.strip_suffix(".eea") else {
+        return false;
+    };
+    let mut parts = rest.split('-');
+    let (Some(student), Some(session), Some(fingerprint), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    let digits = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
+    digits(student)
+        && digits(session)
+        && fingerprint.len() == 8
+        && fingerprint.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// 学生主动交卷后让会话失效（见 `Student::sealed`）。按 `(学号, 场次)` 找当前会话：
+/// 锁外密封期间学生可能已重登，旧 token 已经不在 `students` 里。
+fn mark_sealed(state: &mut State, token: &str, student_id: u64, session_id: u32) {
+    let target = match state.students.get(token) {
+        Some(st) if st.student_id == student_id && st.session_id == session_id => {
+            Some(token.to_string())
+        }
+        _ => state
+            .tokens_by_student
+            .get(&student_id)
+            .cloned()
+            .filter(|candidate| {
+                state
+                    .students
+                    .get(candidate)
+                    .is_some_and(|st| st.session_id == session_id)
+            }),
+    };
+    if let Some(target) = target
+        && let Some(student) = state.students.get_mut(&target)
+    {
+        student.sealed = true;
+    }
 }
 
 /// 目录 fsync：rename 的持久化需要它（POSIX）。Windows 没有对应语义，忽略错误。
@@ -2316,8 +2742,13 @@ fn seal_and_export(
     );
     // 先落卡、再写状态：状态里的「已交卷」只有在卡确实写成功之后才成立；
     // 而且必须 fsync——交卷瞬间断电若留下半截卡，而状态记着已交卷，学生就再也交不了。
-    write_file_durable(&app.answers_dir.join(&name), &bytes)
-        .map_err(|e| format!("写入答题卡失败：{e}"))?;
+    let sheet_path = app.answers_dir.join(&name);
+    write_file_durable(&sheet_path, &bytes).map_err(|e| format!("写入答题卡失败：{e}"))?;
+    // `.eea` 是密文，但同机其他账户替换/删除它是完整性风险：与状态文件/收据/令牌
+    // 同口径收紧权限（v1.13.3 检视 P3-10）。失败只告警，不阻断封存。
+    if let Err(e) = secure_fs::harden_file(&sheet_path) {
+        eprintln!("⚠ 答题卡权限收紧失败 {}：{e}", sheet_path.display());
+    }
     // 卡已经 durable 落盘是事实——收据就在这一刻记：即使随后状态写盘失败、调用方回滚
     // 「已交卷」再重试，重写出来的内容哈希相同，收据会按「同文件同哈希」去重。
     // 写收据失败不阻断封存（考试优先），但会打告警，事后可用 verify-receipts 发现。
@@ -2333,6 +2764,8 @@ fn seal_and_export(
         Some(&name),
         now,
         true,
+        // 交卷必须落盘，不参与「旧快照不得覆盖新快照」的比较。
+        u64::MAX,
     )
     .map_err(|e| format!("保存状态失败：{e}"))?;
     let _ = app.log_event(student_id, "submit", &name);
@@ -2347,6 +2780,8 @@ enum PersistOutcome {
     Written,
     /// 期间已被交卷抢占：放弃这次「未交卷」快照。
     SkippedSubmitted,
+    /// 更新的快照已经落盘（本次快照更旧）：丢弃，避免旧覆盖新。
+    SkippedStale,
 }
 
 /// 从状态文件恢复出来的作答状态。
@@ -2414,6 +2849,7 @@ fn backfill_sealed_student(
     session_id: u32,
     result: &Result<String, String>,
     now: u64,
+    touch_last_seen: bool,
 ) -> Option<bool> {
     let target_token: Option<String> = match state.students.get(token) {
         Some(st) if st.student_id == student_id && st.session_id == session_id => {
@@ -2439,7 +2875,11 @@ fn backfill_sealed_student(
             student.submitted = true;
             student.exported = Some(name.clone());
             student.submitted_at = now;
-            student.last_seen = now;
+            // 监考收卷不刷新 `last_seen`：它的语义是「学生最近一次请求」，用来算「在线」。
+            // 收卷时刷新会把一个已经离线半小时的学生显示成「在线」。
+            if touch_last_seen {
+                student.last_seen = now;
+            }
         }
         Err(_) => {
             // 撤回抢占：让学生能再试一次（否则他会一直显示已交卷却没有答题卡）。
@@ -2475,7 +2915,8 @@ struct FreezeSnapshot {
     /// 封存时刻的切屏累计。必须在**持锁克隆快照时**取值（#3）：锁外再读 `Student`
     /// 可能已被另一条路径改掉，写进答题卡的就不是「封存那一刻」的次数。
     switches: u32,
-    paper: picker::Paper,
+    /// `Arc` 只克隆句柄：卷面在登录后不变，锁内深拷贝整卷是白费。
+    paper: Arc<picker::Paper>,
     answers: BTreeMap<String, String>,
 }
 
@@ -2510,11 +2951,15 @@ impl App {
         })
     }
 
-    /// 串行化写状态：先拿写锁，再按需短复查内存里的 `submitted`。
+    /// 串行化写状态：先拿写锁，再按需短复查内存里的 `submitted` 与快照序号。
     ///
     /// 「保存」与「交卷」都可能在锁外写盘。若保存的「未交卷」快照后落地，就会把
     /// 交卷写下的「已交卷」覆盖回去（重启后学生回到可编辑状态、已冻结的卡被改写）。
     /// 这里用一把写盘锁串行化，并在写前复查：只要内存里已被交卷，就丢弃这次快照。
+    ///
+    /// `seq`：这次快照的单调序号（交卷传 `u64::MAX`，表示「必须落盘」）。
+    /// 并发保存时先取快照的线程可能后拿到写锁；序号比较保证旧快照不会覆盖新快照
+    /// （v1.13.3 检视 P3-08）。写锁是串行的，所以「写前比较」是安全的。
     #[allow(clippy::too_many_arguments)]
     fn persist_state(
         &self,
@@ -2526,20 +2971,33 @@ impl App {
         exported: Option<&str>,
         submitted_at: u64,
         durable: bool,
+        seq: u64,
     ) -> std::io::Result<PersistOutcome> {
         // 只锁「这个学生」的写盘：50 人同时交卷时，durable fsync 不会把别人的保存排在后面。
         let student_lock = self.write_lock_for(student_id, session_id);
         let _write_guard = student_lock
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if !submitted && let Some(token) = token {
+        {
             let state = self.lock_state();
-            if state
-                .students
-                .get(token)
-                .is_some_and(|student| student.submitted)
+            if !submitted
+                && let Some(token) = token
+                && state
+                    .students
+                    .get(token)
+                    .is_some_and(|student| student.submitted)
             {
                 return Ok(PersistOutcome::SkippedSubmitted);
+            }
+            let latest = self
+                .persist_seqs
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .get(&(student_id, session_id))
+                .copied();
+            // 交卷用 `u64::MAX` 绕过比较（它必须落盘）；保存才需要防旧覆盖新。
+            if seq != u64::MAX && latest.is_some_and(|latest| seq < latest) {
+                return Ok(PersistOutcome::SkippedStale);
             }
         }
         self.write_state(
@@ -2551,6 +3009,11 @@ impl App {
             submitted_at,
             durable,
         )?;
+        // 写成功后才更新「已落盘的序号」：写失败要允许同一序号重试。
+        self.persist_seqs
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert((student_id, session_id), seq);
         Ok(PersistOutcome::Written)
     }
 
@@ -2687,6 +3150,12 @@ fn time_info(app: &App, req: &Request) -> Response {
     if !csrf_ok(req) {
         return Response::error(403, "缺少 CSRF 头");
     }
+    // 学生主动交卷后会话已失效（默认策略）：`/api/time` 也不再续期，避免
+    // 「交卷后 token 还能用到 2 小时」（v1.13.3 检视 P3-02）。监考强制收卷不置该标记，
+    // 前端正是靠这个接口发现「已被收卷」。
+    if st.sealed {
+        return Response::error(401, "已交卷：会话已失效").with_cookie(expired_session_cookie(app));
+    }
     // 监考页的「在线」判定就看这个时间戳：学生端每 15 s 轮询一次 `/api/time`，
     // 所以这里必须续期——只靠保存/取卷续期的话，正在答题但没改动的学生会显示成离线。
     st.last_seen = app.now();
@@ -2813,6 +3282,9 @@ fn sweep_tick(app: &App) {
     let mut stale: Vec<String> = Vec::new();
     {
         let mut state = app.lock_state();
+        // 登录/保存限速表按窗口清理：不清的话服务长期复用会缓慢增长（每个学号/IP
+        // 一行，成功后也保留；v1.13.3 检视 P3-09）。
+        prune_rate_tables(&mut state, now);
         for (token, st) in state.students.iter() {
             let Some(&(_, end)) = windows.get(&st.session_id) else {
                 continue;
@@ -2831,7 +3303,9 @@ fn sweep_tick(app: &App) {
                     answers: st.answers.clone(),
                 });
             }
-            if now.saturating_sub(st.last_seen) > 7200 {
+            // 与 cookie 的 Max-Age 同口径：cookie 已过期却还把会话留在内存里没有意义，
+            // 只会让「服务端 token 还能用多久」与文档口径分叉（v1.13.3 检视 P3-02）。
+            if now.saturating_sub(st.last_seen) > SESSION_COOKIE_MAX_AGE {
                 stale.push(token.clone());
             }
         }
@@ -2865,15 +3339,26 @@ fn sweep_tick(app: &App) {
 
     // 第二阶段：锁外加密与写盘。
     for snap in pending {
-        let result = seal_and_export(
-            app,
-            snap.student_id,
-            snap.session_id,
-            &snap.paper,
-            &snap.answers,
-            snap.switches,
-            now,
-        );
+        // 与交卷同一套 panic 兜底：单人的封存 panic 不能把整个 sweep 线程带走，
+        // 也不能让该生永久停在「封存中」（v1.13.3 检视 P3-07）。
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            seal_and_export(
+                app,
+                snap.student_id,
+                snap.session_id,
+                &snap.paper,
+                &snap.answers,
+                snap.switches,
+                now,
+            )
+        }))
+        .unwrap_or_else(|_| {
+            eprintln!(
+                "⚠ 自动收卷时发生 panic（学号 {}，场次 {}）：已按失败回滚，下一轮重试",
+                snap.student_id, snap.session_id
+            );
+            Err("封存答题卡时发生内部异常".into())
+        });
         let mut state = app.lock_state();
         state
             .pending_seal
@@ -2887,6 +3372,7 @@ fn sweep_tick(app: &App) {
             snap.session_id,
             &result,
             now,
+            true,
         )
         .is_none()
         {
@@ -2923,49 +3409,173 @@ fn sweep_tick(app: &App) {
 
 /// 一次请求读取的结果。
 ///
-/// 显式区分「太胖」「分块传输」「对端关闭」，是为了能给出**对用户有用**的状态码：
-/// 以前这些都变成 `Err`，连接被直接关掉，客户端只看到连接重置。
+/// 显式区分「太胖」「分块传输」「超时」「坏请求」「对端关闭」，是为了能给出
+/// **对用户有用**的状态码：以前这些都变成 `Err`，连接被直接关掉，客户端只看到连接重置。
 enum ReadOutcome {
     Request(Request),
     /// 声明长度超过该接口的上限（不读 body，直接 413）。
     Oversized(usize),
     /// `Transfer-Encoding: chunked`（暂不支持，411 而不是误导性的 400）。
     Chunked,
+    /// 请求行/请求头不合法（重复或非法 `Content-Length`、版本不对等）→ 400。
+    BadRequest(String),
+    /// POST/PUT 没带 `Content-Length` → 411。
+    LengthRequired,
+    /// 请求头或请求体超过总时限（slowloris）→ 408。
+    TimedOut,
     /// 对端在发请求前关闭。
     Closed,
 }
 
-fn read_request(stream: &mut impl Read, peer: IpAddr) -> Result<ReadOutcome> {
+/// 判断一次 read 失败是不是「超时」（裸 TCP 的 SO_RCVTIMEO 在 Windows 上给
+/// `TimedOut`/`WouldBlock` 两种，跨平台都当成超时处理）。
+fn is_read_timeout(err: &std::io::Error) -> bool {
+    matches!(
+        err.kind(),
+        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+    )
+}
+
+/// 按「距离截止时间还剩多久」设置读超时。
+///
+/// 关键点：超时是**绝对截止时间**，不是「每次 read 重新等 10 秒」。旧实现里
+/// 攻击者每 9 秒发 1 字节就能把连接无限维持（v1.13.3 检视实测：每 4 秒 1 字节
+/// 即可跨过 10 s 单次读超时、长期占满全部连接槽位）。
+fn set_read_deadline(ctl: Option<&TcpStream>, deadline: std::time::Instant) {
+    if let Some(ctl) = ctl {
+        let remaining = deadline
+            .saturating_duration_since(std::time::Instant::now())
+            .max(Duration::from_millis(1));
+        let _ = ctl.set_read_timeout(Some(remaining));
+    }
+}
+
+fn read_request(
+    stream: &mut impl Read,
+    ctl: Option<&TcpStream>,
+    peer: IpAddr,
+) -> Result<ReadOutcome> {
+    let start = std::time::Instant::now();
+    read_request_with_deadlines(
+        stream,
+        ctl,
+        peer,
+        start + HEADER_DEADLINE,
+        start + REQUEST_DEADLINE,
+    )
+}
+
+/// `read_request` 的实际实现；截止时间由参数传入是为了能直接测「慢连接」而不 sleep
+/// 5–10 秒（测试给一个 100 ms 的绝对截止时间即可确定性命中）。
+fn read_request_with_deadlines(
+    stream: &mut impl Read,
+    ctl: Option<&TcpStream>,
+    peer: IpAddr,
+    head_deadline: std::time::Instant,
+    request_deadline: std::time::Instant,
+) -> Result<ReadOutcome> {
     let mut buf = Vec::new();
     let mut chunk = [0u8; 4096];
+    // 增量扫描游标：只从上次扫过的位置继续找 `\r\n\r\n`（保留 3 字节重叠）。
+    // 每 read 都从头 `windows(4)` 重扫会把「慢速逐字节发请求头」放大成 O(n²) CPU
+    //（v1.13.3 检视 R2-N1）。
+    let mut scanned = 0usize;
     let head_end = loop {
-        let n = stream.read(&mut chunk)?;
+        if std::time::Instant::now() >= head_deadline {
+            return Ok(ReadOutcome::TimedOut);
+        }
+        set_read_deadline(ctl, head_deadline);
+        let n = match stream.read(&mut chunk) {
+            Ok(n) => n,
+            Err(e) if is_read_timeout(&e) => return Ok(ReadOutcome::TimedOut),
+            Err(e) => return Err(e.into()),
+        };
         if n == 0 {
             return Ok(ReadOutcome::Closed);
         }
         buf.extend_from_slice(&chunk[..n]);
-        if let Some(pos) = find_head_end(&buf) {
+        if let Some(pos) = find_head_end_from(&buf, scanned) {
             break pos;
         }
-        anyhow::ensure!(buf.len() < 64 * 1024, "请求头过大");
-    };
-    let head = std::str::from_utf8(&buf[..head_end]).context("请求头不是 UTF-8")?;
-    let mut lines = head.split("\r\n");
-    let first = lines.next().context("空请求")?;
-    let mut parts = first.split_whitespace();
-    let method = parts.next().unwrap_or_default().to_string();
-    let path = parts
-        .next()
-        .unwrap_or("/")
-        .split('?')
-        .next()
-        .unwrap_or("/")
-        .to_string();
-    let mut headers = HashMap::new();
-    for line in lines {
-        if let Some((k, v)) = line.split_once(':') {
-            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+        scanned = buf.len().saturating_sub(3);
+        if buf.len() >= 64 * 1024 {
+            return Ok(ReadOutcome::BadRequest("请求头过大（上限 64 KiB）".into()));
         }
+    };
+    let head = match std::str::from_utf8(&buf[..head_end]) {
+        // 复制成自有字符串：下面还要继续往 `buf` 里读 body，借着头部的 &str 会冲突。
+        Ok(head) => head.to_string(),
+        Err(_) => return Ok(ReadOutcome::BadRequest("请求头不是 UTF-8".into())),
+    };
+    let mut lines = head.split("\r\n");
+    let Some(first) = lines.next() else {
+        return Ok(ReadOutcome::BadRequest("空请求".into()));
+    };
+    // 请求行必须恰好三段：方法 / 目标 / 版本。以前缺字段时 method/path 静默取空串，
+    // 会一路落到「404 not found」，掩盖真实原因是客户端/代理发了畸形请求。
+    let mut parts = first.split_whitespace();
+    let (Some(method), Some(target), Some(version)) = (parts.next(), parts.next(), parts.next())
+    else {
+        return Ok(ReadOutcome::BadRequest(
+            "请求行格式不对（应为「方法 路径 HTTP/1.1」）".into(),
+        ));
+    };
+    if parts.next().is_some() {
+        return Ok(ReadOutcome::BadRequest("请求行字段过多".into()));
+    }
+    if version != "HTTP/1.1" && version != "HTTP/1.0" {
+        return Ok(ReadOutcome::BadRequest(format!(
+            "不支持的 HTTP 版本：{version}（只接受 HTTP/1.0 / HTTP/1.1）"
+        )));
+    }
+    // 目标只取 path（丢弃 query）。也接受代理常见的绝对形式
+    // `http://host/path`：取首个 `/` 之后的部分，避免把 `http:` 当成路径。
+    let raw_target = target.split('?').next().unwrap_or("/");
+    let path = if let Some(rest) = raw_target
+        .strip_prefix("http://")
+        .or_else(|| raw_target.strip_prefix("https://"))
+    {
+        match rest.split_once('/') {
+            Some((_, p)) => format!("/{p}"),
+            None => "/".to_string(),
+        }
+    } else {
+        raw_target.to_string()
+    };
+    let mut headers = HashMap::new();
+    let mut content_length: Option<usize> = None;
+    let mut has_transfer_encoding = false;
+    for line in lines {
+        let Some((k, v)) = line.split_once(':') else {
+            // 以前静默忽略畸形头；不合法请求头直接 400，别把走私面留给将来的代理。
+            return Ok(ReadOutcome::BadRequest(
+                "请求头缺少冒号（不是合法的 `Name: value`）".into(),
+            ));
+        };
+        let name = k.trim().to_ascii_lowercase();
+        let value = v.trim().to_string();
+        if name == "content-length" {
+            if content_length.is_some() {
+                // 重复 Content-Length 是请求走私的经典形状：两端的取值不一致时，
+                // 代理/服务端会各读各的 body。本服务直连也要明确拒绝。
+                return Ok(ReadOutcome::BadRequest("重复的 Content-Length".into()));
+            }
+            let Ok(parsed) = value.parse::<usize>() else {
+                return Ok(ReadOutcome::BadRequest(format!(
+                    "Content-Length 不是合法数字：{value:?}"
+                )));
+            };
+            content_length = Some(parsed);
+        }
+        if name == "transfer-encoding" {
+            has_transfer_encoding = true;
+        }
+        headers.insert(name, value);
+    }
+    if has_transfer_encoding && content_length.is_some() {
+        return Ok(ReadOutcome::BadRequest(
+            "同时出现 Transfer-Encoding 与 Content-Length".into(),
+        ));
     }
     if headers
         .get("transfer-encoding")
@@ -2973,10 +3583,15 @@ fn read_request(stream: &mut impl Read, peer: IpAddr) -> Result<ReadOutcome> {
     {
         return Ok(ReadOutcome::Chunked);
     }
-    let len: usize = headers
-        .get("content-length")
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(0);
+    if headers.contains_key("transfer-encoding") {
+        return Ok(ReadOutcome::BadRequest(
+            "不支持的 Transfer-Encoding（只支持 Content-Length）".into(),
+        ));
+    }
+    if content_length.is_none() && (method == "POST" || method == "PUT") {
+        return Ok(ReadOutcome::LengthRequired);
+    }
+    let len = content_length.unwrap_or(0);
     let limit = max_body_for(&path);
     if len > limit {
         // 先判后读：不能为了回一个 413 先把 body 读进内存。
@@ -2984,7 +3599,15 @@ fn read_request(stream: &mut impl Read, peer: IpAddr) -> Result<ReadOutcome> {
     }
     let body_start = head_end + 4;
     while buf.len() < body_start + len {
-        let n = stream.read(&mut chunk)?;
+        if std::time::Instant::now() >= request_deadline {
+            return Ok(ReadOutcome::TimedOut);
+        }
+        set_read_deadline(ctl, request_deadline);
+        let n = match stream.read(&mut chunk) {
+            Ok(n) => n,
+            Err(e) if is_read_timeout(&e) => return Ok(ReadOutcome::TimedOut),
+            Err(e) => return Err(e.into()),
+        };
         if n == 0 {
             break;
         }
@@ -2992,7 +3615,7 @@ fn read_request(stream: &mut impl Read, peer: IpAddr) -> Result<ReadOutcome> {
     }
     let body = buf[body_start..(body_start + len).min(buf.len())].to_vec();
     Ok(ReadOutcome::Request(Request {
-        method,
+        method: method.to_string(),
         path,
         headers,
         body,
@@ -3027,8 +3650,23 @@ fn peer_ip(stream: &TcpStream) -> IpAddr {
         .unwrap_or(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST))
 }
 
+#[cfg(test)]
 fn find_head_end(buf: &[u8]) -> Option<usize> {
     buf.windows(4).position(|w| w == b"\r\n\r\n")
+}
+
+/// 从 `from` 开始找请求头结束位置（`find_head_end` 的增量版）。
+///
+/// 调用方把上一轮的游标设成 `len - 3`（与 4 字节窗口重叠），因此边界跨两次 read
+/// 也不会漏。`from` 越界时返回 `None`（新数据还没到）。
+fn find_head_end_from(buf: &[u8], from: usize) -> Option<usize> {
+    if from >= buf.len() {
+        return None;
+    }
+    buf[from..]
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .map(|pos| pos + from)
 }
 
 fn write_response(stream: &mut impl Write, resp: Response) -> Result<()> {
@@ -3073,11 +3711,13 @@ fn status_text(code: u16) -> &'static str {
         403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        408 => "Request Timeout",
         409 => "Conflict",
         411 => "Length Required",
         413 => "Payload Too Large",
         429 => "Too Many Requests",
         500 => "Internal Server Error",
+        503 => "Service Unavailable",
         _ => "OK",
     }
 }

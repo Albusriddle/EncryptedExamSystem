@@ -47,7 +47,7 @@ body {
 
 .spacer { margin-left: auto; }
 
-.muted { color: #777; font-size: 13px; }
+.muted { color: #5f6670; font-size: 13px; }
 
 main { max-width: 1280px; margin: 0 auto; padding: 16px 20px 48px; }
 
@@ -92,7 +92,7 @@ main { max-width: 1280px; margin: 0 auto; padding: 16px 20px 48px; }
 }
 
 .counts .num { font-size: 22px; font-weight: 600; line-height: 1.2; }
-.counts .label { font-size: 12px; color: #777; margin-top: 2px; }
+.counts .label { font-size: 12px; color: #5f6670; margin-top: 2px; }
 .counts .cell.emphasis .num { color: #2f6fed; }
 .counts .cell.warn .num { color: #b06a00; }
 .counts .cell.bad .num { color: #b03030; }
@@ -216,7 +216,7 @@ thead th { background: #f0f2f5; font-weight: 600; font-size: 13px; }
 
 /* 状态色：与文案配合，不只靠颜色（色弱也能读文案） */
 .state { display: inline-block; padding: 2px 8px; border-radius: 10px; font-size: 13px; }
-.state-not_logged_in { background: #f0f2f5; color: #777; }
+.state-not_logged_in { background: #f0f2f5; color: #5f6670; }
 .state-offline { background: #eef0f3; color: #5b6069; }
 .state-answering { background: #e8f0ff; color: #1b4fbf; }
 .state-sealing { background: #fff3e0; color: #a35b00; }
@@ -276,7 +276,7 @@ dialog p { margin: 0 0 10px; line-height: 1.5; font-size: 14px; }
 #confirmBody { white-space: pre-line; }
 dialog menu { display: flex; gap: 10px; justify-content: flex-end; margin: 14px 0 0; padding: 0; }
 
-dialog .hint { color: #777; font-size: 13px; }
+dialog .hint { color: #5f6670; font-size: 13px; }
 
 dialog input[type=text] {
   font-size: 15px;
@@ -329,4 +329,17 @@ code {
   dialog input[type=text] { background: #15161a; color: #e6e6e6; border-color: #3a3d42; }
   .toast { background: #2a2c30; color: #fff; }
   tr.row-blocked td, tr.row-blocked th { background: #2a1c1c; }
+}
+
+/* 读屏专用节点：计数变化摘要用（不能占布局，也不能被视觉用户看到）。 */
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
 }

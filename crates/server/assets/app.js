@@ -19,7 +19,15 @@ let mySession = 0;        // 本次登录的场次（页面水印用）
 
 const $ = (id) => document.getElementById(id);
 function toast(text) { const t = $('toast'); t.textContent = text; t.classList.add('show'); setTimeout(() => t.classList.remove('show'), 2000); }
-function fmt(sec) { if (sec <= 0) return '已结束'; const h = Math.floor(sec/3600), m = Math.floor(sec%3600/60), s = sec%60; return `${h? h+'时':''}${m}分${s}秒`; }
+// 到点/负值不再显示「剩余 已结束」（v1.13.3 检视 UX P3-4）：倒计时归零由调用方
+// 明确显示「已到结束时间，正在交卷…」，这里只负责把秒数格式化成人话。
+function fmt(sec) { if (sec <= 0) return '0 秒'; const h = Math.floor(sec/3600), m = Math.floor(sec%3600/60), s = sec%60; return `${h? h+'时':''}${m}分${s}秒`; }
+// 固定 HH:MM:SS（24 小时制）：`toLocaleTimeString()` 在 en-US 等 locale 下是
+// 「11:10:55 PM」，与规格「已保存 HH:MM:SS」不符（v1.13.3 检视 P3-3）。
+function fmtClock(date) {
+  const p = (n) => String(n).padStart(2, '0');
+  return `${p(date.getHours())}:${p(date.getMinutes())}:${p(date.getSeconds())}`;
+}
 function serverNow() { return Math.floor(Date.now()/1000 + serverOffset); }
 
 // 统一把底层网络错误翻成人话：浏览器原文 `Failed to fetch` 对学生/监考都没有信息量。
@@ -57,10 +65,15 @@ async function api(path, opts = {}) {
 // 这是考场里最容易引发恐慌与重复操作的一步。
 let submitFailMsg = '';
 function showSubmitRetry(on) { $('submitRetryBtn').classList.toggle('hidden', !on); }
+// 上一次写进横幅的文本：读屏（`role=alert`）每次赋值都会播报，同样的句子不能
+// 每 15 秒重播一遍（v1.13.3 检视 P3-4）。
+let lastNetText = null;
 function setNet(text) {
   const bar = $('net');
   // 交卷失败的原因没解决前，别被「保存成功」之类的 setNet('') 顺手抹掉横幅。
   const next = text || submitFailMsg || '';
+  if (next === lastNetText) return;
+  lastNetText = next;
   // 只改文本节点：直接写 bar.textContent 会把常驻的「重新登录/重试交卷」按钮一起抹掉，
   // 学生就失去了恢复入口（网络抖动一次就触发）。
   $('netText').textContent = next;
@@ -84,11 +97,10 @@ function needRelogin() {
   // 会话已失效时「重试交卷」没有意义：清掉失败记忆，避免横幅文案被它串台。
   submitFailMsg = '';
   showSubmitRetry(false);
-  $('net').classList.add('show');
-  document.body.classList.add('has-net');
-  $('netText').textContent = lost
+  const text = lost
     ? `登录已失效（教师机重启或会话过期）：已保存的答案不会丢；有 ${lost} 题还没同步，需要重新作答。`
     : '登录已失效（教师机重启或会话过期）：已保存的答案不会丢，请重新登录。';
+  setNet(text);
   $('reloginBtn').classList.remove('hidden');
 }
 
@@ -294,9 +306,12 @@ function render() {
         // 必须先入 DOM 再初始化 CodeMirror：`CodeMirror.fromTextArea` 内部要用
         // `textarea.parentNode.insertBefore`，textarea 还没挂载时会抛 TypeError，
         // 导致整页渲染中断（v1.4.11–v1.5.1 的代码题空白就是这么来的）。
-        const ta = renderText(item);
-        q.appendChild(ta);
-        if (item.qtype === 'code') initCodeEditor(ta, item);
+        const widget = renderText(item);
+        q.appendChild(widget);
+        if (item.qtype === 'code') {
+          const ta = widget.querySelector('textarea');
+          if (ta) initCodeEditor(ta, item);
+        }
       }
       box.appendChild(q);
     }
@@ -356,17 +371,167 @@ function pickedSet(item, opts) {
   return set;
 }
 
+/// 填空/改错：**结构化输入**（与桌面端一致：填空每空一格、改错每处「行号 + 改为」）。
+///
+/// 为什么不再用一个自由文本框：格式只写在 placeholder 里，学生一输入就看不到；服务端
+/// 按「行号 + 代码」解析，格式写错会被静默判 0 分（v1.13.3 检视 P1-3 / UX P1-2）。
+/// 结构化之后格式错误在界面上不可达；旧题库没有 `blank_count` 时退回 textarea，
+/// 但格式说明改成**常驻**小字，并在提交前做格式校验。
+function blankMarker(index) {
+  const marks = '①②③④⑤⑥⑦⑧⑨⑩⑪⑫⑬⑭⑮⑯⑰⑱⑲⑳';
+  return index < marks.length ? marks[index] : `(${index + 1})`;
+}
+
+function splitLines(text) { return String(text == null ? '' : text).split('\n'); }
+/// 填空回显 → 每空一个字符串（服务端 `answer_text` 就是按行拼的）。
+function decodeFillParts(text) { return splitLines(text); }
+function encodeFillParts(parts) { return parts.join('\n'); }
+/// 改错回显（「3 return x*x;」每行一条）→ { line, answer }。
+function decodeFixRows(text) {
+  return String(text == null ? '' : text)
+    .split('\n')
+    .filter((line) => line.trim() !== '')
+    .map((line) => {
+      const byColon = line.match(/^\s*(\d+)\s*[：:]\s*(.*)$/);
+      const bySpace = line.match(/^\s*(\d+)\s+(.*)$/);
+      const m = byColon || bySpace;
+      return m ? { line: m[1], answer: m[2] } : { line: '', answer: line.trim() };
+    });
+}
+function encodeFixRows(rows) {
+  return rows
+    .map((row) => String(row.answer == null ? '' : row.answer))
+    .map((answer, index) => {
+      const line = String(rows[index].line == null ? '' : rows[index].line).trim();
+      // 行号为空时只存答案：服务端会明确拒绝并给出格式说明（不是静默 0 分）。
+      return line ? `${line} ${answer}` : answer;
+    })
+    .join('\n');
+}
+
 function renderText(item) {
-  const ta = document.createElement('textarea');
-  ta.dataset.qid = item.id;
-  ta.value = answers[item.id] || '';
-  ta.disabled = !editable;
-  if (item.qtype === 'code') ta.className = 'code';
-  ta.placeholder = item.qtype === 'fill' ? '每个空一行，按 ①②③ 顺序填写；自动保存'
-    : item.qtype === 'fix' ? '每行一条：行号 改正后的代码（例如 3 return x*x;）；自动保存'
-    : '在此作答（自动保存）';
-  ta.addEventListener('input', () => setAnswer(item.id, ta.value));
-  return ta;
+  const body = item.body || {};
+  const count = Number(body.blank_count || 0);
+  const box = document.createElement('div');
+  box.className = 'answer-box';
+  const hint = document.createElement('div');
+  hint.className = 'fmt-hint muted';
+  const inputs = [];
+  const sync = () => {
+    if (!editable) return;
+    if (item.qtype === 'fill') {
+      setAnswer(item.id, encodeFillParts(inputs.map((input) => input.value)));
+    } else {
+      setAnswer(item.id, encodeFixRows(inputs.map((pair) => ({ line: pair[0].value, answer: pair[1].value }))));
+    }
+  };
+  const addInput = (row, extraClass, placeholder) => {
+    const input = document.createElement('input');
+    input.type = 'text';
+    input.className = 'answer-input' + (extraClass ? ' ' + extraClass : '');
+    input.placeholder = placeholder || '';
+    input.autocomplete = 'off';
+    input.spellcheck = false;
+    input.disabled = !editable;
+    input.addEventListener('input', sync);
+    row.appendChild(input);
+    return input;
+  };
+  if (item.qtype === 'fill' && count > 0) {
+    hint.textContent = '每空一格，按 ①②③ 顺序填写（自动保存）';
+    const parts = decodeFillParts(answers[item.id] || '');
+    for (let k = 0; k < count; k += 1) {
+      const row = document.createElement('div');
+      row.className = 'structured-row';
+      const label = document.createElement('span');
+      label.className = 'blank-marker';
+      label.textContent = blankMarker(k);
+      row.appendChild(label);
+      inputs.push(addInput(row, 'fill-input', '作答'));
+      const input = inputs[inputs.length - 1];
+      input.value = parts[k] == null ? '' : parts[k];
+      box.appendChild(row);
+    }
+  } else if (item.qtype === 'fix' && count > 0) {
+    hint.textContent = '每处填「行号」与「改正后的代码」；行号按代码左侧从 1 数，空行也算（自动保存）';
+    const rows = decodeFixRows(answers[item.id] || '');
+    for (let k = 0; k < count; k += 1) {
+      const row = document.createElement('div');
+      row.className = 'structured-row';
+      const label = document.createElement('span');
+      label.className = 'fix-marker';
+      label.textContent = `第 ${k + 1} 处：`;
+      row.appendChild(label);
+      const lineInput = addInput(row, 'fix-line', '行号');
+      const answerInput = addInput(row, 'fix-answer', '改为');
+      const current = rows[k] || { line: '', answer: '' };
+      lineInput.value = current.line;
+      answerInput.value = current.answer;
+      inputs.push([lineInput, answerInput]);
+      box.appendChild(row);
+    }
+  } else {
+    // 旧题库（没有 blank_count）或问答/代码题：普通文本框 + **常驻**格式说明。
+    const ta = document.createElement('textarea');
+    ta.dataset.qid = item.id;
+    ta.value = answers[item.id] || '';
+    ta.disabled = !editable;
+    if (item.qtype === 'code') ta.className = 'code';
+    ta.placeholder = item.qtype === 'code' ? '在此编写代码（自动保存）' : '在此作答（自动保存）';
+    ta.addEventListener('input', () => setAnswer(item.id, ta.value));
+    if (item.qtype === 'fill') {
+      hint.textContent = '每个空一行，按 ①②③ 顺序填写（自动保存）';
+    } else if (item.qtype === 'fix') {
+      hint.textContent = '每行一条：行号 改正后的代码，例如「3 return x*x;」（自动保存）';
+    }
+    box.appendChild(ta);
+  }
+  if (hint.textContent) box.appendChild(hint);
+  return box;
+}
+
+/// 提交前的格式自检（纯函数式，返回「第 N 题…」的人类可读问题列表）。
+///
+/// 结构化输入下基本不会命中；它兜的是旧题库 textarea、以及「网页被手工改 DOM /
+/// 直接调 API」这类情况。命中时在交卷确认里逐条列出来，**不静默**。
+function answerFormatProblems() {
+  const problems = [];
+  if (!paper || !paper.sections) return problems;
+  let number = 0;
+  for (const section of paper.sections) {
+    for (const item of section.items) {
+      number += 1;
+      const body = item.body || {};
+      const count = Number(body.blank_count || 0);
+      if (count <= 0) continue;
+      const raw = answers[item.id] || '';
+      const rows = splitLines(raw).filter((line) => line.trim() !== '');
+      if (item.qtype === 'fill' && rows.length > count) {
+        problems.push(`第 ${number} 题（填空）写了 ${rows.length} 行，本题只有 ${count} 个空`);
+      }
+      if (item.qtype !== 'fix') continue;
+      const codeLen = Array.isArray(body.code) ? body.code.length : 0;
+      const seen = new Set();
+      for (const row of rows) {
+        const m = row.match(/^\s*(\d+)\s*[：:\s]\s*(.*)$/);
+        if (!m) {
+          if (!(count === 1 && codeLen <= 1)) problems.push(`第 ${number} 题（改错）有一行没写行号`);
+          continue;
+        }
+        const no = Number(m[1]);
+        if (codeLen > 0 && (no < 1 || no > codeLen)) {
+          problems.push(`第 ${number} 题（改错）行号 ${no} 超出 1–${codeLen}`);
+        }
+        if (seen.has(no)) problems.push(`第 ${number} 题（改错）第 ${no} 行写了两次`);
+        seen.add(no);
+        if (!m[2].trim()) problems.push(`第 ${number} 题（改错）有一行缺少改正后的代码`);
+      }
+      if (rows.length > count) {
+        problems.push(`第 ${number} 题（改错）写了 ${rows.length} 处，本题只有 ${count} 处`);
+      }
+    }
+  }
+  return problems;
 }
 
 /// 在 textarea **已经挂到 DOM 之后**初始化 CodeMirror。
@@ -422,7 +587,7 @@ async function doSaveDirty() {
   try {
     for (const qid of items) await api('/api/answer', { method: 'PUT', body: JSON.stringify({ qid, value: answers[qid] || '' }) });
     retryDelay = 2000;
-    $('saveState').textContent = '已保存 ' + new Date().toLocaleTimeString();
+    $('saveState').textContent = '已保存 ' + fmtClock(new Date());
     setNet('');
     return true;
   } catch (e) {
@@ -442,7 +607,12 @@ async function doSaveDirty() {
     // 4xx（除 401/409）是确定性错误（413 单题超限、400 格式、403 无权限）：
     // 重试永远不会成功，只会刷屏并让学生以为「在重试、马上就好」。
     if (e.status && e.status >= 400 && e.status < 500) {
-      setNet(`这一题保存不了（${e.message}）：请报告监考，或把答案改短后重试。`);
+      const advice = e.status === 413
+        ? '请把答案改短后重试。'
+        : e.status === 400
+          ? '请按题内格式说明改好后重试。'
+          : '请报告监考。';
+      setNet(`这一题保存不了（${e.message}）：${advice}`);
       return false;
     }
     // 服务端挂了与断网对学生的观感一样：必须显式告诉他「答案还在，正在重试」。
@@ -461,6 +631,11 @@ function retrySaveSoon() {
 // ---------------------------------------------------------------- 时钟（本地倒计时，轮询只校偏移）
 let pollTimer = null;
 let tickTimer = null;
+/// 轮询/切前台监听是否已注册：`showDone()` 会清掉 `pollTimer`，交卷成功后
+/// `apply(await /api/paper)` 会再进 `updateClock()`——旧实现只看 `!pollTimer`，
+/// 于是每进一次就多注册一个 `visibilitychange` 监听，切回标签页时并发多次 `/api/time`
+///（v1.13.3 检视 P3-8）。监听器整个页面生命周期只需要一份。
+let pollListenersBound = false;
 // 到点自动交卷的退避：原来每秒重试一次，断网时会把日志/网络刷爆。
 let autoSubmitDelay = 2000;
 let autoSubmitAt = 0;
@@ -481,7 +656,10 @@ function reviewExpired(isSubmitted, nowUnix, endUnixValue) {
 function updateClock() {
   const tick = () => {
     const remaining = endUnix ? endUnix - serverNow() : 0;
-    $('clock').textContent = endUnix ? '剩余 ' + fmt(remaining) : '';
+    // 到点瞬间不再显示「剩余 已结束」：直接说明「正在交卷」（v1.13.3 检视 UX P3-4）。
+    $('clock').textContent = endUnix
+      ? (remaining <= 0 ? '已到结束时间，正在交卷…' : '剩余 ' + fmt(remaining))
+      : '';
     // 已交卷但允许回看（review=free）：到点必须收起卷面，不能停在只读回看页上继续看题。
     // 服务端结束后会吊销会话，留在回看页既不符合「考后不再看题」，15 s 轮询还会反复
     // 提示「登录已失效」。终态复用 showDone 的到点分支（标题「考试已结束」）。
@@ -502,9 +680,13 @@ function updateClock() {
   if (!pollTimer) {
     pollTimer = setInterval(pollServer, 15000);
     // 切回标签页时立即查一次：监考刚收卷时不要让学生再多等一个 15 s 周期。
-    document.addEventListener('visibilitychange', () => {
-      if (!document.hidden && !submitted) pollServer();
-    });
+    // 监听器只注册一次（见 `pollListenersBound`）。
+    if (!pollListenersBound) {
+      pollListenersBound = true;
+      document.addEventListener('visibilitychange', () => {
+        if (!document.hidden && !submitted) pollServer();
+      });
+    }
   }
 }
 
@@ -548,7 +730,7 @@ async function pollServer() {
 
 function lockAll() {
   editable = false;
-  document.querySelectorAll('textarea').forEach(t => t.disabled = true);
+  document.querySelectorAll('textarea, input.answer-input').forEach(t => t.disabled = true);
   document.querySelectorAll('.choice input').forEach(i => i.disabled = true);
   $('submitBtn').disabled = true;
   editors.forEach(cm => cm.setOption('readOnly', true));
@@ -561,14 +743,12 @@ let submitting = false;
 // 学生却已经看到「已交卷」；也不能当成交卷失败：什么都没坏，只是要等一下。
 // 所以单独一条退避重试路径，成功前不置 submitted、不切页、不弹「交卷失败」。
 let resubmitTimer = null;   // 待触发的重试（同一时刻只允许一个）
-let resubmitAt = 0;         // 下一次允许重试的时刻：挡住退避期内的重复点击与每秒轮询
 let resubmitDelay = 2000;   // 2 s → 20 s 指数退避
 let resubmitAuto = false;   // 记住这次是「到点自动」还是「手动」：重试时别弹 confirm
 async function submit(auto = false, skipConfirm = false) {
   if (submitted || submitting) return;
   // 退避期内：学生再点、或 updateClock 每秒调一次，都直接返回（避免并发提交）。
-  // `resubmitTimer` 是唯一真相：存在就代表「已排好一次重试」，不再接受新的交卷请求；
-  // 用时间戳比较会出现「定时器已到点但回调还没跑」与「回调里再次 503」互相踩的情况。
+  // `resubmitTimer` 是唯一真相：存在就代表「已排好一次重试」，不再接受新的交卷请求。
   if (resubmitTimer) return;
   // `skipConfirm` 只给 503 退避后的重试用：学生已经在第一次点交卷时确认过了，
   // 每 2–20 秒再弹一次「确定交卷吗」会让人以为页面出问题。
@@ -582,11 +762,25 @@ async function submit(auto = false, skipConfirm = false) {
     // 封存已保存的部分，学生如果坚持要交（比如断网且时间快到了），要给他一条路，
     // 但必须明确告知「这几题不会进卡」。
     const saved = await saveDirty();
+    // 保存时吃到 409 说明服务端已经到点/被监考收卷：`doSaveDirty` 已经切了终态页，
+    // 这里必须提前返回——旧实现会继续 POST /api/submit 成功，再用「已交卷」标题
+    // 覆盖掉「考试已结束」（v1.13.3 检视 W-P2-1）。
+    if (submitted) return;
     if (!saved && !submitted) {
       if (auto) return; // 到点自动交卷：断网横幅已在提示，等退避后再试
       const pending = dirty.size;
       const go = confirm(`还有 ${pending} 题没有保存成功，交卷后这些答案不会进答题卡。仍要交卷吗？`);
       if (!go) return;
+    }
+    // 提交前格式自检：命中时不静默，逐条列出来让学确认（只影响旧题库 textarea /
+    // 手工改 DOM 的情况；结构化输入下基本不可能命中）。
+    if (!auto) {
+      const problems = answerFormatProblems();
+      if (problems.length) {
+        const shown = problems.slice(0, 6).join('\n');
+        const more = problems.length > 6 ? `\n…等 ${problems.length} 处` : '';
+        if (!confirm(`以下作答格式可能被判 0 分：\n${shown}${more}\n仍要交卷吗？`)) return;
+      }
     }
     await api('/api/submit', { method: 'POST', body: '{}' });
     // 交卷 API 一旦返回成功，状态就钉死：后面任何复查失败都不代表「交卷失败」。
@@ -596,12 +790,14 @@ async function submit(auto = false, skipConfirm = false) {
     // 成功即解除「交卷失败」常驻态，否则「已交卷」页上还挂着重试提示。
     submitFailMsg = '';
     showSubmitRetry(false);
-    toast('已交卷');
-    showDone(me, 'submit');
+    // 到点自动交卷必须显示「考试已结束」，与主动交卷的「已交卷」区分（W-P2-1）。
+    toast(auto ? '已到结束时间，答题卡已封存' : '已交卷');
+    showDone(me, auto ? 'time' : 'submit');
     // 503 退避期间挂着的「正在封存…」横幅必须收掉：否则「已交卷」页上还写着
     // 「请不要关闭页面，稍后会自动重试」，学生会以为没交上。
     setNet('');
-    // 尽力而为：允许回看时用服务端卷面替换「已交卷」页（默认策略下这里会 401，属正常）。
+    // 尽力而为：允许回看时用服务端卷面替换「已交卷」页（默认策略下会话已失效，
+    // 这里会 401，属正常）。
     try {
       apply(await api('/api/paper'));
     } catch (e) {
@@ -633,15 +829,15 @@ async function submit(auto = false, skipConfirm = false) {
 function scheduleResubmit(auto) {
   resubmitAuto = auto;
   // 横幅一直显示到成功为止：学生这时最需要知道「还没交上，但别关页面」。
-  setNet('答题卡正在封存：请不要关闭页面，网络恢复后会自动重试交卷。');
+  // 503 来自服务端「封存进行中」，与网络无关——旧文案说「网络恢复后会自动重试」
+  // 因果错误，会让学生以为是自己网络问题（v1.13.3 检视 UX P3-5）。
+  setNet('答题卡正在封存：请不要关闭页面，稍候自动重试交卷。');
   if (resubmitTimer) return; // 已经排好一次，别叠加
   const wait = resubmitDelay; // 用**本次**的退避值当等待时长，再翻倍给下一次
   resubmitDelay = Math.min(resubmitDelay * 2, 20000);
-  resubmitAt = Date.now() + wait;
   toast('正在封存答题卡，请稍候…');
   resubmitTimer = setTimeout(() => {
     resubmitTimer = null;
-    resubmitAt = 0;
     if (submitted) return;
     submit(resubmitAuto, true); // 已确认过，重试不再弹确认框
   }, wait);
@@ -650,7 +846,6 @@ function scheduleResubmit(auto) {
 /// 成功（或用户已进入别的终态）时清掉退避状态，避免留下一个迟到的重试。
 function clearResubmit() {
   if (resubmitTimer) { clearTimeout(resubmitTimer); resubmitTimer = null; }
-  resubmitAt = 0;
   resubmitDelay = 2000;
 }
 
@@ -673,11 +868,13 @@ function watermarkText(studentId, sessionId, date) {
   return `学号 ${studentId} · 场次 #${sessionId} · ${t}`;
 }
 
-/// 水印密度分级：学号越长文本越宽，需要更大的空隙（CSS 里 .wm-long 放大 gap）。
-/// 纯函数便于单测；阈值 26 覆盖「学号 + 场次 + 时间」约 26~30 字符的常见长度。
-function watermarkDensityClass(text) {
-  const n = String(text || '').length;
-  return n > 26 ? 'wm-long' : '';
+/// 水印密度分级：**按学号位数**分档（>8 位才放大空隙）。
+///
+/// 旧实现按整段文本长度 >26 分档，而「学号 2021001 · 场次 #1 · 23:10:55」就有 29 个
+/// 字符——所有真实学号都会命中 `wm-long`，基础密度档等于不存在（v1.13.3 检视 P3-2）。
+/// 纯函数便于单测；阈值 8 覆盖常见 5–8 位学号，9 位以上才需要更大空隙。
+function watermarkDensityClass(studentId) {
+  return String(studentId == null ? '' : studentId).length > 8 ? 'wm-long' : '';
 }
 
 function setupWatermark(studentId, sessionId) {
@@ -696,7 +893,7 @@ function setupWatermark(studentId, sessionId) {
   }
   const paint = () => {
     const text = watermarkText(studentId, sessionId || 0, new Date());
-    box.classList.toggle('wm-long', watermarkDensityClass(text) === 'wm-long');
+    box.classList.toggle('wm-long', watermarkDensityClass(studentId) === 'wm-long');
     for (const span of wmSpans) span.textContent = text;
     const printWm = $('printWm');
     if (printWm) printWm.textContent = text;
@@ -710,6 +907,28 @@ function setupWatermark(studentId, sessionId) {
 function isAnswerField(el) {
   if (!el || !el.closest) return false;
   return !!el.closest('input, textarea, .CodeMirror');
+}
+
+/// 是否落在「题目内容区」（`#questions`）。
+///
+/// v1.13.4 起防复制**只作用于题目区**（v1.13.3 检视 P3-1 / UX P2-5）：登录页地址、
+/// 错误横幅、终态页、顶栏元数据都是排障/核对必须能复制的，旧实现把整页都拦了，
+/// 提示语却写「禁止复制题目」——用户想复制 A 却被以 B 的理由拒绝。
+function inQuestionArea(el) {
+  if (!el || !el.closest) return false;
+  return !!el.closest('#questions');
+}
+
+function selectionInQuestionArea() {
+  try {
+    const sel = window.getSelection();
+    if (!sel || sel.rangeCount === 0) return false;
+    const node = sel.anchorNode;
+    if (!node) return false;
+    return inQuestionArea(node.nodeType === 1 ? node : node.parentElement);
+  } catch (_) {
+    return false;
+  }
 }
 
 function selectionInAnswerField() {
@@ -726,28 +945,32 @@ function selectionInAnswerField() {
 
 function blockTextCopy(ev) {
   if (isAnswerField(ev.target) || selectionInAnswerField()) return;
+  if (!inQuestionArea(ev.target) && !selectionInQuestionArea()) return;
   ev.preventDefault();
-  toast('考试期间禁止复制题目');
+  toast('题目内容不可复制');
 }
 
 document.addEventListener('copy', blockTextCopy);
 document.addEventListener('cut', blockTextCopy);
-// 右键菜单是复制题目的另一条常见路径；作答框里保留（学生需要粘贴）。
+// 右键菜单是复制题目的另一条常见路径；只在题目区拦，且作答框/登录页/终态页保留。
 document.addEventListener('contextmenu', (ev) => {
   if (isAnswerField(ev.target)) return;
+  if (!inQuestionArea(ev.target) && !selectionInQuestionArea()) return;
   ev.preventDefault();
 });
 
 // Ctrl+P / Ctrl+S：浏览器快捷键无法被"禁止"，但可以在按下时给出明确提示，并让打印页无内容。
+// 只在**作答中**（卷面已加载）拦：登录页/终态页按 Ctrl+S 或打印空白页不该被干扰。
 document.addEventListener('keydown', (ev) => {
   const key = String(ev.key || '').toLowerCase();
+  if (!paper || submitted) return;
   if ((ev.ctrlKey || ev.metaKey) && (key === 'p' || key === 's')) {
     ev.preventDefault();
     ev.stopPropagation();
     toast('考试期间不支持打印或保存页面');
   }
 });
-window.addEventListener('beforeprint', () => toast('本页为在线答卷，不支持打印'));
+window.addEventListener('beforeprint', () => { if (paper && !submitted) toast('本页为在线答卷，不支持打印'); });
 
 // ---------------------------------------------------------------- 切屏上报
 // 只统计「离开页面」，不记录任何题目/答案内容；桌面端离线运行没有服务器可上报，
@@ -810,14 +1033,9 @@ $('loginForm').addEventListener('submit', (ev) => { ev.preventDefault(); login()
 $('loginAddr').textContent = '本页地址：' + location.origin +
   '。若同学都能打开、只有你打不开，请把这行地址和浏览器错误码（ERR_…）告诉监考。';
 
-// 服务端按 http/https 注入提示：明文那条原文是第三人称、语气像在质疑考试是否正规。
-// 只改明文这一种（含「明文 HTTP」），https 的自签引导保持原样；提示已随登录卡片在登录后隐藏。
-(function softenPlaintextHint() {
-  const hint = document.querySelector('#login .note');
-  if (!hint) return;
-  if (!/明文\s*HTTP/.test(hint.textContent || '')) return;
-  hint.textContent = '本页未加密（HTTP）。如老师要求用 https 地址，请改用老师给的 https 地址打开；否则可以继续作答。';
-})();
+// 服务端按 http/https 注入提示。明文告警的措辞**由服务端唯一决定**：v1.13.3 检视
+// P3-7 发现前端曾把「仅限排障；请先和监考确认」改写成更弱的「本页未加密…可以继续
+// 作答」，导致服务端测试断言的文案用户根本看不到。现在前端不再改写它。
 
 $('submitRetryBtn').addEventListener('click', () => { showSubmitRetry(false); submit(false, true); });
 // 关页/切后台时把还没发出去的作答冲掉（keepalive 能在页面卸载后继续发）。

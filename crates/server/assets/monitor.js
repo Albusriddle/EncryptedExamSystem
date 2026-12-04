@@ -86,14 +86,32 @@
     return p(d.getHours()) + ':' + p(d.getMinutes()) + ':' + p(d.getSeconds());
   }
 
+  // 终止原因的展示：服务端契约是**对象** `{reason, at}`（`monitor::BlockedEntry`），
+  // 旧实现直接拼字符串 → 页面显示「终止原因：[object Object]」（v1.13.3 检视 W-P2-2）。
+  // 这里兼容「字符串」旧形状，两态都能给出人话。纯函数便于单测。
+  function blockedReasonText(value) {
+    if (!value) return '';
+    if (typeof value === 'string') return value;
+    const reason = typeof value.reason === 'string' ? value.reason : '';
+    return reason;
+  }
+
+  function blockedReasonAt(value) {
+    if (!value || typeof value === 'string') return 0;
+    return typeof value.at === 'number' ? value.at : 0;
+  }
+
   // 状态徽章的 hover 说明。
   // 原来「终止原因」先写进 title、紧接着又被「交卷时间」覆盖 → 被终止的学生永远看不到原因；
   // 现在拼成多行，且**终止原因优先**（监考最想知道的就是「为什么这个人被终止了」）。
   function badgeTitle(st) {
     const lines = [];
-    if (st.blocked_reason) {
-      const when = st.submitted_at ? '（' + fmtClock(st.submitted_at) + '）' : '';
-      lines.push('终止原因：' + st.blocked_reason + when);
+    const reason = blockedReasonText(st.blocked_reason);
+    if (reason) {
+      const at = blockedReasonAt(st.blocked_reason);
+      // 终止时间优先用 blocked_reason.at；旧服务端没有 at 时退回 submitted_at。
+      const when = at ? '（' + fmtClock(at) + '）' : (st.submitted_at ? '（' + fmtClock(st.submitted_at) + '）' : '');
+      lines.push('终止原因：' + reason + when);
     }
     if (st.submitted_at) lines.push('已交卷：' + fmtClock(st.submitted_at));
     return lines.join('\n');
@@ -175,10 +193,19 @@
 
   const WRITE_BLOCKED_HINT = '服务端已禁用写操作（明文或 tls-only 模式）';
 
+  // 是否「被终止」的行。服务端 v1.13.4 起无会话的封禁行也输出 `state=blocked`；
+  // 这里额外兼容旧服务端（`state=not_logged_in` 但带 blocked_reason），保证「解除」
+  // 按钮在两种形状下都可达（v1.13.3 检视 W-P2-2 的兼容面）。
+  function isBlockedRow(st) {
+    if (!st) return false;
+    if (st.state === 'blocked') return true;
+    return st.state === 'not_logged_in' && blockedReasonText(st.blocked_reason) !== '';
+  }
+
   // 单行三个按钮的可用性（纯函数，便于单测；DOM 只负责把它翻译成 attr/disabled）。
   function opsAvailability(st, allowed, busyNow) {
     const writeBlocked = !allowed;
-    if (st.state === 'blocked') {
+    if (isBlockedRow(st)) {
       return { unblock: !writeBlocked && !busyNow, writeBlocked };
     }
     if (st.state === 'not_logged_in') {
@@ -291,8 +318,21 @@
   // ---------------------------------------------------------------- 确认对话框
   // 用 `<dialog>` 而不是 window.confirm：确认框里要显示「已答 5/8 题」、批量收卷要
   // 求输入确认词，原生弹窗做不到。
+  //
+  // 老浏览器（Firefox <98 / Safari <15.4 / 内嵌旧 WebView）没有 `showModal`：
+  // 旧实现会让 Promise 内部抛 TypeError、点击后无任何反应（v1.13.3 检视 P3-10）。
+  // 有特性检测时降级到原生 confirm/prompt，至少操作可完成。
   function confirmAction(opts) {
     const dlg = $('confirmDlg');
+    if (typeof dlg.showModal !== 'function') {
+      if (opts.buildExtra) {
+        // 批量收卷依赖确认词：prompt 里再问一次，输入「收卷」才继续。
+        return Promise.resolve(
+          window.prompt(opts.title + '\n' + opts.body + '\n\n请输入「' + CONFIRM_WORD + '」二字确认') === CONFIRM_WORD,
+        );
+      }
+      return Promise.resolve(window.confirm(opts.title + '\n' + opts.body));
+    }
     // 已经开着就别再 `showModal()`：规范规定对 open 的 dialog 再调会抛 InvalidStateError，
     // 表现是「快速点两行的按钮，第二次没反应」。
     if (dlg.open) return Promise.resolve(false);
@@ -315,11 +355,19 @@
       dlg.returnValue = 'cancel';
       dlg.addEventListener('close', onClose);
       dlg.showModal();
+      // 有确认词输入框时把焦点放进去：老师可以直接打字，不用先摸鼠标。
+      const word = $('confirmWord');
+      if (word) word.focus();
     });
   }
 
   // 批量收卷的确认词：必须**恰好**输入「收卷」，「确认」按钮才可用。
   // 这是防止「手滑点一下就把全班封了」的最后一道闸（服务端也会再校验一次）。
+  //
+  // 回车语义（v1.13.3 检视 W-P2-4）：旧 DOM 里「取消」排在「确定」前且都是 submit，
+  // 输入确认词后按 Enter 会隐式提交「取消」——老师以为点了没反应。现在 `confirmCancel`
+  // 是 `type=button`（见 monitor.html），表单里只剩 `confirmOk` 一个 submit 按钮，
+  // Enter = 确认；确认词不匹配时下面这个 keydown 仍会阻止提交。
   function buildBatchExtra(extra, ok) {
     const hint = document.createElement('p');
     hint.className = 'hint';
@@ -344,11 +392,33 @@
     extra.appendChild(input);
   }
 
+  /// 终止原因输入：固定「监考终止」时事后分不清违纪/换人/其他（v1.13.3 检视 P3-14）。
+  function buildBlockExtra(extra) {
+    const hint = document.createElement('p');
+    hint.className = 'hint';
+    hint.textContent = '终止原因（会记录在监考页与 events.jsonl，便于事后区分违纪/换人）';
+    const input = document.createElement('input');
+    input.type = 'text';
+    input.id = 'blockReason';
+    input.maxlength = 40;
+    input.value = '监考终止';
+    input.autocomplete = 'off';
+    input.setAttribute('aria-label', '终止原因');
+    extra.appendChild(hint);
+    extra.appendChild(input);
+  }
+
   // ---------------------------------------------------------------- 渲染
+  // 上一次写进 sr-only 计数摘要的文本：只在数字真的变化时更新。
+  // 旧实现给整个 `#counts` 加 `aria-live`，每 15 s 全量重建 → 读屏反复播报全部七项
+  //（v1.13.3 检视 P3-6）。
+  let lastCountsSummary = '';
+
   function renderCounts(counts, rosterKnown) {
     const box = $('counts');
     while (box.firstChild) box.removeChild(box.firstChild);
-    for (const [label, num, cls] of countItems(counts, rosterKnown)) {
+    const items = countItems(counts, rosterKnown);
+    for (const [label, num, cls] of items) {
       const cell = document.createElement('div');
       cell.className = 'cell' + (cls ? ' ' + cls : '');
       const n = document.createElement('div');
@@ -360,6 +430,14 @@
       cell.appendChild(n);
       cell.appendChild(l);
       box.appendChild(cell);
+    }
+    const summary = items
+      .map(([label, num]) => label + ' ' + (num === undefined || num === null ? 0 : num))
+      .join('；');
+    if (summary !== lastCountsSummary) {
+      lastCountsSummary = summary;
+      const live = $('countsLive');
+      if (live) live.textContent = '监考进度更新：' + summary;
     }
   }
 
@@ -386,7 +464,8 @@
     while (cell.firstChild) cell.removeChild(cell.firstChild);
     const avail = opsAvailability(st, allowed, busy);
 
-    if (st.state === 'blocked') {
+    const blockedRow = isBlockedRow(st);
+    if (blockedRow) {
       cell.appendChild(
         opButton(
           '解除',
@@ -477,14 +556,23 @@
     row.badge.className = 'state state-' + st.state;
     row.badge.textContent = stateText(st.state);
     row.badge.title = badgeTitle(st);
-    const notLogged = st.state === 'not_logged_in';
-    row.answered.textContent = notLogged ? '—' : st.answered + '/' + st.total;
-    row.seen.textContent = notLogged ? '—' : fmtAgo(st.last_seen);
-    row.login.textContent = notLogged ? '—' : fmtClock(st.logged_in_at);
+    // 「没有活动会话」的行（未登录 / 已被终止且会话已删除）不展示作答与时间数字。
+    const noSession = st.state === 'not_logged_in' || (isBlockedRow(st) && !st.session);
+    row.answered.textContent = noSession ? '—' : st.answered + '/' + st.total;
+    row.seen.textContent = noSession ? '—' : fmtAgo(st.last_seen);
+    row.login.textContent = noSession ? '—' : fmtClock(st.logged_in_at);
     row.sw.textContent = switchesText(st);
     // 操作列只在「会影响按钮可用性」的东西变化时重建：否则每 15 s 重建一批按钮，
-    // 会把正在按 Tab 切换焦点的老师打断。
-    const opsKey = st.state + '|' + (allowed ? 1 : 0) + '|' + (busy ? 1 : 0);
+    // 会把正在按 Tab 切换焦点的老师打断。blocked_reason 参与 key：旧服务端形状下
+    // 同一行可能从「未登录」变成「带封禁原因」，按钮要从两个禁用换成「解除」。
+    const opsKey =
+      st.state +
+      '|' +
+      (allowed ? 1 : 0) +
+      '|' +
+      (busy ? 1 : 0) +
+      '|' +
+      (blockedReasonText(st.blocked_reason) ? 1 : 0);
     if (row.opsKey !== opsKey) {
       rebuildOps(row.opsCell, st, allowed);
       row.opsKey = opsKey;
@@ -579,7 +667,28 @@
     btn.disabled = state.disabled;
     btn.title = state.title;
 
-    $('plaintextWarn').classList.toggle('hidden', !stats.plaintext_warning);
+    // 明文告警按「写操作是否已被禁用」给不同文案：旧实现无论 tls-only 是否生效都写
+    // 「若必须禁用…用 tls-only」，已经禁用时这句是多余的（v1.13.3 检视 P3-11）。
+    const plaintext = Boolean(stats.plaintext_warning);
+    const warn = $('plaintextWarn');
+    warn.classList.toggle('hidden', !plaintext);
+    if (plaintext) {
+      warn.textContent = allowed
+        ? '⚠ 当前是明文 HTTP：收卷/终止请求可被同网段嗅探。建议改用 HTTPS；若必须禁用明文下的写操作，用 --monitor-write-mode tls-only。'
+        : '⚠ 当前是明文 HTTP，且服务端已禁用写操作（--monitor-write-mode tls-only）：收卷/终止/解除按钮不可用。改用 HTTPS 即可恢复。';
+    }
+    // 计数与表格一致性自检：无 roster 时被终止行曾经整行消失、只剩「已终止 1」
+    //（v1.13.3 检视补漏-4）。出现不一致时别让老师对着矛盾数据猜。
+    const blockedRows = (stats.students || []).filter((st) => isBlockedRow(st)).length;
+    if (Number(counts.blocked || 0) !== blockedRows) {
+      setActionMsg(
+        '⚠ 状态计数与表格不一致（计数 ' +
+          Number(counts.blocked || 0) +
+          ' / 表格 ' +
+          blockedRows +
+          '）：请点「立即刷新」；若仍不一致请重启服务端',
+      );
+    }
     updateClock();
   }
 
@@ -660,6 +769,26 @@
     }
   }
 
+  // 服务端刻意回传 `persisted` / `audit`：操作生效但没落盘/没留审计时必须让老师知道，
+  // 否则「重启后封禁消失、学生又能登录」「事后查不到是谁点的」都毫无提示
+  //（v1.13.3 检视 W-P2-3）。返回是否有告警。
+  function surfaceDurability(data, action) {
+    if (!data) return false;
+    const notes = [];
+    if (data.persisted === false) {
+      notes.push(action + '已生效，但状态未能写盘：重启服务后将失效，请检查答题卡目录权限/ACL');
+    }
+    if (data.audit === 'failed') {
+      notes.push(action + '已生效，但审计日志 events.jsonl 写盘失败：请检查答题卡目录权限');
+    }
+    if (notes.length) {
+      toast(notes[0], 'err');
+      setNet(notes.join('；'));
+      return true;
+    }
+    return false;
+  }
+
   async function collectOne(st) {
     if (busy) return;
     const ok = await confirmAction({
@@ -676,7 +805,7 @@
     setBusy(false);
     if (!data) return;
     toast(data.already ? '已封存，无需重复收卷' : '已收卷：' + (data.file || ''), 'ok');
-    setNet('');
+    if (!surfaceDurability(data, '收卷')) setNet('');
     await refresh(false);
   }
 
@@ -689,14 +818,17 @@
         '该生会被立即封存并禁止重新登录；可在表格里点「解除」恢复登录（封存不可撤销）。',
       okText: '终止作答',
       danger: true,
+      buildExtra: buildBlockExtra,
     });
     if (!ok) return;
+    const reasonInput = $('blockReason');
+    const reason = (reasonInput && reasonInput.value.trim()) || '监考终止';
     setBusy(true);
-    const data = await doWrite('/api/monitor/block', { student_id: st.id, reason: '监考终止' });
+    const data = await doWrite('/api/monitor/block', { student_id: st.id, reason });
     setBusy(false);
     if (!data) return;
     toast('已终止', 'ok');
-    setNet('');
+    if (!surfaceDurability(data, '终止')) setNet('');
     await refresh(false);
   }
 
@@ -715,8 +847,14 @@
     const data = await doWrite('/api/monitor/unblock', { student_id: st.id });
     setBusy(false);
     if (!data) return;
-    toast('已解除', 'ok');
-    setNet('');
+    if (data.removed === false) {
+      // 表格是旧快照（别人已解除 / 服务重启后封禁丢失）：不能装作成功
+      //（v1.13.3 检视补漏-3）。
+      toast('该生当前并未被封禁（可能已被解除）', 'err');
+    } else {
+      toast('已解除', 'ok');
+    }
+    if (!surfaceDurability(data, '解除')) setNet('');
     await refresh(false);
   }
 
@@ -780,6 +918,7 @@
     }
     setActionMsg(parts.join('；') || '没有需要收卷的学生。');
     toast(failed.length ? '批量收卷部分失败，见上方摘要' : '批量收卷完成', failed.length ? 'err' : 'ok');
+    if (!surfaceDurability(data, '批量收卷') && !failed.length) setNet('');
     await refresh(false);
   }
 
@@ -800,6 +939,17 @@
 
     $('refreshBtn').addEventListener('click', () => refresh(true));
     $('collectAllBtn').addEventListener('click', () => collectAll());
+    // 「取消」是 `type=button`（不是 submit）：显式关闭对话框并标记 cancel。
+    // 这样表单里唯一的 submit 按钮是「确定」，输入确认词后按 Enter = 确认，
+    // 不再是「隐式点第一个 submit=取消」（v1.13.3 检视 W-P2-4）。
+    const cancelBtn = $('confirmCancel');
+    if (cancelBtn) {
+      cancelBtn.addEventListener('click', () => {
+        const dlg = $('confirmDlg');
+        dlg.returnValue = 'cancel';
+        dlg.close();
+      });
+    }
     document.addEventListener('visibilitychange', () => {
       // 切回前台立刻刷一次：老师最需要的是「现在」而不是 15 秒前的数据。
       if (document.visibilityState === 'visible') refresh(false);
@@ -816,6 +966,9 @@
       fmtAgo,
       fmtClock,
       badgeTitle,
+      blockedReasonText,
+      blockedReasonAt,
+      isBlockedRow,
       pendingCount,
       batchBtnText,
       remainText,

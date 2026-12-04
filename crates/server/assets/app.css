@@ -4,7 +4,9 @@
   .wrap { max-width: 980px; margin: 0 auto; padding: 20px; }
   .card { background:#fff; border:1px solid #e2e4e8; border-radius:8px; padding:18px; margin:12px 0; }
   h1 { font-size: 20px; margin: 0 0 8px; }
-  .muted { color:#777; font-size: 13px; }
+  /* 灰字对比度：旧值 #777 在 #f6f7f9 底上约 4.18:1、白卡上约 4.48:1，13px 小字达不到
+     WCAG AA 的 4.5:1（v1.13.3 检视 P3-5）。统一加深到 #5f6670（白底约 6.3:1、页面底约 5.9:1）。 */
+  .muted { color:#5f6670; font-size: 13px; }
   .row { display:flex; gap:12px; flex-wrap:wrap; align-items:center; }
   input[type=text], input[type=password] { font-size:16px; padding:8px 10px; border:1px solid #c9ccd2; border-radius:6px; width: 220px; }
   button { font-size:15px; padding:8px 14px; border-radius:6px; border:1px solid #2f6fed; background:#2f6fed; color:#fff; cursor:pointer; }
@@ -13,20 +15,31 @@
   .q { border-top:1px solid #e2e4e8; padding:16px 0; }
   .q:first-child { border-top:0; }
   .qno { font-weight:600; margin-bottom:8px; }
-  .qid { margin-left:8px; color:#777; font-family: ui-monospace, "Cascadia Code", Consolas, monospace; font-size:12px; font-weight:400; }
+  .qid { margin-left:8px; color:#5f6670; font-family: ui-monospace, "Cascadia Code", Consolas, monospace; font-size:12px; font-weight:400; }
   pre.stem { white-space:pre-wrap; font-family:inherit; margin:0 0 10px; }
   .samples { margin: 6px 0 10px; }
-  .sample-title { font-size:12px; color:#777; margin:8px 0 4px; }
-  .sample-label { font-size:12px; color:#777; margin:4px 0 2px; }
+  .sample-title { font-size:12px; color:#5f6670; margin:8px 0 4px; }
+  .sample-label { font-size:12px; color:#5f6670; margin:4px 0 2px; }
   pre.sample-box { white-space:pre; overflow:auto; max-height:240px; font-family: ui-monospace, "Cascadia Code", Consolas, monospace; font-size:13px; background:#f2f3f5; border:1px solid #e2e4e8; border-radius:6px; padding:8px; margin:0 0 6px; }
   pre.sample-box.empty { color:#999; font-style:italic; }
   @media (prefers-color-scheme: dark) { pre.sample-box { background:#15161a; border-color:#2e3034; } }
   textarea { width:100%; box-sizing:border-box; min-height:120px; font-family: ui-monospace, "Cascadia Code", Consolas, monospace; font-size:14px; padding:10px; border:1px solid #c9ccd2; border-radius:6px; }
   textarea.code { min-height:220px; }
+  /* 填空/改错的结构化输入：每空一格 / 每处「行号 + 改为」两格。
+     与桌面端同一语义，格式错误在界面上不可达（v1.13.3 检视 P1-3）。 */
+  .answer-box { margin:6px 0 2px; }
+  .structured-row { display:flex; gap:8px; align-items:center; flex-wrap:wrap; margin:6px 0; }
+  .structured-row .blank-marker,
+  .structured-row .fix-marker { color:#5f6670; font-size:14px; min-width:2.2em; }
+  .structured-row .fix-marker { min-width:5.2em; }
+  input.answer-input { font-size:15px; padding:7px 9px; border:1px solid #c9ccd2; border-radius:6px; min-width:180px; }
+  input.answer-input.fix-line { min-width:72px; max-width:96px; }
+  /* 常驻格式说明：放在控件下方（不是 placeholder——一输入就消失，学生就看不到格式了）。 */
+  .fmt-hint { margin:6px 0 0; line-height:1.5; }
   /* 显式底色：`background:inherit` 在 .wrap 没有背景时等于透明，长卷滚动时题目会从顶栏下透出。 */
   .bar { position:sticky; top:0; z-index:2; background:#f6f7f9; padding:10px 0; display:flex; gap:12px; align-items:center; }
   .ok { color:#1f8a4c; } .warn { color:#b03030; }
-  button.plain { background:transparent; color:#777; border-color:transparent; font-size:13px; padding:6px 8px; }
+  button.plain { background:transparent; color:#5f6670; border-color:transparent; font-size:13px; padding:6px 8px; }
   button.plain:hover { color:#b03030; }
   /* 横幅里的按钮**不要复用 `.plain`**：.net 的底色是深红 #b03030，而 `.plain` 是灰字 #777
      （对比度约 1.9:1，几乎看不见），`:hover` 还会把字也变成 #b03030 —— 与底色同色，直接消失。
@@ -160,18 +173,18 @@
   .wm { color: #e6e6e6; opacity: .10; }
 }
 
-/* 题干与选项不可选中（防止随手 Ctrl+C 去搜答案）；作答框放行：
-   学生复制粘贴自己的答案/代码是正常需求，拦掉会破坏答题。 */
-#exam { -webkit-user-select: none; user-select: none; }
-#exam input,
-#exam textarea,
-#exam .CodeMirror { -webkit-user-select: text; user-select: text; }
+/* 题目内容区不可选中（防止随手 Ctrl+C 去搜答案）；作答框放行、登录页/错误横幅/终态页
+   也放行：学生要把地址/错误码发给监考（v1.13.3 检视 P3-1 / UX P2-5）。 */
+#questions { -webkit-user-select: none; user-select: none; }
+#questions input,
+#questions textarea,
+#questions .CodeMirror { -webkit-user-select: text; user-select: text; }
 
 /* 打印：正文整体隐藏，只留说明页（附带最后一次水印文本）。
    浏览器允许用户「另存为 PDF」，所以这里挡的是「直接打印出一份干净的卷子」，
    不是绝对禁止——文档里按威慑/追溯口径写。 */
 .print-only { display: none; }
-.print-wm { color: #777; font-size: 13px; }
+.print-wm { color: #5f6670; font-size: 13px; }
 @media print {
   body > *:not(.print-only) { display: none !important; }
   .print-only { display: block !important; padding: 48px; color: #111; }

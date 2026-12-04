@@ -9,13 +9,24 @@
 //
 // 退出码：0 = 全绿；1 = 有失败项。
 
-import { readFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import {
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
 import { createRequire } from 'node:module';
-import { dirname, join } from 'node:path';
+import { dirname, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const require = createRequire(import.meta.url);
+
+/// 语法门禁/变异自测的临时目录：写 `target/`（被 .gitignore 覆盖，AGENTS §3 要求）。
+const GATE_DIR = join(ROOT, 'target', 'frontend-gate');
 
 const monitorJsPath = join(ROOT, 'crates/server/assets/monitor.js');
 const monitor = require(monitorJsPath);
@@ -59,6 +70,109 @@ function has(text, needle, label) {
 function hasNot(text, needle, label) {
   if (text.includes(needle)) throw new Error((label || '') + ' 不应包含 ' + JSON.stringify(needle));
 }
+
+// ---------------------------------------------------------------- 门禁基础设施（v1.13.4）
+//
+// 背景：v1.13.3 时把 `let brokenSyntax = ;` 追加进 app.js，本脚本 46/46 仍然全绿，
+// 而浏览器里整页白屏（v1.13.3 检视 W-P2-5）。这里把「语法错误」与「冲突标记」
+// 两类零成本门禁固化进来。
+
+/// 对仓库内真实 JS 文件跑 `node --check`（失败会抛非零退出，由 check() 记红）。
+function nodeSyntaxCheck(relPath) {
+  execFileSync(process.execPath, ['--check', join(ROOT, relPath)], { stdio: 'pipe' });
+}
+
+/// 扫描未解决的 git 合并冲突标记。
+///
+/// 只认行首的 `<<<<<<< ` / `>>>>>>> `（**必须带空格**）：`=======` 与 Markdown 的
+/// setext 标题下划线同形，单独匹配会把正常文档判红。
+/// 扫描范围排除构建产物/依赖/虚拟环境；`docs/**` 与源码全在范围内（v1.13.3 的
+/// `docs/学生端交互规格.md` 带着冲突标记进了发布 ZIP，就是没有这条门禁）。
+const DEFAULT_SCAN_EXCLUDES = new Set([
+  '.git', 'target', 'node_modules', '.venv', '__pycache__', 'dist', 'build',
+  '.ruff_cache', '.pytest_cache', '.tmp-review', 'release', 'out', '.accept', '.dl',
+]);
+const SCAN_EXTENSIONS = new Set([
+  '.md', '.rs', '.js', '.mjs', '.cjs', '.py', '.sh', '.ps1', '.html', '.css',
+  '.json', '.toml', '.yml', '.yaml', '.txt', '.gitignore', '.gitattributes',
+]);
+
+/// 返回 `文件:行: 内容` 列表；空数组 = 干净。
+function scanConflictMarkers(root, excludes = DEFAULT_SCAN_EXCLUDES) {
+  const hits = [];
+  const walk = (dir) => {
+    let entries;
+    try {
+      entries = readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      const full = join(dir, entry.name);
+      if (entry.isDirectory()) {
+        if (excludes.has(entry.name)) continue;
+        walk(full);
+        continue;
+      }
+      if (!entry.isFile()) continue;
+      const dot = entry.name.lastIndexOf('.');
+      const ext = dot >= 0 ? entry.name.slice(dot) : entry.name;
+      if (!SCAN_EXTENSIONS.has(ext)) continue;
+      let text;
+      try {
+        if (statSync(full).size > 2 * 1024 * 1024) continue;
+        text = readFileSync(full, 'utf8');
+      } catch {
+        continue;
+      }
+      text.split('\n').forEach((line, index) => {
+        if (/^(<<<<<<< |>>>>>>> )/.test(line)) {
+          hits.push(relative(ROOT, full) + ':' + (index + 1) + ': ' + line.trim());
+        }
+      });
+    }
+  };
+  walk(root);
+  return hits;
+}
+
+check('JS 语法门禁：app.js / monitor.js 必须通过 node --check', () => {
+  nodeSyntaxCheck('crates/server/assets/app.js');
+  nodeSyntaxCheck('crates/server/assets/monitor.js');
+});
+
+check('JS 语法门禁变异自测：注入语法错误后 node --check 必须失败', () => {
+  mkdirSync(GATE_DIR, { recursive: true });
+  const bad = join(GATE_DIR, 'broken-syntax.js');
+  writeFileSync(bad, 'let brokenSyntax = ;\n', 'utf8');
+  let detected = false;
+  try {
+    execFileSync(process.execPath, ['--check', bad], { stdio: 'pipe' });
+  } catch {
+    detected = true;
+  }
+  ok(detected, 'node --check 没有发现注入的语法错误（门禁已失效）');
+});
+
+check('全仓冲突标记扫描：不得有未解决的 <<<<<<< / >>>>>>>', () => {
+  const hits = scanConflictMarkers(ROOT);
+  eq(hits.length, 0, '发现未解决的合并冲突标记：\n  ' + hits.join('\n  '));
+});
+
+check('冲突标记扫描变异自测：注入标记必须被扫到，setext 下划线不误报', () => {
+  mkdirSync(GATE_DIR, { recursive: true });
+  const dir = join(GATE_DIR, 'marker-scan');
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(
+    join(dir, 'bad.md'),
+    '<<<<<<< HEAD\nx\n=======\ny\n>>>>>>> origin/main\n',
+    'utf8',
+  );
+  writeFileSync(join(dir, 'ok-setext.md'), '标题\n=====\n\n---\n', 'utf8');
+  const hits = scanConflictMarkers(dir, new Set());
+  eq(hits.length, 2, '应扫到 1 组冲突的 2 行，实际：' + JSON.stringify(hits));
+});
+
 
 // ---------------------------------------------------------------- 源码剥离（断言只认代码）
 //
@@ -214,8 +328,14 @@ check('monitor.css 确认框保留换行 + 手机断点', () => {
   has(MON_CSS, 'position: sticky', '操作列吸附');
 });
 
-check('monitor.html 计数区有 aria-live、明文告警给出 tls-only', () => {
-  has(MON_HTML, 'aria-live="polite"', '计数区');
+check('monitor.html：计数区不再整块 aria-live，改用 sr-only 变化摘要', () => {
+  has(MON_HTML, 'id="countsLive"', '变化摘要节点');
+  has(MON_HTML, 'aria-live="polite"', '摘要需要 live 才能被读屏播报');
+  hasNot(
+    MON_HTML,
+    'id="counts" class="counts" aria-label="总体进度" aria-live="polite"',
+    '计数区不应整块 aria-live（每 15 s 全量重建会反复播报）',
+  );
   has(MON_HTML, 'tls-only', '明文告警应给出禁写开关');
 });
 
@@ -307,9 +427,30 @@ check('水印文本：学号 · 场次 · 实时时间（HH:MM:SS）', () => {
   eq(watermarkText(2021001, 2, at), '学号 2021001 · 场次 #2 · 09:05:07');
   const at2 = new Date(2026, 11, 3, 23, 59, 0);
   eq(watermarkText(1, 1, at2), '学号 1 · 场次 #1 · 23:59:00');
-  // 长学号（12 位）文本 >26 字符 → 加大空隙；短学号维持基础密度。
-  eq(watermarkDensityClass('学号 202408010620 · 场次 #1 · 09:05:07'), 'wm-long');
-  eq(watermarkDensityClass('学号 1 · 场次 #1 · 09:05:07'), '');
+  // 密度按**学号位数**分档（v1.13.3 检视 P3-2）：旧实现按整段文本长度 >26，
+  // 7 位学号 + 场次 + 时间必然 29 字符，导致所有真实学号都被判「长学号」。
+  eq(watermarkDensityClass(2021001), '', '7 位学号应使用基础密度');
+  eq(watermarkDensityClass(1234567890), 'wm-long', '10 位学号应放大空隙');
+  eq(watermarkDensityClass(202408010620), 'wm-long', '12 位学号应放大空隙');
+  eq(watermarkDensityClass(1), '');
+});
+
+check('已保存时间固定 HH:MM:SS（不依赖 locale）', () => {
+  const fmtClock = extractFunction(APP_JS, 'fmtClock');
+  eq(fmtClock(new Date(2026, 11, 3, 9, 5, 7)), '09:05:07');
+  eq(fmtClock(new Date(2026, 0, 2, 0, 0, 0)), '00:00:00');
+  eq(fmtClock(new Date(2026, 11, 3, 23, 59, 59)), '23:59:59');
+  has(APP_CODE, "'已保存 ' + fmtClock(new Date())", '保存状态应使用 HH:MM:SS');
+  hasNot(APP_CODE, 'toLocaleTimeString', '不得再依赖 locale 时间格式');
+});
+
+check('倒计时到点显示「已到结束时间」而不是「剩余 已结束」', () => {
+  const fmt = extractFunction(APP_JS, 'fmt');
+  eq(fmt(0), '0 秒');
+  eq(fmt(-5), '0 秒');
+  eq(fmt(65), '1分5秒');
+  has(APP_CODE, "remaining <= 0 ? '已到结束时间，正在交卷…'", '到点应显示正在交卷');
+  hasNot(APP_CODE, '剩余 已结束', '不得再出现「剩余 已结束」');
 });
 
 check('index.html 有水印容器与打印提示页', () => {
@@ -329,11 +470,13 @@ check('app.css：题干不可选、作答框放行、打印隐藏正文', () => 
 
 check('app.js：水印/防复制/防打印/切屏上报接线', () => {
   has(APP_JS, 'watermarkText', '水印纯函数');
-  has(APP_JS, "classList.toggle('wm-long'", '水印按文本长度切换密度类');
+  has(APP_JS, "classList.toggle('wm-long'", '水印按学号位数切换密度类');
   has(APP_CSS, '.wm.wm-long', '长学号水印放大空隙的 CSS');
   has(APP_CSS, '@media (max-width: 820px)', '窄屏水印减少列数/放大空隙');
   has(APP_JS, 'setupWatermark', '水印挂载');
-  has(APP_JS, '禁止复制题目', '复制拦截提示');
+  // 复制拦截只在题目区生效（登录页地址/错误横幅/终态页必须可复制）。
+  has(APP_JS, '题目内容不可复制', '复制拦截提示（仅题目区）');
+  has(APP_JS, 'inQuestionArea', '复制拦截作用域判定');
   has(APP_JS, 'blockTextCopy', 'copy/cut 拦截');
   has(APP_JS, 'contextmenu', '右键菜单拦截');
   has(APP_JS, "key === 'p'", 'Ctrl+P 拦截');
@@ -342,15 +485,23 @@ check('app.js：水印/防复制/防打印/切屏上报接线', () => {
   has(APP_JS, 'keepalive', '切页时最后一次上报');
   // 防复制不能误伤作答：必须存在「输入框放行」判定。
   has(APP_JS, 'isAnswerField', '作答框放行判定');
+  // 登录页/错误横幅/终态页可复制：拦截函数必须先判作用域再 preventDefault。
+  has(APP_JS, 'if (!inQuestionArea(ev.target) && !selectionInQuestionArea()) return;', '非题目区放行');
+  hasNot(APP_JS, "toast('考试期间禁止复制题目')", '旧的全页拦截文案');
 });
 
-check('防复制判定不拦作答框、拦题干（真实源码执行）', () => {
+check('防复制判定不拦作答框、只拦题目区（真实源码执行）', () => {
   const isAnswerField = extractFunction(APP_JS, 'isAnswerField');
+  const inQuestionArea = extractFunction(APP_JS, 'inQuestionArea');
   const field = { closest: (sel) => (/input|textarea/.test(sel) ? field : null) };
   eq(isAnswerField(field), true, '作答框应放行');
   const stem = { closest: () => null };
-  eq(isAnswerField(stem), false, '题干应拦截');
-  eq(isAnswerField(null), false);
+  eq(isAnswerField(stem), false, '题干不算作答框');
+  const stemInQuestions = { closest: (sel) => (sel === '#questions' ? stemInQuestions : null) };
+  eq(inQuestionArea(stemInQuestions), true, '题目区内的元素应被拦');
+  const loginAddr = { closest: () => null };
+  eq(inQuestionArea(loginAddr), false, '登录页地址/横幅不在题目区，应放行');
+  eq(inQuestionArea(null), false);
 });
 
 // ---------------------------------------------------------------- 接线有效性（v1.11.1）
@@ -504,6 +655,12 @@ const WEB_COPY = [
   ['正在封存答题卡', '封存中提示', "toast('正在封存答题卡，请稍候…')"],
   ['考试已结束', '到点终态', "title.textContent = '考试已结束'"],
   ['考试已终止', '监考终止终态', "title.textContent = '考试已终止'"],
+  // v1.13.4 新增/修正的用户可见行为（P1-3 / W-P2-1 / UX P3-4/P3-5）。
+  ['已到结束时间', '倒计时到点文案', '已到结束时间，正在交卷…'],
+  ['题目内容不可复制', '复制拦截作用域收窄', '题目内容不可复制'],
+  ['每空一格', '填空常驻格式说明', '每空一格，按 ①②③ 顺序填写（自动保存）'],
+  ['每处填「行号」', '改错常驻格式说明', '每处填「行号」与「改正后的代码」'],
+  ['答题卡正在封存', '503 封存横幅（与网络无关）', '答题卡正在封存：请不要关闭页面，稍候自动重试交卷。'],
 ];
 
 /// 规格文档必须有的小节（字符串需出现在标题里）。
@@ -726,6 +883,165 @@ check('学生端交互契约：focus_lost / --reset-submission / verify-answer-s
     }
   }
   if (missing.length) throw new Error('缺失 ' + missing.length + ' 项：\n  ' + missing.join('\n  '));
+});
+
+// ---------------------------------------------------------------- v1.13.4 行为契约
+//
+// 这一组把本轮修的用户可见缺陷固定下来：删掉实现/改错形状时本脚本必须变红。
+// 静态断言之外，纯函数（badgeTitle/opsAvailability 等）直接执行仓库实现。
+
+const SERVER_MAIN = read('crates/server/src/main.rs');
+const MONITOR_RS = read('crates/server/src/monitor.rs');
+const ANSWER_PARSE_RS = read('crates/server/src/answer_parse.rs');
+
+check('监考 P1-4：blocked_reason 对象/字符串两态都不显示 [object Object]', () => {
+  const objectShape = monitor.badgeTitle({
+    blocked_reason: { at: 1700000000, reason: '违纪' },
+    submitted_at: 1699999000,
+  });
+  ok(objectShape.startsWith('终止原因：违纪'), '对象形状应取 reason：' + objectShape);
+  ok(!objectShape.includes('[object Object]'), '不得出现 [object Object]');
+  const stringShape = monitor.badgeTitle({ blocked_reason: '换人', submitted_at: 0 });
+  ok(stringShape.startsWith('终止原因：换人'), '字符串形状继续兼容：' + stringShape);
+  eq(monitor.badgeTitle({}), '');
+  eq(monitor.blockedReasonText(null), '');
+  eq(monitor.blockedReasonText({ reason: '违纪', at: 1 }), '违纪');
+  eq(monitor.blockedReasonAt({ reason: '违纪', at: 42 }), 42);
+});
+
+check('监考 P1-4：被终止行（含旧服务端形状）的「解除」必须可达', () => {
+  eq(monitor.isBlockedRow({ state: 'blocked', session: 0 }), true);
+  // 旧服务端：无会话时输出 not_logged_in + blocked_reason；也要给「解除」按钮。
+  eq(monitor.isBlockedRow({ state: 'not_logged_in', blocked_reason: { reason: '违纪', at: 1 } }), true);
+  eq(monitor.isBlockedRow({ state: 'not_logged_in', blocked_reason: null }), false);
+  eq(monitor.opsAvailability({ state: 'blocked', session: 0 }, true, false).unblock, true);
+  eq(
+    monitor.opsAvailability(
+      { state: 'not_logged_in', blocked_reason: { reason: '违纪', at: 1 } },
+      true,
+      false,
+    ).unblock,
+    true,
+  );
+  eq(monitor.opsAvailability({ state: 'blocked' }, false, false).unblock, false, '禁写时不可解除');
+  eq(monitor.opsAvailability({ state: 'not_logged_in' }, true, false).collect, false);
+});
+
+check('监考 W-P2-3：persisted=false / audit=failed / removed=false 页面必须告警', () => {
+  has(MON_CODE, 'surfaceDurability', '落盘/审计告警函数');
+  has(MON_CODE, 'data.persisted === false', '必须检查 persisted');
+  has(MON_CODE, "data.audit === 'failed'", '必须检查 audit');
+  has(MON_CODE, 'data.removed === false', '解除 removed=false 不能假装成功');
+  has(MON_CODE, '重启服务后将失效', 'persisted=false 要说明后果');
+  has(MON_CODE, 'events.jsonl 写盘失败', 'audit=failed 要说明后果');
+});
+
+check('监考 W-P2-4：确认框 Enter = 确认（取消是 type=button，唯一 submit 是确定）', () => {
+  has(MON_HTML, 'id="confirmCancel" class="secondary" type="button"', '取消必须是 button');
+  has(MON_HTML, '<button id="confirmOk" class="primary" value="ok">', '确定保持唯一 submit');
+  has(MON_CODE, "cancelBtn.addEventListener('click'", '取消按钮由脚本显式关闭');
+  has(MON_CODE, 'dlg.returnValue = \'cancel\';', '取消要标记 returnValue');
+  // 确认词输入框：不匹配时仍阻止 Enter 提交。
+  has(MON_CODE, "if (ev.key === 'Enter' && ok.disabled) ev.preventDefault();", '确认词不匹配时拦 Enter');
+});
+
+check('监考 P3-10/P3-14：<dialog> 降级 + 终止原因输入', () => {
+  has(MON_CODE, "typeof dlg.showModal !== 'function'", '必须特性检测 showModal');
+  has(MON_CODE, 'window.confirm', '降级到原生确认');
+  has(MON_CODE, 'window.prompt', '批量收卷降级时仍要求确认词');
+  has(MON_CODE, 'buildBlockExtra', '终止原因输入');
+  has(MON_CODE, 'blockReason', '原因输入框 id');
+  has(MON_CODE, 'const reason = (reasonInput && reasonInput.value.trim()) || \'监考终止\';', '原因要传给 API');
+});
+
+check('监考 P3-6/P3-11：sr-only 摘要去噪 + 明文告警按写权限分文案', () => {
+  has(MON_CODE, 'lastCountsSummary', '计数摘要只在变化时更新');
+  has(MON_CODE, 'countsLive', '更新 sr-only 节点');
+  has(MON_CODE, '已禁用写操作', 'tls-only 生效时明文告警文案应变化');
+});
+
+check('学生 W-P2-1：到点自动交卷用「考试已结束」终态，且 409 后不再覆盖', () => {
+  has(APP_CODE, "showDone(me, auto ? 'time' : 'submit')", '自动交卷必须传 time');
+  has(APP_CODE, 'if (submitted) return;', '保存吃 409 后必须提前返回');
+  has(APP_CODE, "toast(auto ? '已到结束时间，答题卡已封存' : '已交卷')", '到点 toast 与主动交卷区分');
+});
+
+check('学生 P1-3：填空/改错结构化输入 + 常驻说明 + 提交前格式校验', () => {
+  has(APP_CODE, 'structured-row', '结构化输入行');
+  has(APP_CODE, "item.qtype === 'fill' && count > 0", '填空结构化分支');
+  has(APP_CODE, "item.qtype === 'fix' && count > 0", '改错结构化分支');
+  has(APP_CODE, '每空一格，按 ①②③ 顺序填写（自动保存）', '填空常驻说明');
+  has(APP_CODE, '每处填「行号」与「改正后的代码」', '改错常驻说明');
+  has(APP_CODE, 'answerFormatProblems', '提交前格式自检');
+  has(APP_CODE, '以下作答格式可能被判 0 分', '格式问题的明确提示');
+  // 旧题库 fallback：格式说明仍在（且不是 placeholder）。
+  has(APP_CODE, '每行一条：行号 改正后的代码，例如「3 return x*x;」（自动保存）', '改错 fallback 常驻说明');
+  eq(extractFunction(APP_JS, 'encodeFillParts')(['a', 'b']), 'a\nb');
+  eq(extractFunction(APP_JS, 'decodeFixRows')('2：return x*x;')[0].line, '2');
+});
+
+check('学生 P3-8：visibilitychange 只注册一次，resubmitAt 死变量已删除', () => {
+  has(APP_CODE, 'pollListenersBound', '监听器只绑一次的标记');
+  hasNot(APP_CODE, 'resubmitAt', '死变量 resubmitAt 不得残留');
+});
+
+check('学生 P3-4：toast 可被读屏播报 + 断线横幅去重', () => {
+  has(INDEX_HTML, 'id="toast" class="toast" role="status" aria-live="polite"', 'toast 需要 role/aria-live');
+  has(APP_CODE, 'lastNetText', '横幅文案必须去重（避免 alert 重复播报）');
+});
+
+check('学生 P3-7：明文告警不再被前端改写', () => {
+  hasNot(APP_CODE, 'softenPlaintextHint', '旧的前端改写函数必须删除');
+  hasNot(APP_CODE, '本页未加密（HTTP）', '不得用更弱文案覆盖服务端告警');
+});
+
+check('学生 P3-5：小字/徽章对比度提升（不再用 #777）', () => {
+  has(APP_CSS, 'color:#5f6670', '学生页灰字加深');
+  has(MON_CSS, 'color: #5f6670', '监考页灰字加深');
+});
+
+check('server P1-2：监考收卷登记 pending_seal 并共用回填，坏卡仍可重导出', () => {
+  has(MONITOR_RS, '.pending_seal', 'claim_for_collect 必须登记 pending_seal');
+  has(
+    MONITOR_RS,
+    '.insert((snapshot.student_id, snapshot.session_id))',
+    'pending_seal 的 key 必须是 (学号, 场次)',
+  );
+  has(MONITOR_RS, 'backfill_sealed_student', '收卷第三段必须共用回填（按学号+场次找回重登会话）');
+  has(
+    MONITOR_RS,
+    '.remove(&(snapshot.student_id, snapshot.session_id));',
+    '收卷第三段必须清掉 pending_seal',
+  );
+  has(MONITOR_RS, 'reset_stale_export', '坏卡重导出路径必须保留');
+  has(MONITOR_RS, 'valid_sheet_name', 'exported 文件名必须过白名单');
+  has(MONITOR_RS, 'catch_unwind', '封存 panic 必须收敛（P3-07）');
+});
+
+check('server P1-4：snapshot ids 并入 blocked，无会话 blocked 行输出 state=blocked', () => {
+  has(MONITOR_RS, 'for id in state.blocked.keys()', 'ids 必须并入封禁表');
+  has(MONITOR_RS, '"state": "blocked"', '无会话 blocked 行必须输出 blocked 状态');
+  has(MONITOR_RS, '"blocked_reason": blocked_reason', '行必须带终止原因对象');
+  // counts.blocked 按行统计（不再是 state.blocked.len()）
+  hasNot(MONITOR_RS, 'let blocked = state.blocked.len();', 'blocked 计数必须按行统计');
+});
+
+check('server P1-3：fill/fix 走统一解析入口，格式错误明确 400', () => {
+  has(SERVER_MAIN, 'answer_parse::normalize', '保存接口必须调用解析/校验入口');
+  hasNot(SERVER_MAIN, 'fn normalize_answer', '旧的无校验解析必须删除');
+  has(ANSWER_PARSE_RS, '本次未保存', '格式错误文案必须说明「未保存」');
+  has(ANSWER_PARSE_RS, 'normalize_wide', '必须容忍全角冒号/全角数字');
+  has(ANSWER_PARSE_RS, 'normalize_line_no', '行号必须规范化/校验');
+});
+
+check('server V-P2-1/V-P2-2：慢连接总时限、连接上限/每 IP、保存限速', () => {
+  has(SERVER_MAIN, 'HEADER_DEADLINE', '请求头绝对截止时间');
+  has(SERVER_MAIN, 'REQUEST_DEADLINE', '单请求总时限');
+  has(SERVER_MAIN, 'MAX_CONNS_PER_IP', '每 IP 连接上限');
+  has(SERVER_MAIN, 'ConnSlot', '连接计数必须 RAII 归还');
+  has(SERVER_MAIN, 'SAVE_RATE_MAX', '按学生保存限速');
+  has(SERVER_MAIN, 'MAX_ANSWER_BYTES', '单题答案上限');
+  has(SERVER_MAIN, 'MAX_TOTAL_ANSWER_BYTES', '整卡答案上限');
 });
 
 // ---------------------------------------------------------------- 变异自测（断言本身可信吗）

@@ -139,6 +139,51 @@ ls "$ANS"/*.eea >/dev/null 2>&1 && ok "答题卡 .eea 已落盘" || bad "没有�
 CODE=$(curl -sS -b "$WORK/c.txt" -H 'Content-Type: application/json' -H 'X-EES-CSRF: 1' \
   -d "{\"qid\":\"$QID\",\"value\":\"late\"}" -X PUT "$BASE/api/answer" -o /dev/null -w '%{http_code}')
 [ "$CODE" = "401" ] || [ "$CODE" = "409" ] && ok "收卷后学生再写被拒（$CODE）" || bad "收卷后学生仍能写：$CODE"
+
+# 5b) P1-2：收卷完成后重登，必须仍报告 submitted=true（封存回填生效）。
+#     （真正的密封窗口竞态由 Rust 的 seal_hook 用例确定性覆盖；这里钉 e2e 链路。）
+curl -sS -c "$WORK/c-relogin.txt" -H 'Content-Type: application/json' -H 'X-EES-CSRF: 1' \
+  -d '{"student_id":2021001}' "$BASE/api/login" -o /dev/null
+curl -sS -b "$WORK/c-relogin.txt" -H 'X-EES-CSRF: 1' "$BASE/api/paper" -o "$WORK/relogin-paper.json"
+"$PY" - "$WORK/relogin-paper.json" <<'PYR' && ok "收卷后重登 /api/paper 仍报 submitted=true" || bad "收卷后重登未报已交卷（见上）"
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+assert d.get("submitted") is True, d
+PYR
+
+# 6) P1-4：终止 → 表格行 state=blocked（有名单时也必须出现在表格里）→ 解除恢复。
+#    监考写操作有 1 s 冷却；本脚本连续发写请求，必须等冷却过去（否则 429 会让断言误判）。
+sleep 1.1
+curl -sS -c "$WORK/c2.txt" -H 'Content-Type: application/json' -H 'X-EES-CSRF: 1' \
+  -d '{"student_id":2021002}' "$BASE/api/login" -o /dev/null
+CODE=$(curl -sS -H "X-Monitor-Token: $TOKEN" -H 'Content-Type: application/json' -H 'X-EES-CSRF: 1' \
+  -d '{"student_id":2021002,"reason":"冒烟终止"}' -X POST "$BASE/api/monitor/block" \
+  -o "$WORK/block.json" -w '%{http_code}')
+[ "$CODE" = "200" ] && ok "终止 → 200" || bad "终止返回 $CODE：$(cat "$WORK/block.json")"
+curl -sS -H "X-Monitor-Token: $TOKEN" "$BASE/api/monitor/stats" -o "$WORK/stats-blocked.json"
+"$PY" - "$WORK/stats-blocked.json" <<'PYB' && ok "终止后：行 state=blocked、原因对象、counts.blocked=1" || bad "终止后监考行/计数不一致（见上）"
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+row = next(r for r in d["students"] if r["id"] == 2021002)
+assert row["state"] == "blocked", row
+assert row["session"] == 0, row
+assert row.get("blocked_reason", {}).get("reason") == "冒烟终止", row
+assert d["counts"]["blocked"] == 1, d["counts"]
+PYB
+sleep 1.1
+CODE=$(curl -sS -H "X-Monitor-Token: $TOKEN" -H 'Content-Type: application/json' -H 'X-EES-CSRF: 1' \
+  -d '{"student_id":2021002}' -X POST "$BASE/api/monitor/unblock" \
+  -o "$WORK/unblock.json" -w '%{http_code}')
+[ "$CODE" = "200" ] && ok "解除 → 200" || bad "解除返回 $CODE：$(cat "$WORK/unblock.json")"
+curl -sS -H "X-Monitor-Token: $TOKEN" "$BASE/api/monitor/stats" -o "$WORK/stats-unblocked.json"
+"$PY" - "$WORK/stats-unblocked.json" <<'PYU' && ok "解除后：行恢复 not_logged_in、counts.blocked=0" || bad "解除后行状态/计数未恢复（见上）"
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+row = next(r for r in d["students"] if r["id"] == 2021002)
+assert row["state"] == "not_logged_in", row
+assert row.get("blocked_reason") is None, row
+assert d["counts"]["blocked"] == 0, d["counts"]
+PYU
 cleanup
 trap - EXIT
 
@@ -169,6 +214,37 @@ if [ $? -ne 0 ] && grep -q 'monitor-token' "$WORK/weak.log"; then
 else
   bad "弱令牌被接受了（见 $WORK/weak.log）"
 fi
+
+# 8) P1-4 补漏：**没有 --roster** 时，被终止学生原来会整行从表格消失
+#    （students=[] 但 counts.blocked=1）。现在必须仍有一行 state=blocked。
+PORT3=$(free_port)
+ANS3="$WORK/ans3-noroster"
+"$SERVER" --package "$WORK/pkg" --keyfile "$WORK/key.txt" --answers-dir "$ANS3" \
+  --port "$PORT3" --http-redirect-port 0 --time-check off --login-rate-limit 0 \
+  --tls off >"$WORK/server3.log" 2>&1 &
+PID3=$!
+for _ in $(seq 1 60); do
+  curl -sS -o /dev/null "http://127.0.0.1:$PORT3/monitor" && break
+  sleep 0.5
+done
+TOKEN3=$(tr -d '\r\n' <"$ANS3/monitor.token")
+BASE3="http://127.0.0.1:$PORT3"
+curl -sS -c "$WORK/c3.txt" -H 'Content-Type: application/json' -H 'X-EES-CSRF: 1' \
+  -d '{"student_id":2021001}' "$BASE3/api/login" -o /dev/null
+curl -sS -H "X-Monitor-Token: $TOKEN3" -H 'Content-Type: application/json' -H 'X-EES-CSRF: 1' \
+  -d '{"student_id":2021001}' -X POST "$BASE3/api/monitor/block" -o /dev/null
+curl -sS -H "X-Monitor-Token: $TOKEN3" "$BASE3/api/monitor/stats" -o "$WORK/stats-noroster.json"
+"$PY" - "$WORK/stats-noroster.json" <<'PYN' && ok "无名单：被终止学生仍列一行 state=blocked（不再整行消失）" || bad "无名单时被终止学生从表格消失（见上）"
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+assert d.get("roster_known") is False, d
+assert len(d["students"]) == 1, d
+row = d["students"][0]
+assert row["id"] == 2021001 and row["state"] == "blocked", row
+assert d["counts"]["blocked"] == 1, d["counts"]
+PYN
+kill "$PID3" 2>/dev/null
+wait "$PID3" 2>/dev/null
 
 echo
 if [ "$FAIL" -eq 0 ]; then

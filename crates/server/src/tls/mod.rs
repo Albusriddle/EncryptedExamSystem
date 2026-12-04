@@ -24,5 +24,7 @@ pub(crate) mod testutil;
 
 pub use check::{CertCheck, check_external};
 pub use material::{TlsMaterial, generate, load, load_or_generate};
+// `main` 用它把「证书有效期」对齐到校准后的时钟（见 material::unix_now 的注释）。
+pub(crate) use material::set_clock_offset;
 // `main.rs` 用它做 tls_hosts 去重，保持 `pub(crate)`（拆分前就是 `pub(crate)`）。
 pub(crate) use material::normalize_host;

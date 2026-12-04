@@ -113,6 +113,18 @@ grep -q "sample-box" "$WORK/app.css" || { echo "app.css 缺少 sample-box 样式
 grep -q "\.qid" "$WORK/app.css" || { echo "app.css 缺少 .qid 样式"; exit 1; }
 grep -q "CodeMirror-gutters" "$WORK/app.css" || { echo "app.css 缺少 CodeMirror 行号样式"; exit 1; }
 grep -q "prefers-color-scheme: dark" "$WORK/app.css" || { echo "app.css 缺少深色主题"; exit 1; }
+# v1.13.4 行为契约（与服务端/前端单测互补：这里盯「服务端真的下发了新前端」）：
+grep -q "structured-row" "$WORK/app.js" || { echo "app.js 缺少填空/改错结构化输入"; exit 1; }
+grep -q "answerFormatProblems" "$WORK/app.js" || { echo "app.js 缺少提交前格式校验"; exit 1; }
+grep -q "inQuestionArea" "$WORK/app.js" || { echo "app.js 缺少复制拦截作用域判定"; exit 1; }
+grep -q "auto ? 'time' : 'submit'" "$WORK/app.js" || { echo "app.js 到点自动交卷未使用「考试已结束」终态"; exit 1; }
+grep -q "题目内容不可复制" "$WORK/app.js" || { echo "app.js 缺少题目区复制提示文案"; exit 1; }
+curl -sS -k "$BASE_URL/assets/monitor.js" -o "$WORK/monitor.js" \
+  || { echo "拉取 monitor.js 失败"; exit 1; }
+grep -q "blockedReasonText" "$WORK/monitor.js" || { echo "monitor.js 未兼容 blocked_reason 对象"; exit 1; }
+grep -q "isBlockedRow" "$WORK/monitor.js" || { echo "monitor.js 缺少被终止行的「解除」入口"; exit 1; }
+grep -q "data.persisted === false" "$WORK/monitor.js" || { echo "monitor.js 未提示 persisted=false"; exit 1; }
+grep -q "confirmCancel" "$WORK/monitor.js" || { echo "monitor.js 未绑定确认框取消按钮"; exit 1; }
 # -k：自签证书；冒烟不校验证书（证书正确性由 Rust 的 TLS 用例覆盖）。
 C="curl -sS -k -H Content-Type:application/json -H X-EES-CSRF:1"
 # 响应先落文件再 grep：`curl | grep -q` 在 pipefail 下会假失败——grep 一匹配就退出，
@@ -157,6 +169,14 @@ $C -b "$WORK/c.txt" -X POST -d '{}' "$BASE_URL/api/submit" -o "$WORK/submit.json
   || { cat "$WORK/server.log"; echo "交卷请求本身失败（curl 非零退出）"; exit 1; }
 grep -q '"ok":true' "$WORK/submit.json" \
   || { echo "交卷失败：$(cat "$WORK/submit.json")"; exit 1; }
+# v1.13.4（P3-02）：默认「仅教师可查看原卷」策略下，学生主动交卷后会话必须立即失效——
+# 旧实现只是清浏览器 cookie，服务端 token 还能调 /api/time 到 2 小时。
+CODE=$(curl -sS -k -o "$WORK/after-paper.json" -w '%{http_code}' -b "$WORK/c.txt" \
+  -H "X-EES-CSRF: 1" "$BASE_URL/api/paper")
+[ "$CODE" = "401" ] || { echo "交卷后 /api/paper 应 401（会话失效），实际 $CODE：$(cat "$WORK/after-paper.json")"; exit 1; }
+CODE=$(curl -sS -k -o /dev/null -w '%{http_code}' -b "$WORK/c.txt" \
+  -H "X-EES-CSRF: 1" "$BASE_URL/api/time")
+[ "$CODE" = "401" ] || { echo "交卷后 /api/time 应 401（会话失效），实际 $CODE"; exit 1; }
 ls "$WORK/answers"/*.eea >/dev/null
 EXAM_MASTER=$MASTER "$BUILDER" verify-answer-sheet "$WORK"/answers/*.eea \
   --package "$WORK/pkg" >"$WORK/verify.log" 2>&1

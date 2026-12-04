@@ -190,6 +190,20 @@ fi
 run_expect_start "IPv6 方括号地址" "$WORK/4.log" \
   --tls-host '[::1]' --tls-cert "$WORK/D/tls/server.crt" --tls-key "$WORK/D/tls/server.key"
 
+# 5) --tls-check-host 收窄自检范围：多网卡教师机上 strict 会被与考试无关的虚拟网卡
+#    地址卡死（v1.13.3 检视 P3-05）。窄证书 C 只覆盖 10.0.0.9：
+#    - 默认 strict 拒绝（用例 3 已覆盖）；
+#    - 显式 --tls-check-host 10.0.0.9 后 strict 必须能启动（只自检这一个地址）。
+if [ "${SKIP_NARROW:-0}" != "1" ]; then
+  run_expect_start "--tls-check-host 收窄后 strict 可启动" "$WORK/5.log" \
+    --tls-cert "$WORK/C/tls/server.crt" --tls-key "$WORK/C/tls/server.key" \
+    --tls-check strict --tls-check-host 10.0.0.9
+  grep -q '外部证书自检通过' "$WORK/5.log" && ok "收窄后横幅含「外部证书自检通过」" ||
+    bad "收窄后横幅缺少自检结论：$(grep -m1 '外部证书' "$WORK/5.log" || echo 无)"
+else
+  echo "  ! 缺 openssl：跳过 --tls-check-host 用例"
+fi
+
 echo
 if [ "$FAIL" -eq 0 ]; then
   echo "✓ 外部证书自检冒烟通过"

@@ -20,7 +20,8 @@ use std::path::{Path, PathBuf};
 use serde_json::{Value, json};
 
 use crate::{
-    App, FreezeSnapshot, Request, Response, Student, csrf_ok, is_valid_sheet, seal_and_export,
+    App, FreezeSnapshot, Request, Response, Student, backfill_sealed_student, csrf_ok,
+    is_valid_sheet, seal_and_export, valid_sheet_name,
 };
 
 /// 监考令牌文件名（放在答题卡目录，与 `events.jsonl` 同级）。
@@ -326,11 +327,21 @@ pub(crate) fn snapshot(app: &App) -> Value {
         by_student.insert(student.student_id, student);
     }
 
-    // 名单来源：`--roster` 给的学号 + 已经登录过的学号（后者保证「名单文件没给全」时
-    // 也不会漏掉已经在答题的人）。
+    // 名单来源：`--roster` 给的学号 + 已经登录过的学号 + **被封禁的学号**。
+    //
+    // 最后一项是 P1-4 的核心：`block()` 会删除学生会话，旧实现只从
+    // `roster ∪ students` 取 id，于是：
+    // - 有名单时，被终止学生变成 `not_logged_in`（没有「解除」入口）；
+    // - 没名单时，整行从表格消失（老师连「谁被终止」都看不到）。
+    // 封禁表才是「被终止学生」的权威来源，必须并入 ids。
     let mut ids: Vec<u64> = app.roster.iter().copied().collect();
     for id in by_student.keys() {
         if !app.roster.contains(id) {
+            ids.push(*id);
+        }
+    }
+    for id in state.blocked.keys() {
+        if !app.roster.contains(id) && !by_student.contains_key(id) {
             ids.push(*id);
         }
     }
@@ -343,6 +354,8 @@ pub(crate) fn snapshot(app: &App) -> Value {
     let mut sealing = 0usize;
     let mut logged_in = 0usize;
     let mut not_logged_in = 0usize;
+    // 按**行**统计：与表格里 state=blocked 的行数严格一致（见下面的 `state_name`）。
+    let mut blocked = 0usize;
     // 切屏总次数：只做汇总展示，不参与判定。
     let mut switches = 0u32;
     let mut rows: Vec<Value> = Vec::with_capacity(ids.len());
@@ -350,6 +363,26 @@ pub(crate) fn snapshot(app: &App) -> Value {
     for id in &ids {
         let blocked_reason = state.blocked.get(id).cloned();
         let Some(student) = by_student.get(id) else {
+            if blocked_reason.is_some() {
+                // 被终止、且会话已被 `block()` 删除：必须输出 `state=blocked`，
+                // 前端才会渲染「解除」。`session=0` / 计数为 0 表示「本场没有活动会话」。
+                blocked += 1;
+                rows.push(json!({
+                    "id": id,
+                    "session": 0,
+                    "state": "blocked",
+                    "answered": 0,
+                    "total": 0,
+                    "last_seen": Value::Null,
+                    "logged_in_at": Value::Null,
+                    "submitted_at": Value::Null,
+                    "exported": Value::Null,
+                    "blocked_reason": blocked_reason,
+                    // 会话已被删除，切屏累计不在这里展示；0 让前端不必处理 null。
+                    "switches": 0,
+                }));
+                continue;
+            }
             // 从未登录过：名单里的人只能给出这个状态（见 `App::roster` 的注释）。
             not_logged_in += 1;
             rows.push(json!({
@@ -398,6 +431,7 @@ pub(crate) fn snapshot(app: &App) -> Value {
         // 状态优先级：blocked > sealing > submitted > offline/answering。
         // blocked 优先是监考视角的需要：被终止的人即使卡已封存，也要标出来「是我干的」。
         let state_name = if blocked_reason.is_some() {
+            blocked += 1;
             "blocked"
         } else if is_sealing {
             "sealing"
@@ -433,7 +467,6 @@ pub(crate) fn snapshot(app: &App) -> Value {
     } else {
         ids.len()
     };
-    let blocked = state.blocked.len();
     json!({
         "session_now": session_now,
         "server_time": now,
@@ -535,7 +568,8 @@ fn collect_one(app: &App, student_id: u64) -> CollectOutcome {
             // **锁外**校验：一次解密最大 16 MiB。原来在 `lock_state()` 里做，
             // 50 人批量收卷 = 50 次「读盘 + 解密」全程持全局锁，所有学生的保存/轮询
             // 都被堵住——v1.4.4 花力气去掉的「一个人堵全场」不能在这里回来。
-            if is_valid_sheet(app, &app.answers_dir.join(&name)) {
+            // 文件名来自状态文件（可被本机其他账户改），先过白名单再 join。
+            if valid_sheet_name(&name) && is_valid_sheet(app, &app.answers_dir.join(&name)) {
                 return CollectOutcome::Already(name);
             }
             // 状态说已封存，但卡坏了/丢了：退回重写一份（与学生重复交卷同一口径）。
@@ -556,42 +590,60 @@ fn collect_one(app: &App, student_id: u64) -> CollectOutcome {
     };
 
     // 第二段（不持锁）：密封 + 写盘。
+    //
+    // 与 `submit` 同一套 panic 兜底：封存 panic 不能让第三段永远跑不到，否则该生会
+    // 永久停在「已交卷但没有卡」（v1.13.3 检视 P3-07）。
     let now = app.now();
-    let result = seal_and_export(
-        app,
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        seal_and_export(
+            app,
+            snapshot.student_id,
+            snapshot.session_id,
+            &snapshot.paper,
+            &snapshot.answers,
+            // 监考强制收卷同样把封存时刻的切屏次数写进答题卡（#3）；快照里的值是在
+            // 第一段持锁克隆时取的，锁外再做别的操作不会让它漂移。
+            snapshot.switches,
+            now,
+        )
+    }))
+    .unwrap_or_else(|_| {
+        eprintln!(
+            "⚠ 监考收卷封存 panic（学号 {}，场次 {}）：已按失败回滚",
+            snapshot.student_id, snapshot.session_id
+        );
+        Err("封存答题卡时发生内部异常（答题卡未写出，请重试）".into())
+    });
+
+    // 第三段（持锁）：清「封存中」标记 + 按 (学号, 场次) 回填。
+    //
+    // 旧实现只按**旧 token** 找 `Student`：锁外密封期间学生重登会把旧 token 顶掉，
+    // 于是这里直接 return，新会话停留在「未交卷」——学生能继续改答案、二次交卷覆盖
+    // 已封存的 `.eea`（v1.13.3 检视 P1-2）。必须与交卷路径共用
+    // `backfill_sealed_student`，它按 `(student_id, session_id)` 找回新会话。
+    let mut state = app.lock_state();
+    state
+        .pending_seal
+        .remove(&(snapshot.student_id, snapshot.session_id));
+    let backfilled = backfill_sealed_student(
+        &mut state,
+        &snapshot.token,
         snapshot.student_id,
         snapshot.session_id,
-        &snapshot.paper,
-        &snapshot.answers,
-        // 监考强制收卷同样把封存时刻的切屏次数写进答题卡（#3）；快照里的值是在
-        // 第一段持锁克隆时取的，锁外再做别的操作不会让它漂移。
-        snapshot.switches,
+        &result,
         now,
+        // 监考收卷不刷新 `last_seen`（在线判定），见 `backfill_sealed_student` 的注释。
+        false,
     );
-
-    // 第三段（持锁）：回填。
-    let mut state = app.lock_state();
-    let Some(student) = state.students.get_mut(&snapshot.token) else {
-        // 锁外被重新登录/踢下线顶掉：卡已经写出来了，照样如实回报。
-        return match result {
-            Ok(name) => CollectOutcome::Collected(name),
-            Err(e) => CollectOutcome::Failed(e),
-        };
-    };
-    match result {
-        Ok(name) => {
-            student.exported = Some(name.clone());
-            student.submitted_at = now;
-            // **不碰 `last_seen`**：它的语义是「学生最近一次请求」，用来算「在线」。
-            // 收卷时刷新它，会把一个已经离线半小时的学生显示成「在线」——监考拿自己的
-            // 操作污染自己的观测。
-            CollectOutcome::Collected(name)
-        }
-        Err(e) => {
-            // 回滚抢占：否则这位学生会永远卡在「已交卷但没有卡」。
-            student.submitted = false;
-            CollectOutcome::Failed(e)
-        }
+    match (backfilled, result) {
+        // 回填成功（旧 token 仍在或已按学号+场次找回新会话）：`exported` /
+        // `submitted_at` 已由 `backfill_sealed_student` 写入。
+        (Some(_), Ok(name)) => CollectOutcome::Collected(name),
+        (Some(_), Err(e)) => CollectOutcome::Failed(e),
+        // 锁外被重新登录/踢下线顶掉且当前没有任何会话：卡已经写出来了，照样如实回报
+        //（事件与收据也已落盘）。
+        (None, Ok(name)) => CollectOutcome::Collected(name),
+        (None, Err(e)) => CollectOutcome::Failed(e),
     }
 }
 
@@ -618,14 +670,21 @@ fn claim_for_collect(state: &mut crate::State, token: &str) -> CollectClaim {
         };
     }
     student.submitted = true;
-    CollectClaim::Sealed(FreezeSnapshot {
+    let snapshot = FreezeSnapshot {
         token: token.to_string(),
         student_id: student.student_id,
         session_id: student.session_id,
         switches: student.switches,
         paper: student.paper.clone(),
         answers: student.answers.clone(),
-    })
+    };
+    // 与 `claim_for_export` / `sweep_tick` **同一套**「封存中」语义：锁外密封期间
+    // 学生重登时，login 必须据此把新会话强制标成已交卷。这里漏登记就是 P1-2：
+    // 密封窗口内重登 → 新会话回到可作答 → 二次交卷覆盖已封存的 `.eea`。
+    state
+        .pending_seal
+        .insert((snapshot.student_id, snapshot.session_id));
+    CollectClaim::Sealed(snapshot)
 }
 
 /// 把「状态说已封存、但卡坏了」的学生退回可封存状态。返回是否真的退回了。
@@ -832,15 +891,6 @@ pub(crate) fn unblock(app: &App, req: &Request) -> Response {
     )
 }
 
-/// 登录时的封禁检查（`main.rs::login` 调用）。
-pub(crate) fn blocked_reason(app: &App, student_id: u64) -> Option<String> {
-    let state = app.lock_state();
-    state
-        .blocked
-        .get(&student_id)
-        .map(|entry| entry.reason.clone())
-}
-
 /// 审计结果字段：前端/curl 一眼看出「这次操作有没有留下记录」。
 fn audit_field(ok: bool) -> &'static str {
     if ok { "ok" } else { "failed" }
@@ -881,10 +931,12 @@ const MONITOR_HTML: &str = include_str!("monitor.html");
 
 /// `GET /monitor`：页面本体。
 ///
-/// 令牌不写进 HTML（`<!--TOKEN-->` 占位替换成空）：页面从 `?t=` 读一次、存进
-/// `sessionStorage` 后立刻 `history.replaceState` 抹掉地址栏——否则它会留在浏览器历史里。
+/// 令牌不写进 HTML：页面从 `?t=` 读一次、存进 `sessionStorage` 后立刻
+/// `history.replaceState` 抹掉地址栏——否则它会留在浏览器历史里。
+/// 模板里没有令牌占位符（以前 `replace("<!--TOKEN-->", "")` 替换的是不存在的占位符，
+/// 死代码容易让后续维护者误以为模板里还有 token 注入点，v1.13.3 检视 P3-11）。
 pub(crate) fn page(_app: &App) -> Response {
-    Response::html_owned(MONITOR_HTML.replace("<!--TOKEN-->", ""))
+    Response::html_owned(MONITOR_HTML.to_string())
 }
 
 /// 解析 `--roster` 文件（每行一个学号，`#` 开头为注释）。

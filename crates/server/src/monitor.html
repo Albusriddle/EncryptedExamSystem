@@ -41,8 +41,10 @@
     管理端「网页考试…」会自动生成。
   </p>
 
-  <!-- aria-live：15 s 轮询会改这些数字，读屏老师需要被告知「有变化」，而不是自己去查 -->
-  <section id="counts" class="counts" aria-label="总体进度" aria-live="polite"></section>
+  <!-- aria-live 只挂在 sr-only 的「变化摘要」上：每 15 s 全量重建 #counts 若带 live
+       会让读屏把七项计数重复播报（v1.13.3 检视 P3-6）。 -->
+  <section id="counts" class="counts" aria-label="总体进度"></section>
+  <p id="countsLive" class="sr-only" role="status" aria-live="polite"></p>
 
   <section id="actions" class="actions">
     <button id="collectAllBtn" class="danger" disabled
@@ -87,7 +89,9 @@
     <p id="confirmBody"></p>
     <div id="confirmExtra"></div>
     <menu>
-      <button id="confirmCancel" class="secondary" value="cancel">取消</button>
+      <!-- 「取消」必须是 button（不是 submit）：否则表单里两个 submit 时，输入确认词后
+           按 Enter 会隐式点 DOM 中第一个 submit = 取消（v1.13.3 检视 W-P2-4）。 -->
+      <button id="confirmCancel" class="secondary" type="button" value="cancel">取消</button>
       <button id="confirmOk" class="primary" value="ok">确定</button>
     </menu>
   </form>
