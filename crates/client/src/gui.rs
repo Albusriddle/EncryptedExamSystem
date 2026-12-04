@@ -1644,6 +1644,15 @@ fn redact_answer_sheet_path(path: &Path) -> String {
     }
 }
 
+/// 拼接一行排障日志（纯函数，便于单测“学号脱敏真的被使用”）。
+fn reveal_log_line(path: &Path, reason: &str) -> String {
+    format!(
+        "[{}] {}\t{reason}\n",
+        common::timegate::format_unix_local_zoned(now_or_wall_clock(None)),
+        redact_answer_sheet_path(path)
+    )
+}
+
 /// 把「打开文件夹失败」的原因追加写进临时日志（考场排障用；写不进去就算了）。
 ///
 /// - 时间戳用**本地可读时间**（`format_unix_local_zoned`）：考场排障时对不上时区的
@@ -1655,11 +1664,7 @@ fn write_reveal_log(path: &Path, reason: &str) {
 
     /// 日志大小上限：超过就不再写（没人会去读一个无限长的排障日志）。
     const MAX_LOG_BYTES: u64 = 64 * 1024;
-    let line = format!(
-        "[{}] {}\t{reason}\n",
-        common::timegate::format_unix_local_zoned(now_or_wall_clock(None)),
-        redact_answer_sheet_path(path)
-    );
+    let line = reveal_log_line(path, reason);
     let dir = std::env::var_os("TEMP")
         .or_else(|| std::env::var_os("TMP"))
         .map(std::path::PathBuf::from)
@@ -5154,6 +5159,21 @@ mod tests {
             prod.contains("mark_auto_reveal_decision(&mut revealed, decision)"),
             "自动定位必须经过一次性闸门"
         );
+        // 只断言“调用了 mark”还不够：若读字段被改成 `let mut revealed = false;`
+        // 或把写回删掉，下一次调用仍会重新 Reveal（每帧复制/弹窗的 P0 回归）。
+        assert!(
+            prod.contains("let mut revealed = self.post_submit_revealed;"),
+            "必须先读取持久的一次性闸门状态"
+        );
+        assert!(
+            prod.contains("self.post_submit_revealed = revealed;"),
+            "决策后必须把一次性闸门写回字段"
+        );
+        // 日志必须真的走脱敏函数（只测 redact 纯函数抓不到“写日志时用错路径”）。
+        assert!(
+            prod.contains("let line = reveal_log_line(path, reason);"),
+            "write_reveal_log 必须使用脱敏后的 reveal_log_line"
+        );
     }
 
     /// 排障日志必须脱敏学号：TEMP 下同一 Windows 账户的多名学生共用一份日志。
@@ -5172,6 +5192,24 @@ mod tests {
         assert!(
             redacted.contains("D:/考试") || redacted.contains("D:\\考试"),
             "必须保留父目录：{redacted}"
+        );
+        // 真正写日志用的行也必须脱敏（只测 redact 纯函数抓不到接线错误）。
+        let line = reveal_log_line(path, "测试原因");
+        assert!(!line.contains("202408010620"), "日志行不得含学号：{line}");
+        assert!(line.contains("测试原因"), "日志行必须带原因：{line}");
+    }
+
+    /// 文件不存在时，手动「打开所在文件夹」也必须报错，不能靠“打开父目录成功”冒充定位成功。
+    #[test]
+    fn reveal_missing_answer_sheet_reports_error() {
+        let dir = std::path::Path::new("target").join("locked-page-fixtures");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("answers-2021001-1-ab12cd34-definitely-missing.eea");
+        let _ = std::fs::remove_file(&path);
+        let err = reveal_in_file_manager(&path).expect_err("文件不存在时不能返回成功");
+        assert!(
+            err.contains("答题卡文件不在预期位置"),
+            "报错必须说明文件不在预期位置：{err}"
         );
     }
 
@@ -5386,6 +5424,30 @@ mod tests {
         assert!(
             !joined.contains("答题卡已保存到："),
             "写盘失败时绝不能显示「已保存到」：{joined}"
+        );
+    }
+
+    /// durable 成功但盘上文件已不存在：必须红字「答题卡文件不在预期位置」+ 重试保存，
+    /// 绝不能继续显示「答题卡已保存到」或允许复制/打开旧路径。
+    #[test]
+    fn locked_page_warns_when_durable_but_file_missing() {
+        let dir = std::path::Path::new("target").join("locked-page-fixtures");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("answers-2021001-1-ab12cd34-missing.eea");
+        let _ = std::fs::remove_file(&path);
+        let texts = render_locked_frame(Some(&path), 0, true, true);
+        let joined = texts.join("\n");
+        assert!(
+            joined.contains(CARD_FILE_MISSING_WARNING),
+            "文件缺失必须渲染红字「{CARD_FILE_MISSING_WARNING}」：{joined}"
+        );
+        assert!(
+            texts.iter().any(|t| t == RETRY_SAVE_LABEL),
+            "文件缺失必须给「{RETRY_SAVE_LABEL}」：{texts:?}"
+        );
+        assert!(
+            !joined.contains("答题卡已保存到："),
+            "文件都不在了，绝不能显示「已保存到」：{joined}"
         );
     }
 
