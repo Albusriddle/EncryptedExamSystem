@@ -361,8 +361,16 @@ fi
 # 6.1 最终 ZIP 结构自检。
 # 只在 staging 目录检查不够：压缩命令本身（PowerShell 分支、中文/空格路径、
 # zip 参数）也可能出错，而这类错误过去只在打 tag 后才发现。
-DOCS_EXPECTED="$(ls "$ROOT"/docs/*.md 2>/dev/null | wc -l | tr -d ' ')"
-LICENSES_EXPECTED="$(ls "$ROOT"/licenses/*.txt 2>/dev/null | wc -l | tr -d ' ')"
+# 目录可能不存在（最小夹具/裁剪仓库）；不能因为 ls 返回 2 就被 set -e 中断，
+# 否则脚本会带着「已完成 9 步」的输出以退出码 2 静默结束（v1.13.4 发布测试踩到）。
+DOCS_EXPECTED=0
+if [ -d "$ROOT/docs" ]; then
+  DOCS_EXPECTED="$(find "$ROOT/docs" -maxdepth 1 -type f -name '*.md' | wc -l | tr -d ' ')"
+fi
+LICENSES_EXPECTED=0
+if [ -d "$ROOT/licenses" ]; then
+  LICENSES_EXPECTED="$(find "$ROOT/licenses" -maxdepth 1 -type f -name '*.txt' | wc -l | tr -d ' ')"
+fi
 python - "$OUTDIR" "$ZIP" "$VER" "$EXE" "$DOCS_EXPECTED" "$LICENSES_EXPECTED" <<'PYZIP'
 import sys
 import zipfile
