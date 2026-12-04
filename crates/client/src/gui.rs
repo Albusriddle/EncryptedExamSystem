@@ -195,6 +195,11 @@ pub struct ExamApp {
     last_scroll_y: f32,
     /// 「打开答题卡所在文件夹」失败时的提示（只显示在已交卷/已结束页里，不 panic）。
     folder_error: Option<String>,
+    /// 交卷页是否已经自动弹出过答题卡文件夹。
+    ///
+    /// 只在**首次**进入「已交卷 / 到点收卷」页时弹一次：每帧都弹会一路新开
+    /// 资源管理器窗口，把学生吓一跳，也拖慢考场机器。
+    post_submit_revealed: bool,
     /// 交卷/到点收卷已冻结、但还没成功写提交账本（#4）。
     ///
     /// 只在**交卷成功落盘后**写账本：账本用来拦住"删卡重考"，若卡都没写成功就
@@ -269,6 +274,7 @@ impl ExamApp {
             confirm_submit_at: None,
             last_scroll_y: 0.0,
             folder_error: None,
+            post_submit_revealed: false,
             ledger_pending: false,
             ledger_error: None,
             last_save_durable: false,
@@ -975,6 +981,16 @@ impl eframe::App for ExamApp {
                 // 交卷页的保存态：只有真正 durable 写盘成功才显示「已保存到」。
                 let durable = self.last_save_durable;
                 let mut retry_requested = false;
+                // 到点收卷同样要交卡：进入锁定页时自动弹出答题卡文件夹（只弹一次）。
+                if !self.post_submit_revealed
+                    && let Some(path) = sheet_path.as_deref()
+                {
+                    self.post_submit_revealed = true;
+                    ctx.copy_text(path.display().to_string());
+                    if let Err(e) = reveal_in_file_manager(path) {
+                        self.folder_error = Some(e);
+                    }
+                }
                 egui::CentralPanel::default().show(ctx, |ui| {
                     panel_rect = ui.max_rect();
                     card_rect = render_locked(
@@ -1067,6 +1083,16 @@ impl eframe::App for ExamApp {
                     let sheet_path = self.sheet_path.clone();
                     let focus_lost = self.sheet.as_ref().map_or(0, |s| s.focus_lost);
                     let durable = self.last_save_durable;
+                    // 提前交卷：进入锁定页时自动弹出答题卡文件夹（只弹一次）。
+                    if !self.post_submit_revealed
+                        && let Some(path) = sheet_path.as_deref()
+                    {
+                        self.post_submit_revealed = true;
+                        ctx.copy_text(path.display().to_string());
+                        if let Err(e) = reveal_in_file_manager(path) {
+                            self.folder_error = Some(e);
+                        }
+                    }
                     egui::CentralPanel::default().show(ctx, |ui| {
                         render_locked(
                             ui,
@@ -1315,8 +1341,10 @@ fn submitted_path_state(sheet_path: Option<&Path>, durable: bool) -> SubmittedPa
             Some(path) => SubmittedPathState {
                 title: "答题卡已保存到：".to_string(),
                 path: Some(path.to_path_buf()),
-                action: "请立即把该文件交给监考老师（拷贝到老师指定的共享目录/移动硬盘）；\
-                         删除它会导致无法再次提交。"
+                action: "接下来这样交卡：①打开 QQ 群，看群中的答题卡提交链接；\
+                         ②点开链接，在页面里上传这份 .eea 文件（就是刚自动弹出的这一个）；\
+                         ③看到页面提示上传成功再离开考场（有疑问举手找监考老师）。\
+                         不要用 QQ 直接发文件；删除它会导致无法再次提交。"
                     .to_string(),
                 show_actions: true,
                 show_retry: false,
@@ -1453,6 +1481,9 @@ fn render_submitted_path_block(
 ///
 /// Windows 用 `explorer /select,<文件>`（打开文件夹并选中答题卡）；
 /// Linux 没有通用的"选中文件"参数，退化为 `xdg-open <目录>`。
+///
+/// Windows 生产路径已改用 Shell API（见 `shell_reveal`），这里保留给单测。
+#[cfg_attr(target_os = "windows", allow(dead_code))]
 fn reveal_invocation(path: &Path) -> (&'static str, String) {
     #[cfg(target_os = "windows")]
     {
@@ -1472,20 +1503,142 @@ fn reveal_invocation(path: &Path) -> (&'static str, String) {
     }
 }
 
+/// 把「打开文件夹失败」的原因追加写进临时日志（考场排障用；写不进去就算了）。
+#[cfg(target_os = "windows")]
+fn write_reveal_log(path: &Path, reason: &str) {
+    use std::io::Write as _;
+
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let line = format!("[{stamp}] {}\t{reason}\n", path.display());
+    let dir = std::env::var_os("TEMP")
+        .or_else(|| std::env::var_os("TMP"))
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join("exam-client-reveal.log"))
+    {
+        let _ = file.write_all(line.as_bytes());
+    }
+}
+
+/// 用 Shell API 在资源管理器里选中文件——**不新建 explorer 进程**。
+///
+/// 现场教训：`explorer.exe /select,<file>` 在部分考场机器上会让新起的
+/// explorer 进程以 `0xc0000142` 初始化失败，学生看到「explorer.exe - 应用程序错误」。
+/// `SHOpenFolderAndSelectItems` 复用已在运行的资源管理器，不会触发该问题。
+#[cfg(target_os = "windows")]
+fn shell_reveal(path: &Path) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt as _;
+    use windows_sys::Win32::System::Com::CoTaskMemFree;
+    use windows_sys::Win32::UI::Shell::{SHOpenFolderAndSelectItems, SHParseDisplayName};
+
+    // 正斜杠与反斜杠都试：`SHParseDisplayName` 对正斜杠可能返回 E_INVALIDARG。
+    let candidates = [
+        path.as_os_str().to_os_string(),
+        std::ffi::OsString::from(path.to_string_lossy().replace('/', "\\")),
+    ];
+    let mut last_err = "资源管理器定位失败".to_string();
+    for candidate in candidates.iter() {
+        let mut wide: Vec<u16> = candidate.encode_wide().collect();
+        wide.push(0);
+        let mut pidl = std::ptr::null_mut();
+        // SAFETY: `wide` 以 NUL 结尾且在本函数内一直存活；pidl 由系统分配。
+        let hr = unsafe {
+            SHParseDisplayName(
+                wide.as_ptr(),
+                std::ptr::null_mut(),
+                &mut pidl,
+                0,
+                std::ptr::null_mut(),
+            )
+        };
+        if hr < 0 || pidl.is_null() {
+            last_err = format!("资源管理器定位失败（0x{:08X}）", hr as u32);
+            continue;
+        }
+        // SAFETY: pidl 非空且由 SHParseDisplayName 分配，用完用 CoTaskMemFree 释放。
+        let opened = unsafe { SHOpenFolderAndSelectItems(pidl, 0, std::ptr::null(), 0) };
+        unsafe { CoTaskMemFree(pidl.cast()) };
+        if opened >= 0 {
+            return Ok(());
+        }
+        last_err = format!("资源管理器定位失败（0x{:08X}）", opened as u32);
+    }
+    Err(last_err)
+}
+
+/// 兜底：让资源管理器打开答题卡所在目录（同样不新建 explorer 进程）。
+#[cfg(target_os = "windows")]
+fn open_folder_via_shell(folder: &Path) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt as _;
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+
+    let verb: Vec<u16> = "open\0".encode_utf16().collect();
+    let mut dir: Vec<u16> = folder.as_os_str().encode_wide().collect();
+    dir.push(0);
+    // SAFETY: 两个字符串都以 NUL 结尾，且在本函数内一直存活。
+    let ret = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            verb.as_ptr(),
+            dir.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            1, // SW_SHOWNORMAL
+        )
+    };
+    let code = ret as isize;
+    if code > 32 {
+        Ok(())
+    } else {
+        Err(format!("资源管理器没有响应（{code}）"))
+    }
+}
+
 /// 在文件管理器里定位答题卡。失败只返回可展示的文案，不 panic（考场里不能崩）。
 fn reveal_in_file_manager(path: &Path) -> Result<(), String> {
-    let (program, arg) = reveal_invocation(path);
-    if program.is_empty() {
-        return Err("当前平台不支持自动打开文件夹，请手动复制路径".to_string());
+    #[cfg(target_os = "windows")]
+    {
+        let folder = path
+            .parent()
+            .filter(|dir| !dir.as_os_str().is_empty())
+            .unwrap_or(path);
+        let mut reasons: Vec<String> = Vec::new();
+        match shell_reveal(path) {
+            Ok(()) => return Ok(()),
+            Err(e) => reasons.push(e),
+        }
+        match open_folder_via_shell(folder) {
+            Ok(()) => return Ok(()),
+            Err(e) => reasons.push(e),
+        }
+        let text = format!(
+            "自动打开文件夹没成功（{}）；路径已复制，请手动打开所在文件夹后提交",
+            reasons.join("；")
+        );
+        write_reveal_log(path, &text);
+        Err(text)
     }
-    std::process::Command::new(program)
-        .arg(arg)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .map(|_| ())
-        .map_err(|e| format!("打开文件夹失败：{e}；请手动复制路径"))
+    #[cfg(not(target_os = "windows"))]
+    {
+        let (program, arg) = reveal_invocation(path);
+        if program.is_empty() {
+            return Err("当前平台不支持自动打开文件夹，请手动复制路径".to_string());
+        }
+        std::process::Command::new(program)
+            .arg(arg)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("打开文件夹失败：{e}；请手动复制路径"))
+    }
 }
 
 /// 到点后的锁定页：不再渲染任何题目。
@@ -4604,8 +4757,8 @@ mod tests {
         assert!(joined.contains("答题卡已保存到："), "缺大字标题：{joined}");
         assert!(joined.contains(&path_text), "必须给完整路径：{joined}");
         assert!(
-            joined.contains("请立即把该文件交给监考老师"),
-            "必须写清交给监考：{joined}"
+            joined.contains("接下来这样交卡"),
+            "必须写清交卡步骤：{joined}"
         );
         assert!(
             joined.contains("删除它会导致无法再次提交"),
