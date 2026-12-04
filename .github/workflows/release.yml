@@ -98,6 +98,12 @@ jobs:
       - name: clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
 
+      # verify-embed 需要 target/release/exam-builder + client（会真的重建 client
+      # 并走"嵌入/未嵌入"两条解锁路径，18 项）；release-gate 此前只跑 clippy，
+      # 没有 release 产物，v1.13.4 的 tag 工作流因此失败（脚本会明确报错）。
+      - name: 构建发布二进制（verify-embed 需要）
+        run: cargo build --release --workspace
+
       # verify-embed 会真的重建 client 并走"嵌入/未嵌入"两条解锁路径（18 项）。
       # 依赖 3 个公网 HTTPS 时间源（客户端时间门禁），runner 需要能访问。
       - name: 密钥嵌入验收（含发布模板 PLAIN 断言）
