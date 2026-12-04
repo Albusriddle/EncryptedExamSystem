@@ -551,6 +551,13 @@ check('学生端交互契约：共享关键词在桌面与网页源码中真实�
   if (missing.length) throw new Error('缺失 ' + missing.length + ' 项：\n  ' + missing.join('\n  '));
 });
 
+check('gui.rs：桌面端题干不可选中（与网页端 user-select:none 对齐）', () => {
+  if (GUI_CODE === null) throw new Error('缺少 gui.rs，无法断言');
+  has(GUI_CODE, 'fn forbid_label_selection', '桌面端应有专门关闸函数');
+  has(GUI_CODE, 'selectable_labels = false', '桌面端必须真的关掉 label 选中');
+  has(GUI_CODE, 'forbid_label_selection(ctx);', '关闸函数必须被调用');
+});
+
 check('学生端交互契约：桌面端专有文案以真实渲染/赋值出现（gui.rs）', () => {
   if (GUI_CODE === null) throw new Error('缺少桌面源码 crates/client/src/gui.rs');
   const missing = missingCopy(GUI_CODE, DESKTOP_COPY, '桌面端');

@@ -561,6 +561,16 @@ impl ExamApp {
     }
 }
 
+/// 题干**不可选中复制**（与网页端的 `user-select: none` 对齐）。
+///
+/// egui 的 `Label` 默认 `selectable_labels = true`：学生可以拖选或三击选中整段
+/// 题干，再 `Ctrl+C` 原样带出考场——「防截屏」挡得住截图，却挡不住这条捷径。
+/// 这里在每帧开头全局关掉选中；代码题的答案框是 `TextEdit`，选区由它自己维护，
+/// 不受这个开关影响，学生照样能改答案。
+fn forbid_label_selection(ctx: &egui::Context) {
+    ctx.style_mut(|style| style.interaction.selectable_labels = false);
+}
+
 impl eframe::App for ExamApp {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         // 关窗前立即落盘，避免丢掉最后 400ms 的输入
@@ -568,6 +578,8 @@ impl eframe::App for ExamApp {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // 题干不可选中：先关掉 egui 的 label 选中，下面的文案才不会被 Ctrl+A 带走。
+        forbid_label_selection(ctx);
         // 切屏审计：只在试卷阶段计数（登录页/欢迎页的焦点变化不是"切屏"）。
         // 第一帧只记状态、不写事件（见 FocusAudit::update）。
         // **交卷/到点收卷后不再计数**：冻结进答题卡的 `focus_lost` 必须等于
@@ -4622,6 +4634,22 @@ mod tests {
     }
 
     /// #2：路径缺失时必须红字告警（而不是静默显示"已交卷"）。
+    /// 题干不可选中：egui 默认允许选中 `Label`，学生拖选后 `Ctrl+C` 就能把
+    /// 整段题干带出考场。防护必须是显式关掉的，不能靠「没加 selectable()」。
+    #[test]
+    fn labels_are_not_selectable() {
+        let ctx = egui::Context::default();
+        assert!(
+            ctx.style().interaction.selectable_labels,
+            "egui 默认值变了：原先是 true（可选中），关闸的前提要重新确认"
+        );
+        forbid_label_selection(&ctx);
+        assert!(
+            !ctx.style().interaction.selectable_labels,
+            "题干必须不可选中，否则 Ctrl+C 就能把题目带走"
+        );
+    }
+
     #[test]
     fn locked_page_without_path_warns() {
         let texts = render_locked_frame(None, 0, true, false);
