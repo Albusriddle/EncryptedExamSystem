@@ -28,6 +28,24 @@ pub struct Branding {
     pub credits_title: String,
     pub credits: Vec<Credit>,
     pub star_hint: String,
+    /// 交卷页「接下来这样交卡」三步指引（桌面端锁定页渲染，管理端可引用同一份）。
+    ///
+    /// `serde(default)`：旧版 `branding.json`（仓库外被拷走的那份）没有该字段时
+    /// 也要能解析，否则升级后直接 panic 在 `branding()`。
+    #[serde(default = "default_answer_submit_hint")]
+    pub answer_submit_hint: String,
+}
+
+/// 旧 `branding.json` 没有 `answer_submit_hint` 时的兜底文案。
+///
+/// 必须与仓库根 `branding.json` 里的值保持一致：它只是"文件被替换成旧版"时的保险，
+/// 正常发布包里读到的仍是 `branding.json`。
+fn default_answer_submit_hint() -> String {
+    "接下来这样交卡：①打开 QQ 群，看群中的答题卡提交链接；②点开链接，\
+     在页面里上传这份 .eea 文件（在自动打开的文件夹或下方路径里）；\
+     ③看到页面提示上传成功再离开考场（有疑问举手找监考老师）。\
+     不要用 QQ 直接发文件；删除它会导致无法再次提交。"
+        .to_string()
 }
 
 impl Branding {
@@ -54,6 +72,31 @@ mod tests {
         assert!(!b.product.is_empty());
         assert!(!b.tagline.is_empty());
         assert!(!b.credits.is_empty(), "致谢名单不能为空");
+        assert!(
+            !b.answer_submit_hint.is_empty(),
+            "交卡指引不能为空（旧版 branding.json 由 serde default 兜底）"
+        );
+        assert!(
+            b.answer_submit_hint.contains("答题卡"),
+            "交卡指引必须说明交的是答题卡：{}",
+            b.answer_submit_hint
+        );
+        assert!(
+            b.answer_submit_hint.contains("删除它会导致无法再次提交"),
+            "交卡指引必须写清删除后果：{}",
+            b.answer_submit_hint
+        );
+    }
+
+    /// 兜底文案必须与 `branding.json` 一致：两者漂移时学生看到的内容会随
+    /// 「branding.json 是本仓库的还是被换掉的旧版」而不同。
+    #[test]
+    fn answer_submit_hint_fallback_matches_json() {
+        assert_eq!(
+            default_answer_submit_hint(),
+            branding().answer_submit_hint,
+            "serde default 兜底文案与 branding.json 不一致"
+        );
     }
 
     #[test]
