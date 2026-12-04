@@ -558,11 +558,39 @@ check('学生端交互契约：共享关键词在桌面与网页源码中真实�
   if (missing.length) throw new Error('缺失 ' + missing.length + ' 项：\n  ' + missing.join('\n  '));
 });
 
-check('gui.rs：桌面端题干不可选中（与网页端 user-select:none 对齐）', () => {
+// 截取 Rust 源码里从 `marker` 开始到第一个行首 `}` 的顶层项（够用即可，不引入解析器）。
+// 本仓库的顶层函数都以行首 `}` 结束，函数内部的块都有缩进，不会误判。
+function rustTopLevelItem(code, marker) {
+  const start = code.indexOf(marker);
+  if (start < 0) return null;
+  const rest = code.slice(start);
+  const end = rest.indexOf('\n}\n');
+  return end < 0 ? rest : rest.slice(0, end + 3);
+}
+
+check('gui.rs：桌面端题干不可选中（收窄到试卷子树，与网页端 user-select:none 对齐）', () => {
   if (GUI_CODE === null) throw new Error('缺少 gui.rs，无法断言');
-  has(GUI_CODE, 'fn forbid_label_selection', '桌面端应有专门关闸函数');
-  has(GUI_CODE, 'selectable_labels = false', '桌面端必须真的关掉 label 选中');
-  has(GUI_CODE, 'forbid_label_selection(ctx);', '关闸函数必须被调用');
+  has(GUI_CODE, 'fn lock_paper_text_selection', '桌面端应有专门关闸函数');
+  has(
+    GUI_CODE,
+    'ui.style_mut().interaction.selectable_labels = false',
+    '桌面端必须只改当前 Ui 的 label 选中（不能写 ctx 全局样式）'
+  );
+  const paper = rustTopLevelItem(GUI_CODE, 'fn render_paper(');
+  ok(paper !== null, '缺少 render_paper，无法断言关闸落点');
+  has(paper, 'lock_paper_text_selection(ui);', '卷面入口必须调用关闸函数（只锁试卷子树）');
+  const update = rustTopLevelItem(GUI_CODE, 'fn update(&mut self, ctx: &egui::Context');
+  ok(update !== null, '缺少 ExamApp::update，无法断言没有全局关闸');
+  hasNot(
+    update,
+    'selectable_labels',
+    'ExamApp::update 里不得全局关闭 label 选中：会把 Blocked 页路径/顶部错误条一起锁死'
+  );
+  hasNot(
+    GUI_CODE,
+    'ctx.style_mut(|style| style.interaction.selectable_labels',
+    '不得再出现全局关闸（ctx.style_mut(...selectable_labels...)）'
+  );
 });
 
 check('学生端交互契约：桌面端专有文案以真实渲染/赋值出现（gui.rs）', () => {
