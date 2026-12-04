@@ -100,6 +100,14 @@ if skipped == 0:
     skipped = sum(1 for case in root.iter("testcase") for _ in case.findall("skipped"))
 print(f"pytest JUnit: tests={tests} failures={failures} errors={errors} skipped={skipped}")
 if failures or errors:
+    # 只打印汇总时 CI 里看不到是哪一个用例：JUnit 有 testcase 名称，失败时
+    # 逐个列出（含 classname::name），避免下一轮还要翻 XML/重跑。
+    for case in root.iter("testcase"):
+        if case.find("failure") is not None or case.find("error") is not None:
+            print(
+                f"  ✗ {case.attrib.get('classname', '')}::{case.attrib.get('name', '')}",
+                file=sys.stderr,
+            )
     print(f"✗ 有用例失败/错误（failures={failures} errors={errors}）", file=sys.stderr)
     raise SystemExit(1)
 if tests < min_tests:

@@ -2216,7 +2216,9 @@ mod tests {
         // 符号链接逃逸：canonicalize 后不在 --banks 内 -> 拒绝（Unix 才能无特权建符号链接）
         #[cfg(unix)]
         {
-            let outside = dir.parent().unwrap().join("safe-bank-outside.json");
+            // 用 canonical 的 root 父目录做目标，避免把「相对目标」写进符号链接：
+            // 相对符号链接会相对于链接所在目录解析，Linux 上会指向不存在的路径。
+            let outside = root.parent().unwrap().join("safe-bank-outside.json");
             std::fs::write(&outside, b"{}").unwrap();
             std::os::unix::fs::symlink(&outside, root.join("link.json")).unwrap();
             let err = safe_bank_path(&root, "link.json").unwrap_err();
