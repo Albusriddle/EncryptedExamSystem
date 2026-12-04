@@ -368,6 +368,158 @@ check('学生页顶栏「离开页面 N 次」文案仍存在', () => {
   has(APP_JS, 'showSwitchCount', '顶栏计数函数');
 });
 
+// ---------------------------------------------------------------- 学生端交互契约（v1.13.0）
+//
+// 背景：`docs/学生端交互规格.md` 把「桌面端与网页端行为/文案/信息架构一致」写成可验收的
+// 契约，但只写文档不做断言，下一次改文案/删按钮就会静默漂掉（v1.11 的接线断言已有前例）。
+// 这里只读源码与文档，不执行桌面端或浏览器；失败时**逐条打印缺失项**，按提示补文案或改文档。
+
+const tryRead = (rel) => {
+  try {
+    return read(rel);
+  } catch {
+    return null;
+  }
+};
+const GUI_SRC = tryRead('crates/client/src/gui.rs');
+const CLIENT_MAIN_SRC = tryRead('crates/client/src/main.rs');
+const BUILDER_MAIN_SRC = tryRead('crates/builder/src/main.rs');
+const ANSWER_SHEET_SRC = tryRead('crates/common/src/answer_sheet.rs');
+const TEACHER_MANUAL = tryRead('docs/教师使用手册.md');
+const SPEC_SRC = tryRead('docs/学生端交互规格.md');
+const WEB_PAGE_SRC = APP_JS + '\n' + INDEX_HTML;
+
+/// 每个条目：[关键词, 为什么必须存在]。
+const SHARED_COPY = [
+  ['交卷', '交卷动作两端一致'],
+  ['已交卷', '交卷后状态两端一致'],
+  ['回看', '回看语义两端一致'],
+  ['答题卡', '答题卡产物两端一致'],
+  ['切屏', '切屏语义两端一致'],
+  ['切屏次数', '切屏计数术语两端一致'],
+];
+
+const DESKTOP_COPY = [
+  ['答题卡已保存到：', '交卷/结束页大字标题'],
+  ['请立即把该文件交给监考老师', '上传提醒'],
+  ['删除它会导致无法再次提交', '删除后果提示'],
+  ['复制路径', '答题卡路径操作按钮'],
+  ['打开所在文件夹', '答题卡路径操作按钮'],
+  ['本机已交卷，不能再次作答', '一机一次提交拦截页'],
+  ['回看试卷', '交卷后回看入口'],
+  ['本场切屏', '冻结切屏次数'],
+  ['（已冻结）', '切屏冻结语义'],
+  ['答题卡未落盘', '未落盘告警'],
+  ['提交账本', '一机一次提交账本'],
+];
+
+const WEB_COPY = [
+  ['交卷后不可再修改', '交卷二次确认'],
+  ['答题卡已封存', '交卷/结束结果'],
+  ['只读回看', '回看模式'],
+  ['重试交卷', '交卷失败恢复入口'],
+  ['重新登录', '会话失效恢复入口'],
+  ['离开页面', '切屏计数展示'],
+  ['正在封存答题卡', '封存中提示'],
+  ['考试已结束', '到点终态'],
+  ['考试已终止', '监考终止终态'],
+];
+
+/// 规格文档必须有的小节（字符串需出现在标题里）。
+const SPEC_SECTIONS = ['状态机', '关键文案表', '已批准差异表', '一致性验收'];
+
+/// 规格文档必须写明的差异维度与边界（§5 / §8）。
+const SPEC_CLAIMS = [
+  ['行为/文案/信息架构一致', '一致性原则'],
+  ['不做像素级一致', '一致性原则'],
+  ['渲染技术', '差异维度'],
+  ['时间来源', '差异维度'],
+  ['交卷落盘方式', '差异维度'],
+  ['文件归属', '差异维度'],
+  ['防护能力', '差异维度'],
+  ['网络错误处理', '差异维度'],
+  ['开考锁', '暂不实现声明'],
+  ['B1', '与 v1.12.0 投放方式重叠的依据'],
+  ['暂不实现', '结论'],
+];
+
+check('学生端交互契约：共享关键词在桌面与网页源码中都存在', () => {
+  const missing = [];
+  if (GUI_SRC === null) missing.push('缺少桌面源码 crates/client/src/gui.rs');
+  for (const [needle, why] of SHARED_COPY) {
+    if (GUI_SRC !== null && !GUI_SRC.includes(needle)) {
+      missing.push('桌面 gui.rs 缺「' + needle + '」（' + why + '）');
+    }
+    if (!WEB_PAGE_SRC.includes(needle)) {
+      missing.push('网页 app.js/index.html 缺「' + needle + '」（' + why + '）');
+    }
+  }
+  if (missing.length) throw new Error('缺失 ' + missing.length + ' 项：\n  ' + missing.join('\n  '));
+});
+
+check('学生端交互契约：桌面端专有文案出现在 gui.rs', () => {
+  if (GUI_SRC === null) throw new Error('缺少桌面源码 crates/client/src/gui.rs');
+  const missing = DESKTOP_COPY.filter(([needle]) => !GUI_SRC.includes(needle)).map(
+    ([needle, why]) => '「' + needle + '」（' + why + '）'
+  );
+  if (missing.length) throw new Error('桌面端缺失 ' + missing.length + ' 项：\n  ' + missing.join('\n  '));
+});
+
+check('学生端交互契约：网页端专有文案出现在 app.js/index.html', () => {
+  const missing = WEB_COPY.filter(([needle]) => !WEB_PAGE_SRC.includes(needle)).map(
+    ([needle, why]) => '「' + needle + '」（' + why + '）'
+  );
+  if (missing.length) throw new Error('网页端缺失 ' + missing.length + ' 项：\n  ' + missing.join('\n  '));
+});
+
+check('学生端交互契约：docs/学生端交互规格.md 含状态机/文案表/差异表/验收小节', () => {
+  if (SPEC_SRC === null) throw new Error('缺少 docs/学生端交互规格.md');
+  const missing = SPEC_SECTIONS.filter((s) => !SPEC_SRC.includes(s));
+  if (missing.length) throw new Error('规格文档缺失小节 ' + missing.length + ' 项：\n  ' + missing.join('\n  '));
+});
+
+check('学生端交互契约：规格文档写明一致性原则、差异维度与开考锁边界', () => {
+  if (SPEC_SRC === null) throw new Error('缺少 docs/学生端交互规格.md');
+  const missing = SPEC_CLAIMS.filter(([needle]) => !SPEC_SRC.includes(needle)).map(
+    ([needle, why]) => '「' + needle + '」（' + why + '）'
+  );
+  if (missing.length) throw new Error('规格文档缺失声明 ' + missing.length + ' 项：\n  ' + missing.join('\n  '));
+});
+
+check('学生端交互契约：focus_lost / --reset-submission / verify-answer-sheet 有实现与文档落点', () => {
+  const missing = [];
+  if (ANSWER_SHEET_SRC === null) {
+    missing.push('缺少 crates/common/src/answer_sheet.rs');
+  } else if (!ANSWER_SHEET_SRC.includes('focus_lost')) {
+    missing.push('答题卡模型缺 focus_lost 字段');
+  }
+  if (GUI_SRC === null) {
+    missing.push('缺少 crates/client/src/gui.rs');
+  } else if (!GUI_SRC.includes('focus_lost')) {
+    missing.push('桌面端 gui.rs 未使用 focus_lost');
+  }
+  if (BUILDER_MAIN_SRC === null) {
+    missing.push('缺少 crates/builder/src/main.rs');
+  } else if (!BUILDER_MAIN_SRC.includes('切屏次数：')) {
+    missing.push('verify-answer-sheet 缺「切屏次数：」输出');
+  }
+  if (CLIENT_MAIN_SRC === null) {
+    missing.push('缺少 crates/client/src/main.rs');
+  } else {
+    for (const flag of ['--reset-submission', '--answers-dir', '--fingerprint']) {
+      if (!CLIENT_MAIN_SRC.includes(flag)) missing.push('客户端缺重置参数 ' + flag);
+    }
+  }
+  if (TEACHER_MANUAL === null) {
+    missing.push('缺少 docs/教师使用手册.md');
+  } else {
+    for (const needle of ['--reset-submission', 'focus_lost']) {
+      if (!TEACHER_MANUAL.includes(needle)) missing.push('教师手册未记录 ' + needle);
+    }
+  }
+  if (missing.length) throw new Error('缺失 ' + missing.length + ' 项：\n  ' + missing.join('\n  '));
+});
+
 // ---------------------------------------------------------------- 汇总
 
 const total = passed + failures.length;
