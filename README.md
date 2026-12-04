@@ -9,7 +9,7 @@
 > **不要把它宣传成「防作弊系统」**：本系统失效的正是作弊面（同场题干可解），不是机密性。
 > 需要**题干保密 / 防伪造答题卡 / 可举证提交**时请用**网页模式**（学生不拿考试包，服务端封存答题卡并写收据）；坚持离线模式则按 R-01～R-04 接受相应边界。
 >
-> 当前版本：**1.13.3**（已发布；`VERSION` / `Cargo.toml` / `admin/pyproject.toml` 三处一致；锁文件与各文档
+> 当前版本：**1.13.4**（已发布；`VERSION` / `Cargo.toml` / `admin/pyproject.toml` 三处一致；锁文件与各文档
 > 「适用版本」标记由 `scripts/bump-version.sh` 派生）。
 
 | 组件 | 技术形态 | 职责 |
@@ -40,7 +40,7 @@
 | `judge` | 判断 | 选项按钮 | ✅ |
 | `fill` | 填空（旧称补全） | 按占位符逐空输入 | ✅（可选「按项给分」） |
 | `fix` | 改错 | 按行号逐条改正 | ✅（可选「按项给分」） |
-| `essay` | 问答 | 多行文本框，5000 字符上限 | ❌ 人工给分 |
+| `essay` | 问答 | 多行文本框；桌面端 **5000 字符上限**（v1.13.4 起计数显示 `N/5000`、到上限提示「超出部分不会保存」，**不再静默截断**；网页端为服务端单题 1 MiB 上限，差异见[学生端交互规格](docs/学生端交互规格.md) §5） | ❌ 人工给分 |
 | `code` | 代码简答 | 等宽多行编辑器 + 行号 + 语法高亮 | ❌ 人工给分 |
 
 - 自动判分在收卷判分页**按题型勾选**启用，默认只勾单选 / 多选 / 判断；填空与改错也能自动判；
@@ -112,6 +112,10 @@
 
 **不支持**：链接、斜体、删除线、嵌套列表、HTML。`![x](https://…)` 不会联网加载，只按文字显示。
 
+> **图片题性能（v1.13.4 起）**：题干解析缓存改为按**总字节预算**（64 MiB），含大图 data URI 的题干也能命中；
+> 同一张图的 BLAKE3 键在解析时只算一次，滚动/重绘不再每帧重新解析整段 base64。纹理缓存仍为 128 MB / 32 张，
+> 图片硬上限仍为 4 MB / 4096 px；详见 [图片使用教程](docs/图片使用教程.md)。
+
 > **加粗不跨行**是为输出示例服务的：一整行只有 `*` / `**` / `***` 的「星号三角形」不会再被下一行
 > 吃掉（v1.9.0 修的正是这个 bug）。
 >
@@ -127,8 +131,9 @@
   - **按大题（section）**：`sections[]`，每个大题固定题库；大题下还可再分「部分（part）」；
 - 同一学生不得同时出现在重叠场次（Rust `check_student_overlap` + Python `_check_student_overlap`）；
 - 打包：每个场次 → 名单内每生一个信封；可选每生 6 位 PIN；可选签名时间令牌；可选「仅教师可查看原卷」（默认勾选 = 学生无回看，取消勾选才允许学生回看）。
+  **发布链闸门（v1.13.4 起）**：`exam-builder build` 默认拒绝把「编译期嵌入了 `K_manifest` 的 client」当 `--stub` 模板（必须用未内嵌的 `stub-template.exe`；逃生阀 `--allow-embedded-stub` 仅限开发排障）；manifest 里的 `file` 只允许 `--banks` 下相对子路径。
 - **离线包分发控制**（v1.12.0 起）：可用 `--no-embed-key` 打包（包内不含 `K_manifest`），开考时由监考投放 `kmanifest.txt`（`--kmanifest-file` / `EXAM_KMANIFEST` / 同目录自动发现），只防「开考前提前拿到包」；配合「不提前发包」的分发流程，见教师手册 6.6 / 6.7。
-- **一机一次提交（离线，v1.13.0 起）**：交卷成功后在本机写「提交账本」三处（用户数据目录 `submitted/`、注册表 `HKCU\Software\EncryptedExamSystem\Submitted`、答题卡同目录隐藏文件）；学生删掉答题卡重启会被「本机已交卷，不能再次作答」拦截。教师可用 `exam-client --reset-submission --kmanifest-file <FILE>` 重置账本（只删账本、不删答题卡；学生界面没有入口；**必须在该学生机、该学生 Windows 账户下执行**，见教师手册 8.7）。边界：三处账本都在本机，本机管理员可清掉，离线无法绝对阻止。
+- **一机一次提交（离线，v1.13.0 起）**：交卷成功后在本机写「提交账本」三处（用户数据目录 `submitted/`、注册表 `HKCU\Software\EncryptedExamSystem\Submitted`、答题卡同目录隐藏文件）；学生删掉答题卡重启会被「本机已交卷，不能再次作答」拦截。教师可用 `exam-client --reset-submission --kmanifest-file <FILE>` 重置账本（只删账本、不删答题卡；学生界面没有入口；**必须在该学生机、该学生 Windows 账户下执行**，见教师手册 8.7）。**v1.13.4 起默认扫描集包含答题卡同目录隐藏账本**；若考试包不在默认位置，请显式加 `--answers-dir <答题卡目录>`（不加时 CLI 会打印「未扫描答题卡目录」警告，此时复查结论不完整）。边界：三处账本都在本机，本机管理员可清掉，离线无法绝对阻止。
 
 ### 1.6 时间门禁
 
@@ -147,17 +152,20 @@
 - 学生用学号（启用 PIN 时再输 PIN）登录；答案每 600 ms 防抖保存一次，**每次保存即加密落盘**；教师机崩溃 / 断电后重登可恢复未交卷答案，刷新页面自动回到原卷；
 - **监考页**（v1.8.0 起）：浏览器打开启动横幅里的 `/monitor?t=…`，可看全场状态，并做 **强制收卷 / 批量收卷 / 终止 / 解除**四个写操作；
 - 监考令牌独立于学生会话，存在 `<答题卡目录>/monitor.token`，不落 cookie；写操作全部记入 `events.jsonl`；
-- **考试内容防护**（v1.11 起）：Windows 学生端窗口**捕获排除**（截屏/录屏变黑，打包页可关，需 Win10 2004+）；学生端与网页均为**学号+场次+实时时间水印**；网页与桌面端题干均**不可选中复制**（网页 `user-select:none` + 复制拦截；桌面端只对**试卷题目区**关闭 egui 的 label 选中：题干/选项/模板不可选中（本版起；作答框除外），学号/场次/网络时间/试卷指纹等元数据、拦截页路径与顶部错误条仍可复制）、网页 `Ctrl+P` 防打印；**切屏记录**（桌面写 `focus-<学号>-<场次>.jsonl`，网页上报后显示在监考页「切屏」列）。定位是**威慑与追溯**，不是安全边界；
+- **考试内容防护**（v1.11 起）：Windows 学生端窗口**捕获排除**（截屏/录屏变黑，打包页可关，需 Win10 2004+）；学生端与网页均为**学号+场次+实时时间水印**；网页与桌面端题干均**不可选中复制**（网页 `user-select:none` + 复制拦截；桌面端只对**试卷题目区**关闭 egui 的 label 选中：题干/选项/模板不可选中（本版起；作答框除外），学号/场次/网络时间/试卷指纹等元数据、拦截页路径与顶部错误条仍可复制）、网页 `Ctrl+P` 防打印；**切屏记录**（桌面写 `focus-<学号>-<场次>-<试卷指纹前8位>.jsonl`，网页上报后显示在监考页「切屏」列）。定位是**威慑与追溯**，不是安全边界；
 - **切屏次数随卡封存**（v1.13.0 起）：桌面端交卷 / 到点冻结、网页端服务端封存答题卡时，把当时的「离开窗口 / 离开页面」累计次数写入答题卡可选字段 `focus_lost`（答题卡版本仍为 2；旧卡按 0 读；0 不写盘）；封存后计数冻结，`exam-builder verify-answer-sheet` 在 >0 时显示「切屏次数：N（考试期间离开窗口/页面）」。仍只作考务参考，不自动判罚；
-- **学生端交互规格**（v1.13.0 起）：桌面离线端与网页端的状态机、关键文案、信息架构按 [学生端交互规格](docs/学生端交互规格.md) 验收（明确「行为/文案/信息架构一致，不做像素级一致」）；`scripts/test-frontend.mjs` 有对应契约断言（v1.13.1 起断言真实渲染/赋值、剥离注释与测试段，并带 2 条变异自测；发布预检第 13 节强制执行）；
+- **学生端交互规格**（v1.13.0 起）：桌面离线端与网页端的状态机、关键文案、信息架构按 [学生端交互规格](docs/学生端交互规格.md) 验收（明确「行为/文案/信息架构一致，不做像素级一致」）；`scripts/test-frontend.mjs` 有对应契约断言（v1.13.1 起断言真实渲染/赋值、剥离注释与测试段，并带 **3 条**变异自测；v1.13.4 起另含 `node --check` 语法门禁、全仓合并冲突标记扫描与复制范围/终态/时间窗等行为断言；发布预检第 13 节强制执行）；
+- **网页端交互收口**（v1.13.4 起）：填空 / 改错改为**结构化输入**（填空每空一格、改错每处「行号 + 改为」，旧包缺 `blank_count` 时退回带常驻格式说明的文本输入），格式错误**明确报错而不是静默 0 分**；登录时间窗外与「学号或 PIN 不正确」分开提示（列出场次时间；**仍计入按学号限速**）；到点自动交卷终态显示「考试已结束」；防复制只拦题目区，登录地址 / 错误横幅 / 终态页可复制；监考页「终止 → 解除」可达，无 `--roster` 时被终止学生仍显示为 blocked 行；不支持 `<dialog>` 的旧浏览器降级为 `window.confirm` 或明确提示；
 - **网页回看到点收起**（v1.13.1 起）：允许学生回看时，交卷后的只读回看页在本地时钟（按服务端时间校准）到达结束时间后自动切到「考试已结束」终态，卷面不再显示；不再停在回看页等会话失效；
+- **网页考试与监考页补充（v1.13.4 起）**：监考页写操作状态机修正——「终止」后行仍可「解除」、计数与表格一致、`persisted=false`/审计写盘失败会页面告警、终止可填原因；服务端加请求头 5 s / 单请求 10 s 总时限、全局连接上限 512（`--max-conns`）、每 IP 并发默认 64（`--max-conns-per-ip`，可调）与按学生保存限速（60 次/5 秒）；学生主动交卷（默认策略）后会话立即失效、监考强制收卷保留会话供页面切终态；`.eea` 落盘后收紧 ACL 并校验导出文件名白名单；TLS 自检改用校准时钟并可 `--tls-check-host` 限定自检地址；
 - 与网页模式相关的风险 **R-05 / R-06** 已记入 [风险接受记录](docs/风险接受记录.md)，属**已接受、未修复**，不是「已修复」。
 
 ### 1.8 收卷、判分、审计
 
 - 答题卡 `.eea` 加密落盘，文件名 `answers-<学号>-<场次>-<试卷指纹前8位>.eea`；
-- **桌面端交卷 / 结束页显示答题卡路径**（路径显示 v1.13.0 起；QQ 交卡三步指引本版起，见发版说明）：大字显示 `答题卡已保存到：<完整路径>` 与「接下来这样交卡：①打开 QQ 群，看群中的答题卡提交链接；②点开链接，在页面里上传 `.eea`；③看到页面提示上传成功再离开考场」（提示明确「不要用 QQ 直接发文件」与删除后果），并提供「复制路径」「打开所在文件夹」按钮；**首次进入锁定页且已冻结、已落盘时自动打开答题卡文件夹并复制完整路径（仅一次；失败时显示原因）**——剪贴板会被这条完整路径覆盖；答题卡未落盘或已落盘但文件被删除/隔离时红字告警（后者给「重试保存」），监考需逐台核对文件已交；
-- 教师端批量校验，**必须选择学生端包**（否则无法证明答题卡绑定了本包原卷）；
+- **桌面端交卷 / 结束页显示答题卡路径**（路径显示 v1.13.0 起；交卡指引 v1.13.3 起，v1.13.4 改中性文案）：大字显示 `答题卡已保存到：<完整路径>` 与 `branding.json` 的 `answer_submit_hint`：「**交卷后请按监考要求提交答题卡：①如监考提供了群里的答题卡提交链接，请打开链接，在页面里上传这份 `.eea` 文件（在自动打开的文件夹或下方路径里）；②看到页面提示上传成功再离开考场（有疑问举手找监考老师）；③如监考要求现场交卡，请按监考要求把这份 `.eea` 交给监考老师。不要用 QQ 直接发文件；删除它会导致无法再次提交。**」（**不把 QQ 写成必经路径**，第①步是条件句、第③步是现场交卡），并提供「复制路径」「打开所在文件夹」按钮（复制成功显示绿字「✓ 已复制路径（可粘贴到提交页）」，v1.13.4 起）；**首次进入锁定页且已冻结、已落盘时自动打开答题卡文件夹并复制完整路径（每张答题卡只自动定位一次：成功后写入与答题卡同目录的持久标记 `.revealed`，换卷/新卡才会再次触发；失败时显示原因）**——剪贴板会被这条完整路径覆盖；答题卡未落盘 / 文件被删除 / 整卡超限未能自动交卷时红字告警（后两者给「重试保存」/ 现场处理提示与卡路径），监考需逐台核对文件已交。**高风险考试按现场收卡流程执行**（学生按监考要求把 `.eea` 交给监考，不依赖群链接），见教师手册 6.4 / 8.1；
+- 教师端批量校验，**必须选择学生端包**（否则无法证明答题卡绑定了本包原卷；v1.13.4 起输入框标签即「学生端包（必选，用于绑定校验）」，主密钥必须是 64 位十六进制，校验中可取消；判分按答题卡所属场次解析题库，不同场次可用相同题目 ID，同场次跨库重复会被拒绝）；
+- 管理端健壮性（v1.13.4 起）：所有危险确认默认「否」（回车不执行危险操作）；保存前先校验、坏工程可从 `.bak` 恢复；外部题库逐条错误、畸形文件不再整批崩；收据验签原因中文化并支持跨机验签；损坏卡交卷时间显示「交卷时间异常」；大题库难度 DP 超上限时用近似校验并提示；导出 CSV 防公式注入；监考令牌默认遮罩；`--dump-ui` 缺参给可行动报错；
 - 缺考名单（已交卷 / 未交卷 / 缺考 / 校验失败 / 名单外）、**五份成绩 CSV + `说明.txt`** （明细 / 汇总 / 未判分 / 全量 / 考生成绩表；`说明.txt` 为 `utf-8-sig`）；
 - 审计菜单：签发答题卡收据（Ed25519）、验证收据、备份 / 恢复收据私钥、考后查看原卷；
 - **网页模式服务端答题卡收据**（v1.12.0 起）：服务端封存每张 `.eea` 时写 `<答题卡目录>/receipts.jsonl`（哈希链）；`exam-builder verify-receipts` 可离线校验「封存后未改 / 目录与清单一致 / 与包内原卷绑定」，退出码 0/2。
@@ -175,7 +183,9 @@
 - 答题卡不是明文；
 - 工程文件默认口令加密（`EESPROJ3`，兼容读取 `EESPROJ2`；Argon2id + AES-256-GCM）；主密钥可导出 `.eekey` 加密备份；
 - 时间门禁失败即拒绝；
-- 网页状态文件权限收紧：Windows 受保护 DACL（仅当前用户）、Unix `0600`；
+- 发布链闸门（v1.13.4 起）：打包前扫描学生端模板不得内嵌 `K_manifest`（`EXAMKEY:EMBEDDED`）、三个 exe 版本必须与 `VERSION` 一致、全仓不得有未解决合并冲突标记；`builder` 的 manifest `file` 只允许 `--banks` 下相对子路径（拒绝绝对路径 / `..` / 符号链接逃逸）；
+- 网页服务端加固（v1.13.4 起）：请求头 5 s / 单请求 10 s 总时限、并发连接 512、每 IP 并发默认 64（可调）、按学生保存限速（60 次/5 秒，按学号+场次）、单题 1 MiB / 整卡 16 MiB 上限前移；交卷（默认策略）后会话 token 即时吊销；
+- 网页状态文件权限收紧：Windows 受保护 DACL（仅当前用户）、Unix `0600`；答题卡 `.eea` 落盘后同样收紧 ACL，状态文件中的导出文件名按白名单校验（v1.13.4 起）；
 - 网页登录限速按**真实对端 IP** 分桶（默认 60 次/分钟，可配置）；监听地址可只绑局域网网卡；
 - 代码高亮只影响显示，不执行代码。
 
@@ -217,13 +227,13 @@
 
 语言下拉框与「自动识别语言」按钮需 **v1.3.0+** 学生端；`samples` 示例块需 **v1.9.0+** 学生端；学生端题号旁的 `#题库ID` 显示为 **v1.10.0** 新增（桌面端与网页端都有）。
 
-> **本版（v1.10.0）的三个关键变化**：Linux 原生运行 / AppImage / 默认示例题库（Linux 产物不随 GitHub Release 分发）；学生端题号旁显示 `#题库ID`（桌面端与网页端）；`exam-builder` 移除命令行 `--master`（master 只走 `EXAM_MASTER` 或 `--master-file`）。
+> **v1.10.0 起的三个关键变化**（历史说明）：Linux 原生运行 / AppImage / 默认示例题库（Linux 产物不随 GitHub Release 分发）；学生端题号旁显示 `#题库ID`（桌面端与网页端）；`exam-builder` 移除命令行 `--master`（master 只走 `EXAM_MASTER` 或 `--master-file`）。
 
 ---
 
 ## 4. 快速开始（教师）
 
-1. Windows 从 GitHub Release 下载 `ExamAdmin-<版本>-windows.zip` 并解压； Linux 从源码构建，或从 GitHub Actions 的 `linux-appimage` job 下载 `exam-admin-linux-appimage` 制品（内含 AppImage；见 [Linux 桌面指南](docs/arch-linux.md)）——**Linux 产物不随 Release 分发**；
+1. Windows 从 GitHub Release 下载 `ExamAdmin-v<版本>-windows.zip`（v1.13.4 起资产名统一带 `v`，与 tag 一致）并解压； Linux 从源码构建，或从 GitHub Actions 的 `linux-appimage` job 下载 `exam-admin-linux-appimage` 制品（内含 AppImage；见 [Linux 桌面指南](docs/arch-linux.md)）——**Linux 产物不随 Release 分发**；
 2. Windows 双击 `ExamAdmin/ExamAdmin.exe`（保留整个文件夹）；Linux 在文件属性中允许执行，然后双击 AppImage，可从「帮助 → 创建桌面启动器」添加应用菜单入口；
 3. **[题库]** 默认已加载数学、英语与题型展示示例（3 库 14 题）；可直接试用，正式考试请先移除示例再导入自己的题库（可多选）；
 4. **[学生]** 粘贴学号（每行一个）或按班级维护；
@@ -239,7 +249,7 @@
 - 双击学生端 `.exe`（Windows）或 `.AppImage`（Linux；先允许执行），输入学号（启用 PIN 时再输入 6 位 PIN）；题号旁会显示 `#题库ID`——它是**题目**的 `id`（如 `#q16`），不是导入时填的**题库 ID**（`exam_id`，用作文件名）；
 - 等待网络时间校验（至少 2 个时间源成功）；作答 → 交卷（**再点一次确认，5 秒内有效**；另有「取消」按钮）；
 - 答题卡自动加密保存在学生包同目录；不可写时 Windows 回退 `%LOCALAPPDATA%\ExamSystem\answers\`， Linux 回退 `${XDG_DATA_HOME:-~/.local/share}/ExamSystem/answers/`；
-- 交卷 / 到点冻结后，页面会**大字显示答题卡的完整路径**（路径显示 v1.13.0 起）与「接下来这样交卡：①打开 QQ 群，看群中的答题卡提交链接；②点开链接，在页面里上传 `.eea`；③看到页面提示上传成功再离开考场」（QQ 交卡三步指引本版起，见发版说明；提示明确「不要用 QQ 直接发文件」与删除后果）；**首次进入锁定页且已冻结、已落盘时自动打开答题卡文件夹并复制完整路径（仅一次；失败时显示原因）**，剪贴板会被这条完整路径覆盖；按监考要求把 `.eea` 交走；答题卡未落盘时页面是红字告警；
+- 交卷 / 到点冻结后，页面会**大字显示答题卡的完整路径**（路径显示 v1.13.0 起）与 `branding.json` 的同一条中性交卡指引（v1.13.4 起）：**交卷后请按监考要求提交答题卡**（①有群链接才按链接上传 `.eea`；②看到上传成功再离开；③现场交卡按监考要求交给老师；不要用 QQ 直接发文件；删除它会导致无法再次提交）；**首次进入锁定页且已冻结、已落盘时自动打开答题卡文件夹并复制完整路径（每张答题卡只自动定位一次：成功后写入与答题卡同目录的持久标记 `.revealed`，换卷/新卡才会再次触发；失败时显示原因）**，剪贴板会被这条完整路径覆盖；按监考要求把 `.eea` 交走（**高风险考试为现场收卡**）；答题卡未落盘时页面是红字告警；
 - 若教师允许，交卷后可在结束时间前只读回看。
 
 ---
@@ -269,9 +279,9 @@ bash scripts/build-linux.sh --package
 # Rust：common / builder / client / server
 cargo build --release --workspace
 
-# 管理端（开发态直接跑）
+# 管理端（开发态直接跑；--extra build 提供 PyInstaller，打包必需）
 cd admin
-uv sync --extra gui --group dev
+uv sync --extra gui --extra build --group dev
 uv run python -m app.main
 ```
 
@@ -288,11 +298,20 @@ cd .. && bash scripts/make-release-zip.sh <版本>
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
-bash scripts/run-admin-tests.sh            # Windows 上按 JUnit 结论，避免 Qt teardown 127/139 误判
+bash scripts/run-admin-tests.sh            # Windows 上按 JUnit 结论，避免 Qt teardown 127/139 误判；v1.13.4 起断言用例数/skipped 基线
 cd admin && uv run ruff check . && uv run ruff format --check .
-cd .. && bash scripts/verify-embed.sh
-bash scripts/preflight-release.sh          # 加 --full 连管理端打包一起查
+cd .. && uv run --project admin ruff check scripts
+python scripts/bump_version.py --check     # 17 个文件 / 16 个版本标记（以脚本输出为准）
+bash scripts/check-release-hygiene.sh              # 全仓合并冲突标记扫描（v1.13.4 起；CI/preflight/release 同款）
+node scripts/test-frontend.mjs             # 前端契约 + 变异自测 + node --check 语法门禁
+bash scripts/verify-embed.sh
+bash scripts/preflight-release.sh          # 加 --full 连管理端打包与 ZIP 一起查
 ```
+
+> **v1.13.4 起发布门禁与 CI 对齐**：`release.yml` 打 tag 时不再只校验三处版本，而是同时跑
+> `bump_version --check`、前端自测、marker scan、`verify-embed`、fmt/clippy 与依赖 `--locked`；
+> 发布后核对 4 件资产（zip + 两个 exe + `SHA256SUMS.txt`）与 `SHA256SUMS.txt`/GitHub digest 一致。
+> 提交前清单里若漏掉 `scripts/` 的 ruff 或前端自测，就会出现「本地绿、CI 红」——以 CI 为准。
 
 ---
 
@@ -315,8 +334,10 @@ tools/bank_qc/       题库门禁与难度评分（verify_bank / score_bank）
 schemas/             题库 / manifest 的 JSON Schema（由 pydantic 生成，有漂移检查）
 scripts/             build-linux / run-admin / verify-embed / preflight-release / make-release-zip /
                      run-admin-tests / smoke-answers / smoke-web / smoke-appimage / smoke-monitor /
-                     smoke-tls-cert / drill-web / bump-version
-licenses/            LGPL-3.0 / GPL-3.0 / ISC 全文
+                     smoke-tls-cert / drill-web / test-frontend.mjs / release_body.py /
+                     bump_version.py / check-release-hygiene.sh
+licenses/            LGPL-3.0 / LGPL-2.1 / GPL-3.0 / ISC / OFL-1.1-Noto 与 AppImage runtime 相关全文
+                     （完整清单以 `ls licenses/` 与 THIRD-PARTY-NOTICES 为准；`build_exe.py` 会强制要求全部随包）
 worker/              Cloudflare Worker 时间服务（只有空的 `worker/src`，未实现）
 ```
 
@@ -327,28 +348,37 @@ worker/              Cloudflare Worker 时间服务（只有空的 `worker/src`�
 
 ---
 
-## 8. 测试与验证基线（v1.13.3）
+## 8. 测试与验证基线（v1.13.4）
 
 | 项 | 基线 |
 |---|---|
-| Rust | 数量以当次 `cargo test` 输出为准；v1.13.3 基线：Windows **570 passed**（本机实测；common 166 / builder 29 / client 211 / server 164），Linux 以 CI 输出为准 |
-| Python | 数量以当次 `pytest` 输出为准；v1.13.3 基线：Windows **567 passed + 9 skipped**（PySide6 offscreen；跳过项为 Linux 专属/权限语义用例） |
-| 密钥嵌入端到端 | `scripts/verify-embed.sh` 17 项 |
-| 发布预检 | `scripts/preflight-release.sh` 20 项（非 `--full`；含网页冒烟、监考页冒烟与第 13 节前端自测） |
-| 前端自测 | `node scripts/test-frontend.mjs` **46 项**（纯函数 + 真实渲染契约断言 + 变异自测；进 CI `web-smoke` 与发布预检第 13 节） |
-| CI | 9 个 job：`rust` / `python` / `linux-appimage` / `release-preflight` / `admin-package` / `e2e` / `secret-scan` / `tools-scripts` / `web-smoke` |
+| Rust | 数量以当次 `cargo test` 输出为准；v1.13.4 基线：Windows **654 passed**（本机实测；builder 36（28+8）/ client 245 / common 182 / server 191），Linux 以 CI 输出为准 |
+| Python | 数量以当次 `pytest` / `run-admin-tests.sh` 输出为准；v1.13.4 基线：Windows **658 passed + 9 skipped**（JUnit tests=667、0 failed；PySide6 offscreen；跳过项为 Linux 专属/权限语义用例）。`run-admin-tests.sh` 按 JUnit 断言「tests ≥ 576、skipped ≤ 9」，依赖回退导致整批 skip 会变红 |
+| 密钥嵌入端到端 | `scripts/verify-embed.sh`：v1.13.4 基线 **18 项**（新增「发布用 client 必须是 PLAIN 模板、未内嵌 `K_MANIFEST`」断言），以脚本末行为准 |
+| 发布预检 | `scripts/preflight-release.sh`：v1.13.4 起：非 `--full` **28 项通过 + 1 项跳过**（跳过 = 管理端 PySide6 打包，汇总行显式打印；发布门禁要求 0 跳过）；`--full` **33 项**、0 跳过。脚本内有预期项数断言（PASS+SKIP 必须等于预期），跳过项单独计数；发布门禁（CI `release-preflight` / release `release-gate`）要求 **0 跳过** |
+| 前端自测 | `node scripts/test-frontend.mjs`：v1.13.4 基线 **68 项**（含 `node --check`、全仓 marker scan、复制范围/终态/登录时间窗/填空改错结构/`<dialog>` 降级等行为断言；以脚本末行为准） |
+| 冲突标记 | 全仓 `<<<<<<<` / `=======` / `>>>>>>>` 扫描必须为 **0**（v1.13.4 起进 CI、preflight、release 与 `make-release-zip.sh`；排除 `target/`、`.venv/` 与临时检视报告） |
+| CI | 9 个 job：`rust` / `python` / `linux-appimage` / `release-preflight` / `admin-package`（v1.13.4 起追加 Windows 教师 ZIP 生成与结构断言） / `e2e` / `secret-scan` / `tools-scripts` / `web-smoke` |
 
 > 数字会随提交变化，**以 CI 与脚本输出为准**。发布预检的项数看脚本最后一行
 > 「✓ 发布预检通过（N 项）」；测试数量看 `cargo test` / `pytest` 的统计行。
+> **release 工作流（v1.13.4 起）**也跑 `bump_version --check` / 前端自测 / marker scan / `verify-embed`，
+> 不再出现「CI 绿但 tag 发出去的包没跑过这些门禁」的缺口。
+>
+> **v1.13.4 的 CI 变化**：`admin-package` 追加以同一脚本生成教师 ZIP 并断言结构（顶层单目录、
+> 三个 exe、docs/licenses 份数、`--version`）；pytest 统一改为调用 `scripts/run-admin-tests.sh`
+> （单一来源 + JUnit 数量基线，而不是各 job 各写一套）；`tools-scripts` 增加 `bash -n` 全脚本语法门禁与
+> `check-release-hygiene.sh`；`e2e` 的 4 条负向用例同时断言**退出码与拒绝原因关键字**（不再「任意非零退出即算拒绝」）。
+> `SHA256SUMS.txt` 含 3 行（zip + 两个 exe，不含自身），Release 共 4 件资产。
 
 ---
 
 ## 9. 发布包结构
 
-Windows ZIP 解压后的 `ExamAdmin-<版本>/`（Linux ZIP 的入口结构相同，程序改用 Linux 文件名）：
+Windows ZIP 解压后的 `ExamAdmin-v<版本>/`（v1.13.4 起 ZIP 与解压目录统一带 `v`；Linux ZIP 的入口结构相同，程序改用 Linux 文件名且同样带 `v`）：
 
 ```text
-ExamAdmin-<版本>/
+ExamAdmin-v<版本>/
 ├── 开始这里.md              ← 第一步该看什么
 ├── 使用说明.md              ← 完整手册（即《教师使用手册》）
 ├── 风险接受记录.md          ← 随包分发的安全决策
@@ -373,7 +403,7 @@ ExamAdmin-<版本>/
 - **发布包根目录不含本 `README.md`**（它只面向仓库读者）；包内可见的入口是 `开始这里.md` 与 `使用说明.md`；
 - `示例题库/` 是可**手动导入**的文件（包括图片题示例），不是新工程自动加载的内置示例。两者都仅供演练，**不满足出题口径**：对 `示例题库/` 跑 `verify_bank.py` 会得到 `FAIL`，这是预期结果；
 - 内置默认示例是 `banks/demo/` 的 **3 库 14 题**；包内 `示例题库/` 是另一套 **3 库 11 题**（`exam_id` 不同），**不要同时导入**；
-- zip 旁边附带 `SHA256SUMS.txt`；`make-release-zip.sh` 构建时会自动检查包内**所有 `.md`** 的相对链接，有死链直接失败（代码围栏数量不成对也会失败）。
+- zip 旁边附带 `SHA256SUMS.txt`（**3 行** = zip + 两个 exe，不含自身；Release 共 **4 件**资产）；`make-release-zip.sh` 构建时会自动检查包内**所有 `.md`** 的相对链接与未解决合并冲突标记，有死链/冲突标记直接失败（代码围栏数量不成对也会失败）。
 
 ---
 
@@ -383,9 +413,12 @@ ExamAdmin-<版本>/
 |---|---|
 | 真机 30–50 台演练 | 脚本能力在（`drill-web.sh` 无人数上限，CI 只跑 12 人）；**真机规模需要现场组织**，历来由使用方在开考前自行演练 |
 | 浏览器本地草稿（IndexedDB） | 未做：服务端是唯一权威副本，现在只靠 `keepalive` 补「关页前最后 0–600 ms」；断网期间未同步的那几题会丢 |
-| 静态资源 keep-alive | 未做：每个资源单独建连（一次页面加载约 6–7 次 TLS 握手）。局域网 TLS 1.3 只需 1 RTT，收益与「改连接模型」的风险不匹配；第三方 vendored 资源（`codemirror` / `clike` / `python`）已允许缓存 1 小时 |
+| 静态资源 keep-alive | 未做：每个资源单独建连（一次页面加载约 6–7 次 TLS 握手）。局域网 TLS 1.3 只需 1 RTT，收益与「改连接模型」的风险不匹配；第三方 vendored 资源（`codemirror` / `clike` / `python`）已允许缓存 1 小时。v1.13.4 起连接上限提到 512、按 IP 并发 16、请求头/单请求加总时限，缓解「单机占满连接」但没有消除首屏握手放大 |
 | 地址通告依赖本机探测 | 默认取「默认路由网卡」地址；隔离网 / 无默认路由 / 虚拟网卡（Tailscale、VMware、WSL）优先时会探测失败或给出不可达地址——**必须**用「学生访问地址」或 `--advertise-host` 指定，见手册 7.8 |
-| 考试内容防护不是安全边界 | 截图防护只对 **Windows 10 2004+ 桌面学生端**生效且可被教师关闭；**手机拍照不可防**；Linux 桌面无可靠防截屏；网页端截屏不可防、防复制/防打印可被 DevTools 绕过；切屏只记录不判罚。详见 [安全边界](docs/安全边界与威胁模型.md) 第 16 节 |
+| 考试内容防护不是安全边界 | 截图防护只对 **Windows 10 2004+ 桌面学生端**生效且可被教师关闭；**手机拍照不可防**；Linux 桌面无可靠防截屏；网页端截屏不可防、防复制/防打印可被 DevTools 绕过（网页端 v1.13.4 起防复制只拦题目区，登录地址/错误横幅/终态页可复制——这是排障需要，不是防护增强）；切屏只记录不判罚。详见 [安全边界](docs/安全边界与威胁模型.md) 第 16 节 |
+| 桌面端可访问性边界 | 桌面端选项 v1.13.4 起支持键盘（Tab 聚焦 + 空格/回车选择、焦点环），但 eframe 未启用 `accesskit` 时**读屏播报不完整**；题号卡仍以鼠标点击为主。行动不便/读屏学生请优先网页模式（原生控件 + `aria`） |
+| 问答长度两端口径不同 | 桌面端 5000 字符（v1.13.4 起计数 + 超限提示、不静默截断）；网页端只有服务端单题 1 MiB 上限，没有 5000 字符控件。差异已登记[学生端交互规格](docs/学生端交互规格.md) §5；同一答案在两端的结果可能不同，跨端验收时按规格执行 |
+| 网页监考页旧浏览器 | 监考页确认框依赖 `<dialog>`；v1.13.4 起不支持的浏览器会降级 `window.confirm` 或明确提示。教师机浏览器版本受学校环境约束，建议新版 Chrome/Edge/Safari |
 | 离线提交账本可被清除 | 「一机一次提交」的三处账本都在本机（用户目录 / 注册表 / 答题卡同目录隐藏文件）：本机管理员可以删、换机器/反编译也能绕。它只挡「交卷后随手删卡重考」，不是防重放的安全边界；强防重考请用网页模式或监考流程 |
 | 重置必须在该学生账户下执行 | `--reset-submission` 清的用户目录账本与 `HKCU` 注册表账本**按当前登录账户隔离**：必须在**该学生机、该学生的 Windows 账户**下执行；用教师/管理员账户执行会「零删除」而学生仍被拦。见教师手册 8.7 |
 | 旧版工具复核会丢 `focus_lost` | 答题卡 `focus_lost` 是 v1.13.0 新增的可选字段：**旧版 builder / 校验工具读取时看不到它，重存答题卡则会静默丢掉这次切屏次数**（卡仍能打开）。复核请用 v1.13+ 的 `exam-builder`，不要用旧客户端重存已交卷的卡，见教师手册 8.2 |
@@ -419,7 +452,7 @@ ExamAdmin-<版本>/
 
 ## 12. 许可与致谢
 
-本项目代码以 **Apache License 2.0** 发布（仓库根 `LICENSE`，发布包内为 `ExamAdmin/LICENSE`）。第三方组件许可见 `THIRD-PARTY-NOTICES.md`，随包附 `licenses/LGPL-3.0.txt`、 `licenses/GPL-3.0.txt`（PySide6 / Qt 为 LGPL-3.0）与 `licenses/ISC.txt`（`exam-server` 静态链接的 `ring` 为 Apache-2.0 AND ISC）。
+本项目代码以 **Apache License 2.0** 发布（仓库根 `LICENSE`，发布包内为 `ExamAdmin/LICENSE`）。第三方组件许可见 `THIRD-PARTY-NOTICES.md`；发布包附 `licenses/` 下的**全部许可全文**（LGPL-3.0 / LGPL-2.1、GPL-3.0、ISC、OFL-1.1-Noto 与 AppImage runtime 相关许可；`buildtools/build_exe.py` 会强制要求它们随包，缺一个就打包失败。完整清单以 `ls licenses/` 为准，不要只看本文的举例）。
 
 - 创始人 / 仓库作者：[AlbusRiddle](https://github.com/Albusriddle)
 - 部分创意支持：[Stone](https://github.com/stone6060)

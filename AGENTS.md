@@ -36,8 +36,11 @@
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace                     # 必须全部通过
-bash scripts/run-admin-tests.sh            # 必须全部通过（Windows 上按 JUnit 结论，避免 Qt teardown 127/139 误判）
+bash scripts/run-admin-tests.sh            # 必须全部通过（Windows 上按 JUnit 结论，避免 Qt teardown 127/139 误判；v1.13.4 起断言用例数/跳过数基线）
 (cd admin && uv run ruff check . && uv run ruff format --check .)
+uv run --project admin ruff check scripts  # scripts/ 静态检查，与 CI 对齐
+bash scripts/check-release-hygiene.sh      # 全仓合并冲突标记 / 敏感输出名 / stub 内嵌密钥
+node scripts/test-frontend.mjs             # 前端契约 + node --check + 变异自测
 bash scripts/verify-embed.sh               # 全过
 bash scripts/preflight-release.sh          # 全过
 ```
@@ -158,12 +161,14 @@ bash scripts/preflight-release.sh          # 全过
 - 发布流程：
   1. 先在 `docs/release-notes.md` 写好新版本的 `## 更新摘要（vX.Y.Z）` 小节，再跑
      `bash scripts/bump-version.sh <版本>`——它同步 **5 个版本文件**（`VERSION` / `Cargo.toml` /
-     `admin/pyproject.toml` / `admin/uv.lock` / `Cargo.lock`）与 **15 个文件里的标记位**
+     `admin/pyproject.toml` / `admin/uv.lock` / `Cargo.lock`）与 **12 个标记文件里的 16 处标记位**
      （各文档「适用版本 / 当前版本 / 基线小节」），历史叙述不会被改；
-     一致性由发布预检第 7 步的 `bump_version --check` 把关
+     一致性由发布预检第 7 步的 `bump_version --check` 把关（**以脚本打印的「17 个文件」为准**，
+     新增标记文件时不要手改这里的数字口径）
   2. 全量验证全绿，并**推送 commit 后等 CI 全绿**（尤其是 Windows 的 admin-package job）
   3. `git tag v<版本>` 并推送 tag
-  4. 等 `release` 工作流完成，**核对资产齐全**（zip + 两个 exe）
+  4. 等 `release` 工作流完成，**核对资产齐全**（`ExamAdmin-v<版本>-windows.zip` + `exam-builder.exe` +
+     `stub-template.exe` + `SHA256SUMS.txt`，共 4 件；发布说明与架构文档同口径）
 - 只改文档时 **不需要** 发新版本，直接提交推送即可。
 
 ---

@@ -1,6 +1,6 @@
 # Arch Linux：原生构建与使用
 
-> 适用版本：**v1.13.3**。Linux 原生运行、AppImage 与示例题库默认加载**已包含在 v1.10.0 中**，
+> 适用版本：**v1.13.4**。Linux 原生运行、AppImage 与示例题库默认加载**已包含在 v1.10.0 中**，
 > 属于该版本正式发布的能力。但 Linux 产物**不随 GitHub Release 分发**：请从源码构建，
 > 或从 CI 的 `linux-appimage` 制品获取（见第 3 节）。
 
@@ -76,9 +76,9 @@ bash scripts/build-linux.sh --appimage
 
 | 文件 | 用途 |
 |---|---|
-| `dist/ExamAdmin-<版本>-x86_64.AppImage` | 教师桌面程序 |
+| `dist/ExamAdmin-<版本>-x86_64.AppImage` | 教师桌面程序（AppImage 沿用不带 `v` 的历史命名；v1.13.4 起 ZIP 统一带 `v`，两者待下一轮统一） |
 | `dist/stub-template-x86_64.AppImage` | 学生端模板，**不是考试包**，不能直接发给学生 |
-| `dist/ExamAdmin-<版本>-linux.zip` | 传统目录式教师包；用 `--appimage` 构建时也包含学生 AppImage 模板 |
+| `dist/ExamAdmin-v<版本>-linux.zip` | 传统目录式教师包；用 `--appimage` 构建时也包含学生 AppImage 模板（v1.13.4 起 ZIP 版本号带 `v`，与 Release 命名一致） |
 
 ### 3.1 教师与学生的操作
 
@@ -113,7 +113,7 @@ AppImage runtime 固定在上游发布 `20251108`，只使用未超限且 SHA-25
 bash scripts/build-linux.sh --package
 ```
 
-解压 `dist/ExamAdmin-<版本>-linux.zip`，进入 `ExamAdmin/` 运行 `./ExamAdmin`；整个目录要一起保留，特别是 `_internal/`。原生学生模板是旁边的 `stub-template`。这种分发方式依赖目标机的系统库与 glibc；裸 ELF 学生端还需要系统 CJK 字体。不要把 Windows 与 Linux 的发布目录混用。
+解压 `dist/ExamAdmin-v<版本>-linux.zip`，进入 `ExamAdmin/` 运行 `./ExamAdmin`；整个目录要一起保留，特别是 `_internal/`。原生学生模板是旁边的 `stub-template`。这种分发方式依赖目标机的系统库与 glibc；裸 ELF 学生端还需要系统 CJK 字体。不要把 Windows 与 Linux 的发布目录混用。
 
 ## 4. Wayland、X11 与字体
 
@@ -176,6 +176,8 @@ cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo test --locked --workspace
 bash scripts/run-admin-tests.sh
 (cd admin && uv run --locked ruff check . && uv run --locked ruff format --check .)
+python scripts/bump_version.py --check
+bash scripts/check-release-hygiene.sh          # 全仓冲突标记 / 敏感输出名 / stub 内嵌密钥
 bash scripts/verify-embed.sh
 bash scripts/preflight-release.sh
 bash scripts/smoke-web.sh
