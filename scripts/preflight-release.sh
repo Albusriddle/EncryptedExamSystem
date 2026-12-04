@@ -287,6 +287,23 @@ else
 fi
 rm -f "$WEBLOG"
 
+# ---------------------------------------------------------------- 13. 前端自测
+
+# 学生端 / 监考页前端自测（纯函数 + 契约断言）此前只在 CI 的 web-smoke 里跑，发布预检
+# 不覆盖：改学生端文案、把事件接线删掉，本地 preflight 仍然全绿。这里补上（19 → 20 项）。
+head_ "13. 前端自测（学生端 / 监考页）"
+FELOG="$ROOT/target/preflight-frontend.log"
+if command -v node >/dev/null 2>&1; then
+  if node "$ROOT/scripts/test-frontend.mjs" >"$FELOG" 2>&1; then
+    ok "前端自测通过（纯函数 + 真实渲染契约 + 变异自测）"
+  else
+    bad "前端自测失败：$(tail -3 "$FELOG" | tr '\n' ' ')"
+  fi
+else
+  bad "缺少 node，无法跑前端自测（scripts/test-frontend.mjs）"
+fi
+rm -f "$FELOG"
+
 # ---------------------------------------------------------------- 汇总
 
 echo

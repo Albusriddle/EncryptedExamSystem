@@ -60,12 +60,41 @@ function hasNot(text, needle, label) {
   if (text.includes(needle)) throw new Error((label || '') + ' 不应包含 ' + JSON.stringify(needle));
 }
 
-// 注释里会写「原来读的是 counts.roster_known」这类历史说明——静态断言只看**代码**，
-// 否则修好之后反而被自己的注释判红。
+// ---------------------------------------------------------------- 源码剥离（断言只认代码）
+//
+// 注释里会写「原来读的是 counts.roster_known」这类历史说明，也会把文案抄一遍；
+// `#[cfg(test)]` 里的断言更是把文案再写一遍。静态断言只看**代码**，否则把真实渲染删掉后
+// 反而被注释或测试代码判绿——v1.13.0 的契约断言就因此对注释/测试文案生效过。
+// 这里统一在断言前剥离：JS 的 `//` / `/* */`、Rust 的 `//` / `/* */` / `#[cfg(test)]` 项、
+// 以及 shell/配置风格的 `#` 行注释。
 function stripJsComments(text) {
   return text.replace(/\/\*[\s\S]*?\*\//g, '').replace(/(^|[^:])\/\/.*$/gm, '$1');
 }
+
+/// Rust 简单剥法（够用即可，不引入解析器）：
+/// 1. 块注释整段删；
+/// 2. 行注释删到行尾；`(^|[^:])` 保护 `https://` 这类字符串；
+/// 3. `#[cfg(test)]` 覆盖的顶层项整段删——本仓库测试模块都在文件尾部、以行首 `}` 结束。
+function stripRustComments(text) {
+  const lines = text.replace(/\/\*[\s\S]*?\*\//g, '').split('\n');
+  const out = [];
+  let skipping = false;
+  for (const line of lines) {
+    if (!skipping && line.trim() === '#[cfg(test)]') { skipping = true; continue; }
+    if (skipping) { if (/^\}\s*$/.test(line)) skipping = false; continue; }
+    out.push(line.replace(/(^|[^:])\/\/.*$/, '$1'));
+  }
+  return out.join('\n');
+}
+
+/// `#` 行注释（shell / 配置风格）：只认行首或空白后的 `#`，
+/// 避免误删 `https://…`、`#fff`、`${…}` 里的内容。
+function stripHashComments(text) {
+  return text.replace(/(^|\s)#.*$/gm, '$1');
+}
+
 const MON_CODE = stripJsComments(MON_JS);
+const APP_CODE = stripJsComments(APP_JS);
 
 // ---------------------------------------------------------------- 监考页纯函数
 
@@ -368,11 +397,40 @@ check('学生页顶栏「离开页面 N 次」文案仍存在', () => {
   has(APP_JS, 'showSwitchCount', '顶栏计数函数');
 });
 
-// ---------------------------------------------------------------- 学生端交互契约（v1.13.0）
+// ---------------------------------------------------------------- 网页回看到点收起（v1.13.1）
+//
+// review=free 时交卷后会停在只读回看页，页面自己写着「到结束时间后自动收起」，但 v1.13.0
+// 之前并没有实现：`updateClock` 的到点分支只处理未交卷的自动交卷，`submitted === true` 后
+// 永远走不到，回看页会一直停到学生关页/会话失效。这里同时断言纯函数与真实接线。
+
+check('回看到点收起：reviewExpired 纯函数判定（已交卷 + 有结束时间 + 到点）', () => {
+  const reviewExpired = extractFunction(APP_JS, 'reviewExpired');
+  eq(reviewExpired(true, 1000, 1000), true, '正好到点应收起');
+  eq(reviewExpired(true, 1001, 1000), true, '已过结束时间应收起');
+  eq(reviewExpired(true, 999, 1000), false, '未到点不应收起');
+  eq(reviewExpired(false, 1001, 1000), false, '未交卷由自动交卷分支处理，不算回看收起');
+  eq(reviewExpired(true, 1001, 0), false, '没有结束时间不收起');
+  eq(reviewExpired(true, 1001, null), false);
+});
+
+check('回看到点收起：updateClock 真实接线到 showDone 的 time 分支', () => {
+  has(APP_CODE, 'if (reviewExpired(submitted, serverNow(), endUnix))', '时钟/轮询未调用收起判定');
+  has(APP_CODE, "showDone(me, 'time')", '未复用 showDone 的到点分支');
+  // 收起判定必须排在「自动交卷」之前：已交卷时自动交卷分支永远进不去，放后面等于没接。
+  const reviewAt = APP_CODE.indexOf('reviewExpired(submitted, serverNow(), endUnix)');
+  const autoAt = APP_CODE.indexOf('Date.now() >= autoSubmitAt');
+  ok(reviewAt > 0 && autoAt > 0 && reviewAt < autoAt, '收起判定必须排在自动交卷分支之前');
+});
+
+// ---------------------------------------------------------------- 学生端交互契约（v1.13.0 起）
 //
 // 背景：`docs/学生端交互规格.md` 把「桌面端与网页端行为/文案/信息架构一致」写成可验收的
 // 契约，但只写文档不做断言，下一次改文案/删按钮就会静默漂掉（v1.11 的接线断言已有前例）。
 // 这里只读源码与文档，不执行桌面端或浏览器；失败时**逐条打印缺失项**，按提示补文案或改文档。
+//
+// v1.13.1 起断言**不再匹配注释/测试里的文案**：先剥离注释与 `#[cfg(test)]` 测试段，再要求
+// 文案出现在真实渲染/赋值语句里（如 `RichText::new("…")`、`ui.button("…")`、`textContent = '…'`）。
+// 末尾两条「变异自测」验证这个前提：改真实文案必须变红、只改注释必须仍然全绿。
 
 const tryRead = (rel) => {
   try {
@@ -385,44 +443,57 @@ const GUI_SRC = tryRead('crates/client/src/gui.rs');
 const CLIENT_MAIN_SRC = tryRead('crates/client/src/main.rs');
 const BUILDER_MAIN_SRC = tryRead('crates/builder/src/main.rs');
 const ANSWER_SHEET_SRC = tryRead('crates/common/src/answer_sheet.rs');
+const PREFLIGHT_SH = tryRead('scripts/preflight-release.sh');
 const TEACHER_MANUAL = tryRead('docs/教师使用手册.md');
 const SPEC_SRC = tryRead('docs/学生端交互规格.md');
-const WEB_PAGE_SRC = APP_JS + '\n' + INDEX_HTML;
 
-/// 每个条目：[关键词, 为什么必须存在]。
+// 断言对象一律是剥离注释后的源码。
+const GUI_CODE = GUI_SRC === null ? null : stripRustComments(GUI_SRC);
+const CLIENT_MAIN_CODE = CLIENT_MAIN_SRC === null ? null : stripRustComments(CLIENT_MAIN_SRC);
+const BUILDER_MAIN_CODE = BUILDER_MAIN_SRC === null ? null : stripRustComments(BUILDER_MAIN_SRC);
+const ANSWER_SHEET_CODE = ANSWER_SHEET_SRC === null ? null : stripRustComments(ANSWER_SHEET_SRC);
+const PREFLIGHT_CODE = PREFLIGHT_SH === null ? null : stripHashComments(PREFLIGHT_SH);
+const WEB_PAGE_CODE = APP_CODE + '\n' + INDEX_HTML;
+
+/// 每个共享条目：[关键词, 为什么必须存在, 桌面端真实渲染片段, 网页端真实渲染片段]。
+///
+/// 注意「切屏次数」不在这里：桌面端界面渲染的是「本场切屏 N 次」，没写「切屏次数」四个字；
+/// 它只出现在 `verify-answer-sheet` 的输出（见下面的字段锚点）——按「真实渲染」的要求，
+/// 共享列表只保留两端界面上都真实出现的词。
 const SHARED_COPY = [
-  ['交卷', '交卷动作两端一致'],
-  ['已交卷', '交卷后状态两端一致'],
-  ['回看', '回看语义两端一致'],
-  ['答题卡', '答题卡产物两端一致'],
-  ['切屏', '切屏语义两端一致'],
-  ['切屏次数', '切屏计数术语两端一致'],
+  ['交卷', '交卷动作两端一致', '"确认交卷（不可再修改）"', "submitBtn.textContent = '交卷'"],
+  ['已交卷', '交卷后状态两端一致', 'RichText::new("✔ 已交卷")', "title.textContent = '已交卷'"],
+  ['回看', '回看语义两端一致', 'ui.button("回看试卷")', "note.textContent = '已交卷，当前为只读回看（到结束时间后自动收起）。'"],
+  ['答题卡', '答题卡产物两端一致', '"答题卡已保存到：".to_string()', '${who}答题卡已封存。'],
+  ['切屏', '切屏语义两端一致', 'format!("本场切屏 {count} 次（已冻结）")', "el.title = '切屏次数（离开页面次数）：仅用于考务核对，不自动判罚。'"],
 ];
 
+/// 桌面端专有文案：[关键词, 为什么必须存在, 真实渲染/赋值片段]。
 const DESKTOP_COPY = [
-  ['答题卡已保存到：', '交卷/结束页大字标题'],
-  ['请立即把该文件交给监考老师', '上传提醒'],
-  ['删除它会导致无法再次提交', '删除后果提示'],
-  ['复制路径', '答题卡路径操作按钮'],
-  ['打开所在文件夹', '答题卡路径操作按钮'],
-  ['本机已交卷，不能再次作答', '一机一次提交拦截页'],
-  ['回看试卷', '交卷后回看入口'],
-  ['本场切屏', '冻结切屏次数'],
-  ['（已冻结）', '切屏冻结语义'],
-  ['答题卡未落盘', '未落盘告警'],
-  ['提交账本', '一机一次提交账本'],
+  ['答题卡已保存到：', '交卷/结束页大字标题', '"答题卡已保存到：".to_string()'],
+  ['请立即把该文件交给监考老师', '上传提醒', '"请立即把该文件交给监考老师'],
+  ['删除它会导致无法再次提交', '删除后果提示', '删除它会导致无法再次提交。'],
+  ['复制路径', '答题卡路径操作按钮', '"复制路径"'],
+  ['打开所在文件夹', '答题卡路径操作按钮', '"打开所在文件夹"'],
+  ['本机已交卷，不能再次作答', '一机一次提交拦截页', 'RichText::new("本机已交卷，不能再次作答")'],
+  ['回看试卷', '交卷后回看入口', 'ui.button("回看试卷")'],
+  ['本场切屏', '冻结切屏次数', 'format!("本场切屏 {count} 次（已冻结）")'],
+  ['（已冻结）', '切屏冻结语义', '次（已冻结）")'],
+  ['答题卡未落盘', '未落盘告警', '"答题卡未落盘'],
+  ['提交账本', '一机一次提交账本（写入失败必须常驻顶部）', '"⚠ 提交账本'],
 ];
 
+/// 网页端专有文案：[关键词, 为什么必须存在, 真实渲染/赋值片段]。
 const WEB_COPY = [
-  ['交卷后不可再修改', '交卷二次确认'],
-  ['答题卡已封存', '交卷/结束结果'],
-  ['只读回看', '回看模式'],
-  ['重试交卷', '交卷失败恢复入口'],
-  ['重新登录', '会话失效恢复入口'],
-  ['离开页面', '切屏计数展示'],
-  ['正在封存答题卡', '封存中提示'],
-  ['考试已结束', '到点终态'],
-  ['考试已终止', '监考终止终态'],
+  ['交卷后不可再修改', '交卷二次确认', "confirm('交卷后不可再修改，确定交卷吗？')"],
+  ['答题卡已封存', '交卷/结束结果', '答题卡已封存。'],
+  ['只读回看', '回看模式', "note.textContent = '已交卷，当前为只读回看"],
+  ['重试交卷', '交卷失败恢复入口', '请点「重试交卷」'],
+  ['重新登录', '会话失效恢复入口', '请重新登录。'],
+  ['离开页面', '切屏计数展示', '离开页面 ${n} 次'],
+  ['正在封存答题卡', '封存中提示', "toast('正在封存答题卡，请稍候…')"],
+  ['考试已结束', '到点终态', "title.textContent = '考试已结束'"],
+  ['考试已终止', '监考终止终态', "title.textContent = '考试已终止'"],
 ];
 
 /// 规格文档必须有的小节（字符串需出现在标题里）。
@@ -441,34 +512,53 @@ const SPEC_CLAIMS = [
   ['开考锁', '暂不实现声明'],
   ['B1', '与 v1.12.0 投放方式重叠的依据'],
   ['暂不实现', '结论'],
+  ['网页回看到点收起', '网页回看到点收起的验收口径'],
+  ['按进程', '桌面按进程计数的计数口径'],
+  ['重启归零', '桌面进程重启后计数归零'],
+  ['以卡内', '两端都以答题卡内冻结值为准'],
 ];
 
-check('学生端交互契约：共享关键词在桌面与网页源码中都存在', () => {
+/// 返回「缺失项」描述列表；空数组 = 该组契约全部满足。
+/// 真断言与下面的变异自测共用同一个判定函数，避免「测测试」另写一份实现。
+function missingCopy(code, entries, platform) {
+  return entries
+    .filter(([, , pattern]) => !code.includes(pattern))
+    .map(
+      ([needle, why, pattern]) =>
+        platform + '缺「' + needle + '」（' + why + '）：未找到真实渲染/赋值 ' + JSON.stringify(pattern)
+    );
+}
+
+function missingSharedDesktop(code) {
+  return SHARED_COPY.filter(([, , desktopPattern]) => !code.includes(desktopPattern)).map(
+    ([needle, why, desktopPattern]) =>
+      '桌面 gui.rs 缺「' + needle + '」（' + why + '）：未找到真实渲染 ' + JSON.stringify(desktopPattern)
+  );
+}
+
+function missingSharedWeb(code) {
+  return SHARED_COPY.filter(([, , , webPattern]) => !code.includes(webPattern)).map(
+    ([needle, why, , webPattern]) =>
+      '网页 app.js 缺「' + needle + '」（' + why + '）：未找到真实渲染/赋值 ' + JSON.stringify(webPattern)
+  );
+}
+
+check('学生端交互契约：共享关键词在桌面与网页源码中真实渲染（剥注释/测试段后）', () => {
   const missing = [];
-  if (GUI_SRC === null) missing.push('缺少桌面源码 crates/client/src/gui.rs');
-  for (const [needle, why] of SHARED_COPY) {
-    if (GUI_SRC !== null && !GUI_SRC.includes(needle)) {
-      missing.push('桌面 gui.rs 缺「' + needle + '」（' + why + '）');
-    }
-    if (!WEB_PAGE_SRC.includes(needle)) {
-      missing.push('网页 app.js/index.html 缺「' + needle + '」（' + why + '）');
-    }
-  }
+  if (GUI_CODE === null) missing.push('缺少桌面源码 crates/client/src/gui.rs');
+  else missing.push(...missingSharedDesktop(GUI_CODE));
+  missing.push(...missingSharedWeb(WEB_PAGE_CODE));
   if (missing.length) throw new Error('缺失 ' + missing.length + ' 项：\n  ' + missing.join('\n  '));
 });
 
-check('学生端交互契约：桌面端专有文案出现在 gui.rs', () => {
-  if (GUI_SRC === null) throw new Error('缺少桌面源码 crates/client/src/gui.rs');
-  const missing = DESKTOP_COPY.filter(([needle]) => !GUI_SRC.includes(needle)).map(
-    ([needle, why]) => '「' + needle + '」（' + why + '）'
-  );
+check('学生端交互契约：桌面端专有文案以真实渲染/赋值出现（gui.rs）', () => {
+  if (GUI_CODE === null) throw new Error('缺少桌面源码 crates/client/src/gui.rs');
+  const missing = missingCopy(GUI_CODE, DESKTOP_COPY, '桌面端');
   if (missing.length) throw new Error('桌面端缺失 ' + missing.length + ' 项：\n  ' + missing.join('\n  '));
 });
 
-check('学生端交互契约：网页端专有文案出现在 app.js/index.html', () => {
-  const missing = WEB_COPY.filter(([needle]) => !WEB_PAGE_SRC.includes(needle)).map(
-    ([needle, why]) => '「' + needle + '」（' + why + '）'
-  );
+check('学生端交互契约：网页端专有文案以真实渲染/赋值出现（app.js）', () => {
+  const missing = missingCopy(APP_CODE, WEB_COPY, '网页端');
   if (missing.length) throw new Error('网页端缺失 ' + missing.length + ' 项：\n  ' + missing.join('\n  '));
 });
 
@@ -488,36 +578,102 @@ check('学生端交互契约：规格文档写明一致性原则、差异维度�
 
 check('学生端交互契约：focus_lost / --reset-submission / verify-answer-sheet 有实现与文档落点', () => {
   const missing = [];
-  if (ANSWER_SHEET_SRC === null) {
+  if (ANSWER_SHEET_CODE === null) {
     missing.push('缺少 crates/common/src/answer_sheet.rs');
-  } else if (!ANSWER_SHEET_SRC.includes('focus_lost')) {
+  } else if (!ANSWER_SHEET_CODE.includes('focus_lost')) {
     missing.push('答题卡模型缺 focus_lost 字段');
   }
-  if (GUI_SRC === null) {
+  if (GUI_CODE === null) {
     missing.push('缺少 crates/client/src/gui.rs');
-  } else if (!GUI_SRC.includes('focus_lost')) {
+  } else if (!GUI_CODE.includes('focus_lost')) {
     missing.push('桌面端 gui.rs 未使用 focus_lost');
   }
-  if (BUILDER_MAIN_SRC === null) {
+  if (BUILDER_MAIN_CODE === null) {
     missing.push('缺少 crates/builder/src/main.rs');
-  } else if (!BUILDER_MAIN_SRC.includes('切屏次数：')) {
+  } else if (!BUILDER_MAIN_CODE.includes('切屏次数：')) {
     missing.push('verify-answer-sheet 缺「切屏次数：」输出');
   }
-  if (CLIENT_MAIN_SRC === null) {
+  if (CLIENT_MAIN_CODE === null) {
     missing.push('缺少 crates/client/src/main.rs');
   } else {
-    for (const flag of ['--reset-submission', '--answers-dir', '--fingerprint']) {
-      if (!CLIENT_MAIN_SRC.includes(flag)) missing.push('客户端缺重置参数 ' + flag);
+    // 断言参数定义与错误文案，而不是「注释里出现过 --reset-submission」。
+    for (const [label, pattern] of [
+      ['reset_submission 参数', 'reset_submission: bool'],
+      ['answers_dir 参数', 'answers_dir: Option<PathBuf>'],
+      ['fingerprint 参数', 'fingerprint: Option<String>'],
+      ['--reset-submission 错误文案', '"--reset-submission 需要 --kmanifest-file'],
+    ]) {
+      if (!CLIENT_MAIN_CODE.includes(pattern)) missing.push('客户端缺重置落点 ' + label);
     }
   }
   if (TEACHER_MANUAL === null) {
     missing.push('缺少 docs/教师使用手册.md');
   } else {
-    for (const needle of ['--reset-submission', 'focus_lost']) {
+    // 手册 8.7 必须能在学生机执行：学生端模板 / kmanifest / 账户前提 / 零删除排查。
+    for (const needle of [
+      '--reset-submission',
+      'focus_lost',
+      'stub-template.exe',
+      '--kmanifest-file',
+      'Windows 账户',
+      '零删除',
+    ]) {
       if (!TEACHER_MANUAL.includes(needle)) missing.push('教师手册未记录 ' + needle);
     }
   }
   if (missing.length) throw new Error('缺失 ' + missing.length + ' 项：\n  ' + missing.join('\n  '));
+});
+
+// ---------------------------------------------------------------- 变异自测（断言本身可信吗）
+//
+// 上面的契约断言如果又退回去匹配注释，测试会重新变成自证式。这两条自带反例：
+// 改真实文案必须红、只改注释必须绿；二者都走与真断言相同的 missing* 函数。
+
+check('变异自测：改真实渲染文案后契约断言必须变红', () => {
+  if (GUI_CODE === null || APP_CODE === null) throw new Error('缺少源码，无法变异');
+  const guiMut = GUI_SRC.replaceAll('"复制路径"', '"复制文件路径"');
+  ok(guiMut !== GUI_SRC, '变异失败：找不到「复制路径」按钮渲染');
+  const guiMutMissing = missingCopy(stripRustComments(guiMut), DESKTOP_COPY, '桌面端');
+  ok(guiMutMissing.length > 0, '改了真实按钮文案，桌面契约却仍绿（断言没有真正看代码）');
+  eq(missingSharedDesktop(stripRustComments(guiMut)).length, 0, '共享文案不应受按钮变异影响');
+
+  const appMut = APP_JS.replaceAll("title.textContent = '考试已结束'", "title.textContent = '考试结束'");
+  ok(appMut !== APP_JS, '变异失败：找不到「考试已结束」终态赋值');
+  const appMutMissing = missingCopy(stripJsComments(appMut), WEB_COPY, '网页端');
+  ok(appMutMissing.length > 0, '改了真实终态文案，网页契约却仍绿（断言没有真正看代码）');
+});
+
+check('变异自测：只改注释不影响断言结果（注释不能算数）', () => {
+  if (GUI_CODE === null || APP_CODE === null) throw new Error('缺少源码，无法变异');
+  // 往注释里塞满契约文案、甚至塞一行「被注释掉的渲染语句」：剥离后都不该被当真。
+  const guiMut =
+    GUI_SRC.replace(
+      '/// 冻结后的切屏次数提示',
+      '/// 改写过的注释：本场切屏 /（已冻结）/ 复制路径 / 答题卡已保存到：'
+    ) + '\n// ui.button("复制路径")\n';
+  ok(guiMut !== GUI_SRC, '变异失败：找不到可改的注释');
+  eq(missingCopy(stripRustComments(guiMut), DESKTOP_COPY, '桌面端').length, 0, '只改桌面注释不应变红');
+
+  const appMut = APP_JS + "\n// title.textContent = '考试已结束'；考试已终止；答题卡已封存。\n";
+  eq(missingCopy(stripJsComments(appMut), WEB_COPY, '网页端').length, 0, '只加网页注释不应变红');
+
+  // 剥法自检：只在 `#[cfg(test)]` 里出现的渲染语句必须在断言前被剥掉（否则测试自证）。
+  const fakeTestSrc = 'fn x() {}\n#[cfg(test)]\nmod fake {\n    fn t() { let _ = ui.button("复制路径"); }\n}\n';
+  hasNot(stripRustComments(fakeTestSrc), 'ui.button("复制路径")', '#[cfg(test)] 测试段未被剥离');
+  // 注释掉的预检调用同理：`#` 注释剥掉后不得再匹配。
+  const fakeSh = '#!/usr/bin/env bash\n# node "$ROOT/scripts/test-frontend.mjs"\necho ok\n';
+  hasNot(stripHashComments(fakeSh), 'node "$ROOT/scripts/test-frontend.mjs"', '`#` 注释未被剥离');
+});
+
+// ---------------------------------------------------------------- 发布预检接线（v1.13.1）
+//
+// 前端自测必须进发布预检，否则改文案/删接线的缺陷在本地 `preflight` 仍全绿。
+// 用剥掉 `#` 注释后的脚本文本判断：把调用注释掉不算接入。
+
+check('发布预检已接入前端自测（第 13 节，且调用未被注释）', () => {
+  if (PREFLIGHT_CODE === null) throw new Error('缺少 scripts/preflight-release.sh');
+  has(PREFLIGHT_CODE, 'head_ "13. 前端自测', '预检缺第 13 节标题');
+  has(PREFLIGHT_CODE, 'node "$ROOT/scripts/test-frontend.mjs"', '预检未执行前端自测');
 });
 
 // ---------------------------------------------------------------- 汇总
