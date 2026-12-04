@@ -1361,13 +1361,33 @@ struct SubmittedPathState {
 
 /// 未落盘时的红色大字告警（测试与界面共用同一份文案）。
 const CARD_NOT_DURABLE_WARNING: &str = "答题卡未落盘，立即举手";
+/// 已 durable 落盘、但盘上文件已不在的红色大字告警（被删/被移走/安全软件拦截）。
+const CARD_FILE_MISSING_WARNING: &str = "答题卡文件不在预期位置，立即举手";
 /// 重试按钮文案。
 const RETRY_SAVE_LABEL: &str = "重试保存";
 
-/// 根据「路径是否存在 + 最后一次 durable 写盘是否成功」生成路径区块的展示状态。
-fn submitted_path_state(sheet_path: Option<&Path>, durable: bool) -> SubmittedPathState {
+/// 根据「路径是否存在 + 最后一次 durable 写盘是否成功 + 盘上文件是否还在」生成路径区块状态。
+///
+/// `file_exists` 必须由调用方实时查盘：durable 只说明“曾经写成功过”，
+/// 学生删卡/安全软件隔离/换 U 盘后文件可能已经不在，这时绝不能继续显示
+/// “答题卡已保存到”并允许复制/打开（会把旧路径/旧文件当成交卷卡）。
+fn submitted_path_state(
+    sheet_path: Option<&Path>,
+    durable: bool,
+    file_exists: bool,
+) -> SubmittedPathState {
     if durable {
         return match sheet_path {
+            Some(path) if !file_exists => SubmittedPathState {
+                title: CARD_FILE_MISSING_WARNING.to_string(),
+                path: Some(path.to_path_buf()),
+                action: "答题卡曾写入过，但当前找不到文件（可能被删除/移动，或被安全软件拦截）；\
+                         不要上传旧文件，请立即举手，由监考处理。可点「重试保存」重新写入当前答题卡。"
+                    .to_string(),
+                show_actions: false,
+                show_retry: true,
+                danger: true,
+            },
             Some(path) => SubmittedPathState {
                 title: "答题卡已保存到：".to_string(),
                 path: Some(path.to_path_buf()),
@@ -1447,6 +1467,23 @@ fn auto_reveal_decision(
     AutoRevealDecision::Reveal
 }
 
+/// 把决策落到一次性闸门上：返回 `true` 表示本帧应当执行副作用。
+///
+/// 单独抽出来是为了能测“第一次 Reveal、第二次必须不动作”——原来的测试只调
+/// `auto_reveal_decision`，把调用点或 `post_submit_revealed = true` 删掉仍然全绿。
+fn mark_auto_reveal_decision(revealed: &mut bool, decision: AutoRevealDecision) -> bool {
+    match decision {
+        AutoRevealDecision::Wait => false,
+        AutoRevealDecision::Reveal | AutoRevealDecision::MissingFile => {
+            if *revealed {
+                return false;
+            }
+            *revealed = true;
+            true
+        }
+    }
+}
+
 /// 当前平台是否支持自动定位答题卡（与 `reveal_in_file_manager` 的实现范围一致）。
 fn auto_reveal_supported() -> bool {
     cfg!(any(target_os = "windows", target_os = "linux"))
@@ -1472,7 +1509,9 @@ fn render_submitted_path_block(
     folder_error: &mut Option<String>,
     reveal_requested: &mut Option<std::path::PathBuf>,
 ) -> bool {
-    let state = submitted_path_state(sheet_path, durable);
+    // durable 只代表“曾经写成功过”；是否还在盘上必须实时查（学生删卡/被杀软隔离/U 盘拔掉）。
+    let file_exists = sheet_path.is_some_and(|path| path.is_file());
+    let state = submitted_path_state(sheet_path, durable, file_exists);
     let mut retry = false;
     let frame = egui::Frame::none()
         .rounding(egui::Rounding::same(10.0))
@@ -1578,10 +1617,38 @@ fn reveal_invocation(path: &Path) -> (&'static str, String) {
     }
 }
 
+/// 把答题卡完整路径脱敏成“父目录 + 不含学号的文件名”，供排障日志使用。
+///
+/// 日志是同一 Windows 账户下所有学生共用的一份 append-only 文件；文件名里带学号，
+/// 原样写进去会让后一个学生读到前一个学生的学号/路径。保留父目录与指纹段足够定位问题。
+fn redact_answer_sheet_path(path: &Path) -> String {
+    let parent = path
+        .parent()
+        .map(|dir| dir.display().to_string())
+        .unwrap_or_default();
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("<非 UTF-8 文件名>");
+    let redacted = match name.strip_prefix("answers-") {
+        Some(rest) => match rest.split_once('-') {
+            Some((_student_id, tail)) => format!("answers-<学号已脱敏>-{tail}"),
+            None => name.to_string(),
+        },
+        None => name.to_string(),
+    };
+    if parent.is_empty() {
+        redacted
+    } else {
+        format!("{parent}{}{redacted}", std::path::MAIN_SEPARATOR)
+    }
+}
+
 /// 把「打开文件夹失败」的原因追加写进临时日志（考场排障用；写不进去就算了）。
 ///
 /// - 时间戳用**本地可读时间**（`format_unix_local_zoned`）：考场排障时对不上时区的
 ///   时间戳没法用；
+/// - 文件路径经 [`redact_answer_sheet_path`] 脱敏学号：同一账户下多个学生共用 TEMP；
 /// - 超过 64 KiB 不再追加：这是 append-only 文件，长期累积只会白占学生机的磁盘。
 fn write_reveal_log(path: &Path, reason: &str) {
     use std::io::Write as _;
@@ -1591,7 +1658,7 @@ fn write_reveal_log(path: &Path, reason: &str) {
     let line = format!(
         "[{}] {}\t{reason}\n",
         common::timegate::format_unix_local_zoned(now_or_wall_clock(None)),
-        path.display()
+        redact_answer_sheet_path(path)
     );
     let dir = std::env::var_os("TEMP")
         .or_else(|| std::env::var_os("TMP"))
@@ -1760,6 +1827,16 @@ fn reveal_blocking(path: std::path::PathBuf) -> Result<(), String> {
 
 /// 在文件管理器里定位答题卡。失败只返回可展示的文案，不 panic（考场里不能崩）。
 fn reveal_in_file_manager(path: &Path) -> Result<(), String> {
+    // 文件都不在时，Shell/`xdg-open` 仍可能成功打开父目录并返回成功——那会
+    // 让学生以为“已经帮我定位到答题卡了”。这里必须先查文件，失败就明确报错。
+    if !path.is_file() {
+        let text = format!(
+            "答题卡文件不在预期位置：{}（可能未落盘或已被移除）；请点「复制路径」查看路径并告知监考",
+            path.display()
+        );
+        write_reveal_log(path, "reveal: file missing");
+        return Err(text);
+    }
     #[cfg(target_os = "windows")]
     {
         let folder = path
@@ -3550,23 +3627,25 @@ impl ExamApp {
             path.is_file(),
             auto_reveal_supported(),
         );
+        // 先过一次性闸门：第一次才置位并返回 true；第二次/条件不满足直接返回。
+        let mut revealed = self.post_submit_revealed;
+        if !mark_auto_reveal_decision(&mut revealed, decision) {
+            return;
+        }
+        self.post_submit_revealed = revealed;
         match decision {
-            AutoRevealDecision::Wait => {}
+            // 文件缺失的告警由提交路径区块（submitted_path_state 的 MissingFile 分支）
+            // 按实时查盘结果显示，不能塞进可被「复制路径」清空的 folder_error。
             AutoRevealDecision::MissingFile => {
-                // 标记已处理：学生已经看到告警，再每帧重复判定没有意义。
-                self.post_submit_revealed = true;
-                self.folder_error = Some(format!(
-                    "答题卡文件不在预期位置：{}（可能未落盘或已被移除）；\
-                     请立即举手，由监考处理。",
-                    path.display()
-                ));
                 write_reveal_log(&path, "auto reveal: file missing");
+                // 让下一帧立刻画上“文件不在预期位置”的红字，不等 1s 周期重绘。
+                ctx.request_repaint();
             }
             AutoRevealDecision::Reveal => {
-                self.post_submit_revealed = true;
                 ctx.copy_text(path.display().to_string());
                 self.start_reveal(path);
             }
+            AutoRevealDecision::Wait => unreachable!("Wait 已被一次性闸门拦截"),
         }
     }
 
@@ -4566,7 +4645,7 @@ mod tests {
         let path = std::path::Path::new("D:/考试/answers-2021001-1-ab12cd34.eea");
 
         // durable 成功：正常展示。
-        let ok = submitted_path_state(Some(path), true);
+        let ok = submitted_path_state(Some(path), true, true);
         assert_eq!(ok.title, "答题卡已保存到：");
         assert_eq!(ok.path.as_deref(), Some(path), "必须给完整路径");
         assert!(ok.show_actions, "成功时复制/打开可用");
@@ -4594,8 +4673,26 @@ mod tests {
             ok.action
         );
 
+        // 已 durable 但盘上文件消失：不能继续显示“已保存到”，不能允许复制/打开旧路径。
+        let missing = submitted_path_state(Some(path), true, false);
+        assert_eq!(missing.title, CARD_FILE_MISSING_WARNING);
+        assert!(missing.title.contains("答题卡文件不在预期位置"));
+        assert_eq!(
+            missing.path.as_deref(),
+            Some(path),
+            "仍要把预期路径给监考看"
+        );
+        assert!(missing.danger, "文件缺失必须是红色告警");
+        assert!(missing.show_retry, "文件缺失应允许重试保存重新写入");
+        assert!(!missing.show_actions, "文件缺失时不能复制/打开旧路径");
+        assert!(
+            missing.action.contains("不要上传旧文件") && missing.action.contains("重试保存"),
+            "文件缺失的处置要求必须说清不要上传旧文件 + 重试保存：{}",
+            missing.action
+        );
+
         // 写盘失败但知道期望路径：红字 + 重试，禁用复制/打开。
-        let failed = submitted_path_state(Some(path), false);
+        let failed = submitted_path_state(Some(path), false, true);
         assert_eq!(failed.title, CARD_NOT_DURABLE_WARNING);
         assert!(CARD_NOT_DURABLE_WARNING.contains("答题卡未落盘"));
         assert!(CARD_NOT_DURABLE_WARNING.contains("举手"));
@@ -4605,7 +4702,7 @@ mod tests {
         assert!(failed.danger, "失败分支必须是红色告警");
 
         // 连路径都没有（没有可写目录）：仍然红字 + 重试，没有可复制的东西。
-        let none = submitted_path_state(None, false);
+        let none = submitted_path_state(None, false, false);
         assert_eq!(none.title, CARD_NOT_DURABLE_WARNING);
         assert!(none.path.is_none());
         assert!(none.show_retry);
@@ -4663,6 +4760,18 @@ mod tests {
         assert!(ledger_warning(&skipped).is_none());
     }
 
+    /// 在 `target/` 下造一个真实存在的答题卡占位文件。
+    ///
+    /// 锁定页现在会实时查盘（防止 durable 成功但文件已被删除时仍显示“已保存到”），
+    /// 测试若用不存在的路径，就会走进“文件缺失”分支——必须用真实文件。
+    fn sheet_path_on_disk(tag: &str) -> std::path::PathBuf {
+        let dir = std::path::Path::new("target").join("locked-page-fixtures");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(format!("answers-2021001-1-ab12cd34-{tag}.eea"));
+        std::fs::write(&path, b"fixture").unwrap();
+        path
+    }
+
     /// 从 egui 的渲染输出里收集所有文本（无头渲染测试用）。
     fn collect_text(output: &egui::FullOutput) -> String {
         fn walk(shape: &egui::Shape, out: &mut String) {
@@ -4693,7 +4802,7 @@ mod tests {
     #[test]
     fn locked_failure_branch_renders_warning_and_retry_button() {
         let ctx = egui::Context::default();
-        let path = std::path::Path::new("D:/考试/answers-2021001-1-ab12cd34.eea");
+        let path = sheet_path_on_disk("failure");
         let mut folder_error = None;
         let mut retry = false;
         let input = egui::RawInput {
@@ -4707,7 +4816,7 @@ mod tests {
             egui::CentralPanel::default().show(ctx, |ui| {
                 retry = render_submitted_path_block(
                     ui,
-                    Some(path),
+                    Some(&path),
                     false,
                     &mut folder_error,
                     &mut None,
@@ -4739,8 +4848,13 @@ mod tests {
         };
         let output = ctx.run(input, |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                retry =
-                    render_submitted_path_block(ui, Some(path), true, &mut folder_error, &mut None);
+                retry = render_submitted_path_block(
+                    ui,
+                    Some(&path),
+                    true,
+                    &mut folder_error,
+                    &mut None,
+                );
             });
         });
         let text = collect_text(&output);
@@ -4960,12 +5074,42 @@ mod tests {
     }
 
     /// 自动定位的「只弹一次」语义：置位后即使条件变化/文件消失也不再动作。
+    ///
+    /// 同时覆盖真正的状态转换函数 `mark_auto_reveal_decision`：旧测试只调纯决策函数，
+    /// 把 `post_submit_revealed = true` 或两个调用点删掉仍然全绿。
     #[test]
     fn auto_reveal_happens_only_once() {
-        assert_eq!(
-            auto_reveal_decision(false, true, true, true, true, true),
+        // 第一次 Reveal：闸门打开并返回 true。
+        let mut revealed = false;
+        assert!(mark_auto_reveal_decision(
+            &mut revealed,
             AutoRevealDecision::Reveal
-        );
+        ));
+        assert!(revealed, "第一次 Reveal 必须置位一次性闸门");
+        // 第二次即使决策仍是 Reveal，也不能再动作（模拟调用点每帧调用）。
+        assert!(!mark_auto_reveal_decision(
+            &mut revealed,
+            AutoRevealDecision::Reveal
+        ));
+        // Wait 不置位，也不动作。
+        let mut wait = false;
+        assert!(!mark_auto_reveal_decision(
+            &mut wait,
+            AutoRevealDecision::Wait
+        ));
+        assert!(!wait);
+        // MissingFile 也走同一闸门：只告警一次。
+        let mut missing = false;
+        assert!(mark_auto_reveal_decision(
+            &mut missing,
+            AutoRevealDecision::MissingFile
+        ));
+        assert!(missing);
+        assert!(!mark_auto_reveal_decision(
+            &mut missing,
+            AutoRevealDecision::MissingFile
+        ));
+
         for file_exists in [true, false] {
             assert_eq!(
                 auto_reveal_decision(true, true, true, true, file_exists, true),
@@ -4979,6 +5123,55 @@ mod tests {
             auto_reveal_supported(),
             cfg!(any(target_os = "windows", target_os = "linux")),
             "auto_reveal_supported 与平台实现范围不一致"
+        );
+    }
+
+    /// 调用点接线守卫：两个锁定页都必须真的调用 `maybe_auto_reveal`，且方法里
+    /// 真的复制路径 / 置位闸门。删掉其中任一处，这个测试必须变红（纯决策测试抓不到）。
+    #[test]
+    fn auto_reveal_is_wired_into_both_locked_page_branches() {
+        let src = include_str!("gui.rs");
+        // 只看测试模块之前的**生产代码**：测试源码里也会出现这些调用字符串，
+        // 用全文匹配会自己匹配自己（本测试初版就因此误报 3 处）。
+        let prod = src
+            .split("#[cfg(test)]\nmod tests {")
+            .next()
+            .expect("gui.rs 至少应包含测试模块标记");
+        assert_eq!(
+            prod.matches("self.maybe_auto_reveal(ctx,").count(),
+            2,
+            "到点收卷与提前交卷两个锁定页都必须调用 maybe_auto_reveal"
+        );
+        assert!(
+            prod.contains("fn maybe_auto_reveal"),
+            "缺少 maybe_auto_reveal 实现（生产代码）"
+        );
+        assert!(
+            prod.contains("ctx.copy_text(path.display().to_string());"),
+            "自动定位必须真的把完整路径写进剪贴板"
+        );
+        assert!(
+            prod.contains("mark_auto_reveal_decision(&mut revealed, decision)"),
+            "自动定位必须经过一次性闸门"
+        );
+    }
+
+    /// 排障日志必须脱敏学号：TEMP 下同一 Windows 账户的多名学生共用一份日志。
+    #[test]
+    fn reveal_log_redacts_student_id() {
+        let path = std::path::Path::new("D:/考试/answers-202408010620-1-ab12cd34.eea");
+        let redacted = redact_answer_sheet_path(path);
+        assert!(
+            !redacted.contains("202408010620"),
+            "日志路径不得包含学号：{redacted}"
+        );
+        assert!(
+            redacted.contains("answers-<学号已脱敏>-1-ab12cd34.eea"),
+            "必须保留指纹/场次段供排障：{redacted}"
+        );
+        assert!(
+            redacted.contains("D:/考试") || redacted.contains("D:\\考试"),
+            "必须保留父目录：{redacted}"
         );
     }
 
@@ -5138,8 +5331,8 @@ mod tests {
     /// 用 egui 自报的文本 shapes 断言（AGENTS.md 禁止用截图判断 GUI 布局）。
     #[test]
     fn locked_page_renders_path_and_buttons() {
-        let path = std::path::Path::new("D:/考试/answers-2021001-1-ab12cd34.eea");
-        let texts = render_locked_frame(Some(path), 3, true, true);
+        let path = sheet_path_on_disk("buttons");
+        let texts = render_locked_frame(Some(&path), 3, true, true);
         let joined = texts.join("\n");
         let path_text = path.display().to_string();
         assert!(joined.contains("答题卡已保存到："), "缺大字标题：{joined}");
@@ -5199,13 +5392,13 @@ mod tests {
     /// #3：冻结后的切屏次数显示在锁定页；0 次不显示。
     #[test]
     fn locked_page_shows_frozen_switch_count() {
-        let path = std::path::Path::new("D:/考试/answers-2021001-1-ab12cd34.eea");
-        let texts = render_locked_frame(Some(path), 3, true, true);
+        let path = sheet_path_on_disk("switch");
+        let texts = render_locked_frame(Some(&path), 3, true, true);
         assert!(
             texts.iter().any(|t| t == "本场切屏 3 次（已冻结）"),
             "{texts:?}"
         );
-        let zero = render_locked_frame(Some(path), 0, true, true);
+        let zero = render_locked_frame(Some(&path), 0, true, true);
         assert!(
             !zero.iter().any(|t| t.contains("本场切屏")),
             "0 次不应显示切屏提示：{zero:?}"
