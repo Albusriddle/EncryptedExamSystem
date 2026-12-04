@@ -47,6 +47,8 @@ def test_linux_release_zip_contains_native_tools(tmp_path: Path) -> None:
     for name in ("教师使用手册.md", "风险接受记录.md"):
         put(f"docs/{name}", "# 测试文档\n".encode())
     put("tools/bank_qc/README.md", b"# Test tools\n")
+    # ZIP 自检要求工具随包发布（make-release-zip 的 required 列表）。
+    put("tools/bank_qc/verify_bank.py", b"# test\n")
     for name in ("math", "english"):
         put(f"banks/demo/{name}.json", json.dumps({"questions": []}).encode())
 
