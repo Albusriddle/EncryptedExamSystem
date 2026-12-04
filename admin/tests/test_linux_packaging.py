@@ -24,10 +24,14 @@ def test_linux_release_zip_contains_native_tools(tmp_path: Path) -> None:
         path.write_bytes(data)
         return path
 
-    script = put("scripts/make-release-zip.sh")
-    shutil.copy2(ROOT / "scripts" / script.name, script)
-    for name in ("ExamAdmin", "_internal/exam-builder", "_internal/exam-server", "stub-template"):
+    # 发布脚本现在会调用同目录的卫生检查（stub 模板不得内嵌/已打包），夹具要一起复制。
+    for name in ("make-release-zip.sh", "check-release-hygiene.sh"):
+        script = put(f"scripts/{name}")
+        shutil.copy2(ROOT / "scripts" / name, script)
+    for name in ("ExamAdmin", "_internal/exam-builder", "_internal/exam-server"):
         put(f"dist/ExamAdmin/{name}").chmod(0o755)
+    # 模板必须是本项目 client 的 PLAIN 构建，否则 make-release-zip 的卫生闸门会拒绝。
+    put("dist/ExamAdmin/stub-template", b"fixture EXAMKEY:PLAIN").chmod(0o755)
     # 已随包复制的模板不能被旧 target 产物覆盖。
     put("target/release/exam-client", b"outdated template")
     for name in ("教师使用手册.md", "风险接受记录.md"):
@@ -52,5 +56,5 @@ def test_linux_release_zip_contains_native_tools(tmp_path: Path) -> None:
         for name in ("ExamAdmin", "exam-builder", "exam-server", "stub-template"):
             item = bundle.getinfo(base + name)
             assert (item.external_attr >> 16) & 0o111, f"{name} 缺少执行权限"
-        assert bundle.read(base + "stub-template") == b"fixture"
+        assert bundle.read(base + "stub-template") == b"fixture EXAMKEY:PLAIN"
         assert not any(name.endswith(".exe") for name in bundle.namelist())
