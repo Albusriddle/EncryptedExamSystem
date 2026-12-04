@@ -205,19 +205,30 @@ pub fn tile_positions(
 }
 
 /// 把水印画到窗口前景层：**只画字，不接收输入**（Painter 不参与命中测试）。
+/// 水印网格间距：按**实际文本宽度**加大空隙，避免长学号（如 12 位）与相邻水印
+/// 相互覆盖。旧实现固定 240×130，`学号 202408010620 · 场次 #1 · HH:MM:SS`
+/// 这类长文本在 14px 下约 240px 宽，横向几乎首尾相接；手机拍照/截图看起来糊成一片。
+///
+/// 规则：横向 = 文本宽度 × 1.18 + 80（至少 260），纵向固定 170（原 130，降低密度）。
+pub fn watermark_step(text_width: f32) -> eframe::egui::Vec2 {
+    let x = (text_width * 1.18 + 80.0).max(260.0);
+    eframe::egui::vec2(x, 170.0)
+}
+
 pub fn paint_watermark(ctx: &eframe::egui::Context, text: &str) {
     let painter = ctx.layer_painter(eframe::egui::LayerId::new(
         eframe::egui::Order::Foreground,
         eframe::egui::Id::new("exam_capture_watermark"),
     ));
     let rect = ctx.screen_rect();
-    let step = eframe::egui::vec2(240.0, 130.0);
     let color = eframe::egui::Color32::from_rgba_unmultiplied(110, 120, 140, 18); // alpha≈0.07
     let font = eframe::egui::FontId::proportional(14.0);
     let angle = std::f32::consts::FRAC_PI_4; // 顺时针 45°
+    // 排版一次即可：文本每帧只随秒数变化，宽度与格子数无关；旧实现每个格子都排版一次。
+    let galley = ctx.fonts(|f| f.layout_no_wrap(text.to_owned(), font.clone(), color));
+    let step = watermark_step(galley.size().x);
     for pos in tile_positions(rect, step) {
-        let galley = ctx.fonts(|f| f.layout_no_wrap(text.to_owned(), font.clone(), color));
-        let mut shape = eframe::egui::epaint::TextShape::new(pos, galley, color);
+        let mut shape = eframe::egui::epaint::TextShape::new(pos, galley.clone(), color);
         shape.angle = angle;
         painter.add(shape);
     }
@@ -291,6 +302,20 @@ mod tests {
         // 格式不符时原样返回（空水印等于没有追溯能力）。
         assert_eq!(hhmmss_from_datetime("14:32:07"), "14:32:07");
         assert_eq!(hhmmss_from_datetime(""), "");
+    }
+
+    #[test]
+    fn watermark_step_grows_with_long_ids() {
+        // 短学号（如 2021001）与 12 位学号：后者必须更宽，且都不小于保底值。
+        let short = watermark_step(150.0);
+        let long = watermark_step(260.0);
+        assert!(short.x >= 260.0 && short.y >= 170.0);
+        assert!(
+            long.x > short.x,
+            "长文本必须放大横向间距：{long:?} vs {short:?}"
+        );
+        // 有上限意识：文本再长也不会无限膨胀（避免仅 1~2 列、失去覆盖意义）。
+        assert!(watermark_step(10_000.0).x <= 10_000.0 * 1.18 + 80.0);
     }
 
     #[test]
