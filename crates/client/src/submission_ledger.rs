@@ -156,7 +156,9 @@ impl WriteReport {
 pub struct ResetScope<'a> {
     pub student: u64,
     pub session: u32,
-    /// 可选：只重置这份试卷指纹（前 8 位用于匹配文件名）。
+    /// 可选：只重置这份试卷指纹。**前 8 位或完整 64 位都接受**——手册示例给的是
+    /// 前 8 位（用于匹配文件名），但教师也可能贴完整指纹；两种输入归一化成前 8 位
+    /// 后比较，否则 FP8 对可解密账本会永远匹配不上（v1.13.3 的 C-P2-2）。
     /// `None` = 该学生该场次的所有试卷指纹都重置。
     pub fingerprint: Option<&'a str>,
     /// 从 `--answers-dir` 扫到的**当前答题卡**指纹（明文头部）。
@@ -183,6 +185,10 @@ impl<'a> ResetScope<'a> {
 }
 
 /// 重置结果：删了哪些位置、哪些记录解不开、哪里出错。
+///
+/// **所有字段都必须合并**：调用方会按位置分多次调用 [`clear`]（用户数据目录 /
+/// 注册表 / 每个答题卡目录各一次），只合并 `deleted` 会让「复查」「强制清理计数」
+/// 「异指纹提示」全部丢字段，CLI 就会打印与磁盘相反的结论（v1.13.3 的真实缺陷）。
 #[derive(Debug, Clone, Default)]
 pub struct ClearReport {
     /// 实际删除的位置（人读描述）。
@@ -197,6 +203,11 @@ pub struct ClearReport {
     pub errors: Vec<String>,
     /// 删后复查：该学生/场次仍存在的账本位置（可能包含被保留的损坏记录）。
     pub remaining: Vec<String>,
+    /// 本次**实际检查过**的位置（人读描述）。
+    ///
+    /// CLI 的「复查」必须说明扫描范围：只检查了用户目录与注册表时，不能写
+    /// 「本机已无提交账本」——答题卡同目录的隐藏账本并不在范围内。
+    pub checked: Vec<String>,
 }
 
 /// 账本密钥：`HKDF(K_manifest, salt = "", info = "submitted-ledger-v1")`。
@@ -568,6 +579,20 @@ fn entry_stem(name: &str, hidden: bool) -> Option<String> {
 /// 只有显式 `--force-clear-corrupted` 才清理它们。删完会复查并返回仍存在的位置。
 pub fn clear(k_manifest: &[u8; 32], scope: &ResetScope<'_>, paths: &LedgerPaths) -> ClearReport {
     let mut report = ClearReport::default();
+    // 记录本次真实检查了哪里：CLI 的「复查」必须带范围，否则「已无账本」是假结论。
+    if let Some(dir) = &paths.data_submitted_dir {
+        report
+            .checked
+            .push(format!("用户数据目录：{}", dir.display()));
+    }
+    if paths.registry {
+        report.checked.push(REG_LABEL.to_string());
+    }
+    if let Some(dir) = &paths.sheet_dir {
+        report
+            .checked
+            .push(format!("答题卡目录：{}", dir.display()));
+    }
     let filter_short = scope.fingerprint.map(fingerprint_short);
     // 允许「按文件名授权删除」的指纹前 8 位集合。
     let mut authorized_shorts: Vec<String> = Vec::new();
@@ -592,9 +617,14 @@ pub fn clear(k_manifest: &[u8; 32], scope: &ResetScope<'_>, paths: &LedgerPaths)
         match decode_record(k_manifest, scope.student, scope.session, &cand.raw) {
             Ok(record) => {
                 // 能解密但指纹不是「这次要重置的那份卷」：不删，如实报告。
-                if let Some(fp) = scope.fingerprint
-                    && record.fingerprint != fp
-                {
+                //
+                // **比较必须统一口径**：用户可能给完整 64 位，也可能按手册给前 8 位
+                // （`--fingerprint 91d70557`）。旧实现拿完整记录指纹与用户输入做字符串
+                // 全等，FP8 必然不等 → 可解密账本被静默归入 skipped，学生重启仍被拦。
+                let matches_filter = scope.fingerprint.is_none_or(|want| {
+                    fingerprint_short(&record.fingerprint) == fingerprint_short(want)
+                });
+                if !matches_filter {
                     report.skipped_other_fingerprint.push(cand.label.clone());
                     continue;
                 }
@@ -1301,6 +1331,139 @@ mod tests {
             "解开的异指纹记录必须如实报告且不删：{report:?}"
         );
         assert!(b_path.is_file(), "异指纹记录不属于本次重置范围，不能删");
+    }
+
+    /// `--fingerprint` 必须同时接受前 8 位（手册示例）与完整 64 位。
+    ///
+    /// 旧实现解密成功后拿**完整记录指纹**与用户输入做字符串全等：按手册给
+    /// `91d70557` 时永远不等 → 可解密账本被静默跳过，CLI 却打印「没有找到」。
+    #[test]
+    fn clear_fingerprint_accepts_prefix_or_full() {
+        for (label, input_len, expect_deleted) in [
+            ("FP8（手册示例）", 8usize, true),
+            ("FP64（完整指纹）", 64, true),
+        ] {
+            let (paths, data, sheets) = file_only_paths(&format!("clear-fp8-{input_len}"));
+            let rec = record_with(2021001, 1, &fp(0xAB), 1);
+            write_record(&K, &rec, &paths);
+            let input = rec.fingerprint[..input_len].to_string();
+            let scope = ResetScope {
+                student: 2021001,
+                session: 1,
+                fingerprint: Some(&input),
+                current_card_fingerprints: &[],
+                force_clear_corrupted: false,
+            };
+            let report = clear(&K, &scope, &paths);
+            assert_eq!(
+                !report.deleted.is_empty(),
+                expect_deleted,
+                "{label} 的删除结果不对：{report:?}"
+            );
+            assert!(
+                report.skipped_other_fingerprint.is_empty(),
+                "{label} 不能被当成「异指纹」跳过：{report:?}"
+            );
+            assert!(
+                report.remaining.is_empty(),
+                "{label} 删除后不应有残留：{report:?}"
+            );
+            assert!(!data.join("submitted-2021001-1-abababab.ledger").exists());
+            assert!(!sheets.join(".submitted-2021001-1-abababab").exists());
+            assert!(matches!(
+                lookup(&K, 2021001, 1, &rec.fingerprint, &paths),
+                LedgerState::None
+            ));
+        }
+
+        // 前 8 位对不上的输入：候选在文件名过滤阶段就被排除，不能删也不能报「已删除」。
+        let (paths, _data, _sheets) = file_only_paths("clear-fp8-mismatch");
+        let rec = record_with(2021001, 1, &fp(0xAB), 1);
+        write_record(&K, &rec, &paths);
+        let scope = ResetScope {
+            student: 2021001,
+            session: 1,
+            fingerprint: Some("ffffffff"),
+            current_card_fingerprints: &[],
+            force_clear_corrupted: false,
+        };
+        let report = clear(&K, &scope, &paths);
+        assert!(report.deleted.is_empty(), "{report:?}");
+        assert_eq!(
+            report.remaining.len(),
+            2,
+            "别的指纹的账本必须保留：{report:?}"
+        );
+    }
+
+    /// `ClearReport.checked` 必须如实列出本次检查的位置：CLI 的「复查」靠它说明范围。
+    #[test]
+    fn clear_report_lists_checked_locations() {
+        let (paths, data, sheets) = file_only_paths("clear-checked");
+        let report = clear(&K, &ResetScope::new(2021001, 1), &paths);
+        assert!(
+            report
+                .checked
+                .iter()
+                .any(|c| c.contains("用户数据目录") && c.contains(&data.display().to_string())),
+            "必须列出用户数据目录：{report:?}"
+        );
+        assert!(
+            report
+                .checked
+                .iter()
+                .any(|c| c.contains("答题卡目录") && c.contains(&sheets.display().to_string())),
+            "必须列出答题卡目录：{report:?}"
+        );
+        assert!(
+            !report.checked.iter().any(|c| c.contains("注册表")),
+            "注册表关闭时不能声称检查过：{report:?}"
+        );
+    }
+
+    /// C-P3-2：恢复出**已交卷**卡时补写账本必须幂等——
+    /// 上次运行可能只写进了删卡即消失的隐藏文件，补写后 durable 位置也要有。
+    #[test]
+    fn rewriting_record_repairs_missing_durable_location() {
+        let root = tmp("repair-durable");
+        let data = root.join("submitted");
+        let sheets = root.join("answers");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::create_dir_all(&sheets).unwrap();
+        let rec = record(2021001, 1, 100);
+
+        // 模拟上次运行：用户目录不可用，只写进了答题卡同目录隐藏文件。
+        let hidden_only = LedgerPaths {
+            data_submitted_dir: None,
+            sheet_dir: Some(sheets.clone()),
+            registry: false,
+        };
+        let first = write_record(&K, &rec, &hidden_only);
+        assert!(first.hidden_only, "前提：只写进隐藏文件：{first:?}");
+
+        // 恢复出已交卷卡后补写（GUI 的 flush_submission_ledger 行为）。
+        let full = LedgerPaths {
+            data_submitted_dir: Some(data.clone()),
+            sheet_dir: Some(sheets.clone()),
+            registry: false,
+        };
+        let repair = write_record(&K, &rec, &full);
+        assert!(
+            repair.durable_ok(),
+            "补写后用户数据目录应成功（幂等重写）：{repair:?}"
+        );
+        assert!(!repair.hidden_only, "{repair:?}");
+
+        // 学生把答题卡（连同隐藏账本）删掉后，补写的 durable 位置仍能拦住。
+        std::fs::remove_dir_all(&sheets).unwrap();
+        assert!(
+            matches!(
+                lookup(&K, 2021001, 1, &rec.fingerprint, &full),
+                LedgerState::Found(r) if r == rec
+            ),
+            "补写后删卡仍必须被拦（C-P3-2 的目的）"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// 三处位置**真实写入**验证（Windows）：文件 + 注册表 + 隐藏文件。

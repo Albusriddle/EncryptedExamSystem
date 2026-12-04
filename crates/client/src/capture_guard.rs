@@ -244,8 +244,47 @@ pub fn now_hhmmss() -> String {
     hhmmss_from_datetime(&text)
 }
 
-/// 切屏审计日志路径：与答题卡同目录，`focus-<学号>-<场次>.jsonl`。
-pub fn focus_log_path(sheet_path: &std::path::Path, student_id: u64, session_id: u32) -> PathBuf {
+/// 审计日志文件名里的指纹段：只保留 ASCII 字母数字前 8 位（与账本同一套消毒规则，
+/// 防止来自包内 header 的指纹字符串拼进文件名造成路径穿越）。
+fn fingerprint_short(fingerprint: &str) -> String {
+    let out: String = fingerprint
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .take(8)
+        .collect();
+    if out.is_empty() {
+        "unknown".to_string()
+    } else {
+        out
+    }
+}
+
+/// 切屏审计日志路径：与答题卡同目录，`focus-<学号>-<场次>-<试卷指纹前 8 位>.jsonl`。
+///
+/// C-P3-7：旧名字不含试卷指纹，同一学生在同一台机器用第二份包重考同一场次时，
+/// 会把上一份卷的切屏次数回填进新卡（只多不少）。加上指纹段后两份卷的日志互不干扰。
+pub fn focus_log_path(
+    sheet_path: &std::path::Path,
+    student_id: u64,
+    session_id: u32,
+    paper_fingerprint: &str,
+) -> PathBuf {
+    let file = format!(
+        "focus-{student_id}-{session_id}-{}.jsonl",
+        fingerprint_short(paper_fingerprint)
+    );
+    match sheet_path.parent() {
+        Some(dir) => dir.join(file),
+        None => PathBuf::from(file),
+    }
+}
+
+/// 旧命名（不含试卷指纹）的日志路径：**只用于回填计数**，不再写入（C-P3-7）。
+pub fn legacy_focus_log_path(
+    sheet_path: &std::path::Path,
+    student_id: u64,
+    session_id: u32,
+) -> PathBuf {
     let file = format!("focus-{student_id}-{session_id}.jsonl");
     match sheet_path.parent() {
         Some(dir) => dir.join(file),
@@ -353,7 +392,17 @@ mod tests {
     #[test]
     fn focus_log_path_sits_next_to_answer_sheet() {
         let sheet = PathBuf::from("dir/answers-2021001-1-abcd1234.eea");
-        let log = focus_log_path(&sheet, 2021001, 1);
-        assert_eq!(log, PathBuf::from("dir/focus-2021001-1.jsonl"));
+        // C-P3-7：文件名必须带试卷指纹前 8 位，两份卷的切屏计数互不干扰。
+        let log = focus_log_path(&sheet, 2021001, 1, "91d7055714f35f87");
+        assert_eq!(log, PathBuf::from("dir/focus-2021001-1-91d70557.jsonl"));
+        // 旧命名路径保留给回填用（新名字不含它，两份日志会一起统计）。
+        let legacy = legacy_focus_log_path(&sheet, 2021001, 1);
+        assert_eq!(legacy, PathBuf::from("dir/focus-2021001-1.jsonl"));
+        assert_ne!(log, legacy);
+
+        // 指纹必须消毒：不能把路径分隔符/`..` 拼进文件名。
+        let weird = focus_log_path(&sheet, 2021001, 1, "../../etc/passwd");
+        assert_eq!(weird, PathBuf::from("dir/focus-2021001-1-etcpassw.jsonl"));
+        assert!(!weird.to_string_lossy().contains(".."));
     }
 }

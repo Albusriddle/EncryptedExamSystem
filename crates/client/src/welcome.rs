@@ -141,12 +141,31 @@ impl Welcome {
         }
     }
 
+    /// 弹窗当前是否还开着（供主界面阻止键盘事件穿透到登录框）。
+    pub fn is_open(&self) -> bool {
+        self.open
+    }
+
+    /// 测试专用：强制构造一个打开状态的弹窗（不依赖本机 `skip_welcome` 标记）。
+    #[cfg(test)]
+    pub fn open_for_test() -> Self {
+        Self {
+            open: true,
+            dont_show: false,
+        }
+    }
+
     /// 绘制弹窗。返回 `true` 表示刚被关闭（供调用方切焦点）。
     pub fn show(&mut self, ctx: &egui::Context) -> bool {
         if !self.open {
             return false;
         }
         let mut closed = false;
+        // 除「开始使用」外，Esc/Enter 也能关闭：弹窗没有标题栏关闭按钮，
+        // 首次启动的学生会先找 ×（P3）。Enter 与 Esc 等价于点「开始使用」。
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape) || i.key_pressed(egui::Key::Enter)) {
+            closed = true;
+        }
 
         // 用 Window + anchor(CENTER_CENTER) 居中：Window 会先测量自身尺寸
         // 再按 anchor 摆放，因此不需要我们预先知道宽高。
@@ -342,5 +361,51 @@ mod tests {
         let w = Welcome::new();
         // 只断言构造不 panic 且状态字段合理（不依赖真实用户目录内容）
         assert!(!w.dont_show);
+    }
+
+    /// P3：欢迎弹窗没有标题栏关闭按钮，Esc/Enter 必须也能关闭，否则首次启动的
+    /// 学生只会盯着一个关不掉的窗口找 ×。
+    #[test]
+    fn escape_or_enter_closes_the_dialog() {
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1024.0, 768.0));
+        let key_input = |key: egui::Key| egui::RawInput {
+            screen_rect: Some(screen),
+            events: vec![egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::default(),
+            }],
+            ..Default::default()
+        };
+
+        let ctx = egui::Context::default();
+        let mut w = Welcome::open_for_test();
+        assert!(w.is_open());
+        // 无输入：保持打开。
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| {
+                let _ = w.show(ctx);
+            },
+        );
+        assert!(w.is_open(), "没有输入时弹窗必须还在");
+        // Esc：关闭。
+        let _ = ctx.run(key_input(egui::Key::Escape), |ctx| {
+            let _ = w.show(ctx);
+        });
+        assert!(!w.is_open(), "Esc 必须能关闭欢迎弹窗");
+
+        // Enter：同样关闭。
+        let ctx = egui::Context::default();
+        let mut w = Welcome::open_for_test();
+        let _ = ctx.run(key_input(egui::Key::Enter), |ctx| {
+            let _ = w.show(ctx);
+        });
+        assert!(!w.is_open(), "Enter 必须能关闭欢迎弹窗");
     }
 }

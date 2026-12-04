@@ -152,29 +152,32 @@ pub fn unlock_with_pin(student_id: u64, pin: Option<&str>, opts: &UnlockOpts) ->
     .context("解锁失败（包损坏或 KDF 参数异常）")?;
     let mut unlocked = first;
     if unlocked.is_none() {
+        // 显式指定 --session 时**不能**静默回退到其它场次：CLI/自动化验收里
+        // 「指定了 A 却解锁了 B」是语义错误，也会让脚本误以为指定生效（C-P3-8）。
+        // GUI（session=None）保留回退：重叠场次按时间窗取的一场可能不在该生名单里。
+        if let Some(wanted) = opts.session {
+            anyhow::bail!(
+                "已显式指定 --session {wanted}，但学号 {student_id} 不在该场名单中\
+                 （或该场不在时间窗内）。显式场次不会自动回退到其它场次；\
+                 请核对场次/学号，或去掉 --session 让系统按时间窗自动选择。"
+            );
+        }
         // 重叠场次无交集时 decide_session 会取最小 session_id；若该场没有
         // 这个学生，继续尝试其他仍在时间窗内的场次。门禁已在前面执行。
+        let strict_windows: Vec<SessionWindow> = if net.is_some() {
+            session_windows_strict(&header.sessions)?
+        } else {
+            Vec::new()
+        };
         for other in &header.sessions {
             if other.session_id == session_id {
                 continue;
             }
-            if let Some(n) = &net {
-                let all: Vec<SessionWindow> = header
-                    .sessions
-                    .iter()
-                    .filter_map(|s| {
-                        let start = timegate::parse_rfc3339(&s.start)?;
-                        let end = timegate::parse_rfc3339(&s.end)?;
-                        Some(SessionWindow {
-                            session_id: s.session_id,
-                            start,
-                            end,
-                        })
-                    })
-                    .collect();
-                if timegate::decide_session(&all, Some(other.session_id), n.unix).is_err() {
-                    continue;
-                }
+            if let Some(n) = &net
+                && timegate::decide_session(&strict_windows, Some(other.session_id), n.unix)
+                    .is_err()
+            {
+                continue;
             }
             if let Some(found) = container::try_unlock_session_with_pin(
                 other,
@@ -191,12 +194,7 @@ pub fn unlock_with_pin(student_id: u64, pin: Option<&str>, opts: &UnlockOpts) ->
             }
         }
     }
-    let unlocked = unlocked.with_context(|| {
-        format!(
-            "学号或 PIN 不正确，或学号 {student_id} 不在场次 {session_id} 的名单中。\n\
-                 请确认学生端 exe 与 PIN 表来自同一次打包。"
-        )
-    })?;
+    let unlocked = unlocked.with_context(|| login_failure_message(student_id, session_id))?;
 
     // 5. 解密题库。
     let data = container::decrypt_data(&unlocked.session_secret, &salt, &unlocked.data_ct)
@@ -234,8 +232,13 @@ pub fn unlock_with_pin(student_id: u64, pin: Option<&str>, opts: &UnlockOpts) ->
 
     // 结束时刻必须能解析：validate_sessions 已经保证过，这里再兜一次，
     // 因为"到点自动收卷"依赖它——解析不出来就永远不收盘了。
-    let end_unix = timegate::parse_rfc3339(&unlocked.end)
-        .with_context(|| format!("场次结束时间无法解析：{:?}", unlocked.end))?;
+    // 运行期用**严格**入口（必须带时区偏移）：header 可被重加密（R-04），
+    // 宽松解析会把无偏移时间当 UTC，UTC+8 考场整体偏 8 小时且不报错（S-P2-1）。
+    // 复用 `parse_session_window`：错误里带场次号与具体原因，旧包（v6/v7）
+    // 合法时间都带 `+08:00`，不会误伤。
+    let (_, end_unix) =
+        container::parse_session_window(unlocked.session_id, &unlocked.start, &unlocked.end)
+            .map_err(|e| anyhow::anyhow!("场次结束时间非法：{e}"))?;
 
     Ok(Unlocked {
         student_id,
@@ -250,6 +253,17 @@ pub fn unlock_with_pin(student_id: u64, pin: Option<&str>, opts: &UnlockOpts) ->
         student_review: header.student_review,
         capture_guard: header.capture_guard,
     })
+}
+
+/// 登录失败（学号/PIN 对不上或不在名单）时给学生看的文案。
+///
+/// 旧文案是教师口吻（「确认 exe 与 PIN 表来自同一次打包」）：学生不知道下一步做什么。
+/// 必须同时给**学生**的下一步（举手找监考）与**监考**的核对建议。
+fn login_failure_message(student_id: u64, session_id: u32) -> String {
+    format!(
+        "学号或 PIN 不正确，或学号 {student_id} 不在场次 {session_id} 的名单中。\n\
+         请举手让监考老师核对名单与 PIN；监考可确认学生端 exe 与 PIN 表来自同一次打包。"
+    )
 }
 
 /// 执行时间门禁，返回 (场次编号, 网络时间信息)。
@@ -274,23 +288,31 @@ fn fallback_network_time() -> anyhow::Result<timegate::NetworkTime> {
     })
 }
 
+/// 严格解析 header 里每个场次的时间窗（运行期口径，S-P2-1）。
+///
+/// 为什么不能用 `timegate::parse_rfc3339`：宽松版把「没有时区偏移」的时间当 UTC。
+/// 包内 header 可被重加密（R-04），运行期必须与网页服务端（`container::parse_session_window`）
+/// 同一口径：无偏移/非法格式一律拒绝，报错里带场次号（老师才知道说的是哪一场）。
+fn session_windows_strict(sessions: &[container::SessionHeader]) -> Result<Vec<SessionWindow>> {
+    sessions
+        .iter()
+        .map(|s| {
+            container::parse_session_window(s.session_id, &s.start, &s.end)
+                .map(|(start, end)| SessionWindow {
+                    session_id: s.session_id,
+                    start,
+                    end,
+                })
+                .map_err(|e| anyhow::anyhow!("{e}"))
+        })
+        .collect()
+}
+
 fn run_time_gate(
     header: &Header,
     opts: &UnlockOpts,
 ) -> Result<(u32, Option<timegate::NetworkTime>)> {
-    let windows: Vec<SessionWindow> = header
-        .sessions
-        .iter()
-        .filter_map(|s| {
-            let start = timegate::parse_rfc3339(&s.start)?;
-            let end = timegate::parse_rfc3339(&s.end)?;
-            Some(SessionWindow {
-                session_id: s.session_id,
-                start,
-                end,
-            })
-        })
-        .collect();
+    let windows = session_windows_strict(&header.sessions)?;
 
     #[cfg(debug_assertions)]
     if opts.skip_time_gate {
@@ -1272,6 +1294,173 @@ mod tests {
                 );
             }
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// UX P3：登录失败文案必须给学生**下一步**（举手找监考），不能只写给教师看。
+    #[test]
+    fn login_failure_message_is_actionable_for_student() {
+        let msg = login_failure_message(2021001, 3);
+        assert!(msg.contains("学号或 PIN 不正确"), "{msg}");
+        assert!(msg.contains("2021001") && msg.contains("场次 3"), "{msg}");
+        assert!(msg.contains("举手") && msg.contains("监考"), "{msg}");
+        assert!(msg.contains("PIN 表"), "保留监考核对所需信息：{msg}");
+    }
+
+    /// S-P2-1：运行期时间窗必须**严格**解析——无时区偏移必须拒绝，
+    /// 不能静默按 UTC 解释（UTC+8 考场会整体偏 8 小时且不报错）。
+    ///
+    /// 为什么用 `run_time_gate` 而不是只测辅助函数：生产代码路径就是它，
+    /// 旧实现用 `filter_map(parse_rfc3339)` 会把无偏移时间静默接受。
+    #[cfg(debug_assertions)]
+    #[test]
+    fn time_gate_rejects_times_without_offset() {
+        let header = Header {
+            version: 8,
+            salt: "00".repeat(16),
+            kdf: common::crypto::KdfParams {
+                m_cost: 8,
+                t_cost: 1,
+                p_cost: 1,
+            },
+            sessions: vec![container::SessionHeader {
+                session_id: 3,
+                start: "2026-01-01 09:00".into(), // 没有时区偏移
+                end: "2026-01-01T11:00:00+08:00".into(),
+                data_off: 0,
+                data_len: 0,
+                envelopes: Vec::new(),
+            }],
+            student_review: common::model::StudentReviewPolicy::None,
+            pins_ct: None,
+            time: common::model::TimeConfig {
+                mode: "off".into(),
+                url: String::new(),
+                pubkey: String::new(),
+                max_skew: 0,
+            },
+            capture_guard: true,
+        };
+        // skip_time_gate 只跳过取时；窗口解析发生在它之前（顺序见 run_time_gate）。
+        let opts = UnlockOpts {
+            skip_time_gate: true,
+            ..UnlockOpts::default()
+        };
+        let err = run_time_gate(&header, &opts).unwrap_err().to_string();
+        assert!(
+            err.contains("时区") && err.contains("开始时间无效"),
+            "无偏移时间必须拒绝且指出缺什么：{err}"
+        );
+        assert!(err.contains("#3"), "报错必须带场次号：{err}");
+
+        // 合法写法（Z 与 +08:00）必须通过，时区不同但时刻相同的起止时间要一致。
+        let mut ok = header.clone();
+        ok.sessions[0].start = "2026-01-01T09:00:00+08:00".into();
+        ok.sessions[0].end = "2026-01-01T03:00:00Z".into();
+        let (sid, net) = run_time_gate(&ok, &opts).expect("合法带偏移时间应通过");
+        assert_eq!(sid, 3);
+        assert!(net.is_none(), "跳过门禁时没有网络时间");
+
+        // 结束不晚于开始也是非法场次（严格入口统一校验）。
+        let mut bad_end = header;
+        bad_end.sessions[0].start = "2026-01-01T09:00:00+08:00".into();
+        bad_end.sessions[0].end = "2026-01-01T08:00:00+08:00".into();
+        let err = run_time_gate(&bad_end, &opts).unwrap_err().to_string();
+        assert!(err.contains("结束时间必须晚于开始时间"), "{err}");
+    }
+
+    /// C-P3-8：显式 `--session` 不能静默回退到其它活跃场次；
+    /// GUI（`session=None`）仍保留「按时间窗取一场、该生不在时尝试其它场次」的兜底。
+    #[cfg(debug_assertions)]
+    #[test]
+    fn explicit_session_does_not_silently_fall_back() {
+        use common::model::{
+            ExamBank, Question, QuestionBody, Session, SessionExam, StudentReviewPolicy,
+        };
+        let dir = scratch("explicit-session");
+        let master = [0x31u8; 32];
+        let salt = [0x11u8; 16];
+        let make_bank = |exam_id: &str| ExamBank {
+            exam_id: exam_id.into(),
+            title: format!("题库 {exam_id}"),
+            pick: 1,
+            questions: (0..2)
+                .map(|i| Question {
+                    id: format!("{exam_id}q{i}"),
+                    qtype: "single".into(),
+                    stem: format!("第 {i} 题"),
+                    options: vec!["1".into(), "2".into()],
+                    body: QuestionBody::Text,
+                    code_language: None,
+                    code_languages: Vec::new(),
+                    samples: Vec::new(),
+                    kp: None,
+                    difficulty: Some(1),
+                    answer: Some("A".into()),
+                    judge: None,
+                    score: 2,
+                })
+                .collect(),
+        };
+        let make_session = |session_id: u32, bank: &str, student: u64| Session {
+            session_id,
+            start: "2026-01-01T09:00:00+08:00".into(),
+            end: "2026-12-31T11:00:00+08:00".into(),
+            students: vec![student],
+            exams: vec![SessionExam {
+                file: format!("{bank}.json"),
+                pick: None,
+                difficulty_min: None,
+                difficulty_max: None,
+            }],
+            sections: Vec::new(),
+        };
+        let payload = container::build_payload_with_options(
+            &master,
+            &[make_bank("a"), make_bank("b")],
+            &[make_session(1, "a", 2021001), make_session(2, "b", 2021002)],
+            &salt,
+            common::crypto::KdfParams {
+                m_cost: 8,
+                t_cost: 1,
+                p_cost: 1,
+            },
+            true,
+            None,
+            None,
+            StudentReviewPolicy::None,
+            true,
+        )
+        .expect("构造双场次 payload");
+        let pkg = dir.join("two-sessions.exe");
+        std::fs::write(
+            &pkg,
+            container::append_payload_to_exe(b"stub", &payload).expect("追加 payload"),
+        )
+        .expect("写包");
+
+        // 学生 2021002 只在场次 2。显式指定场次 1：必须报错，不能偷偷解锁场次 2。
+        let mut opts = opts_for(&pkg);
+        opts.session = Some(1);
+        opts.skip_time_gate = true;
+        let err = unlock_with_pin(2021002, None, &opts)
+            .expect_err("显式场次不匹配时必须失败")
+            .to_string();
+        assert!(
+            err.contains("显式场次不会自动回退"),
+            "必须明确说明不回退：{err}"
+        );
+        assert!(err.contains("2021002") && err.contains("1"), "{err}");
+
+        // 指定匹配的场次 2：正常解锁。
+        opts.session = Some(2);
+        let unlocked = unlock_with_pin(2021002, None, &opts).expect("场次 2 应能解锁");
+        assert_eq!(unlocked.session_id, 2);
+
+        // GUI 形态（不指定场次）：门禁取场次 1，该生不在场次 1 → 回退到场次 2。
+        opts.session = None;
+        let unlocked = unlock_with_pin(2021002, None, &opts).expect("GUI 形态应能回退");
+        assert_eq!(unlocked.session_id, 2, "GUI 兜底必须保留");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

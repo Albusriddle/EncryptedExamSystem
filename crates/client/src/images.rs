@@ -40,13 +40,37 @@ thread_local! {
 /// 失败缓存条数（坏图通常只有一两张，32 足够）。
 const FAILED_LIMIT: usize = 32;
 
+// 测试用计数：`key_of`（整条 URI 的 blake3）与 `decode_data_uri` 的调用次数。
+// 用 thread_local：cargo test 并行跑用例，全局计数会被别的用例污染。
+#[cfg(test)]
+thread_local! {
+    pub(crate) static KEY_HASH_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static DECODE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// 取图片纹理：命中缓存直接返回，否则解码并上传。
 ///
 /// **缓存键必须是 URI 字符串的哈希**：早期版本先 base64 解码再算键，
 /// 命中缓存也要先付一次 ~2MB 的解码成本，滚动时每帧都卡。
+///
+/// 调用方若已有预计算的键（`markdown::Block::Image::key`，解析时算过一次），
+/// 应使用 [`texture_for_key`]：否则每帧仍要对整条 data URI 重算 blake3。
+// 生产路径统一走 `texture_for_key`；本函数与 `key_of` 仅测试/外部调用使用。
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn texture_for_uri(ctx: &egui::Context, uri: &str) -> Option<egui::TextureHandle> {
     let key = key_of(uri);
+    texture_for_key(ctx, key, uri)
+}
 
+/// 同 [`texture_for_uri`]，但复用调用方已算好的 16 字节键（C-P2-3）。
+///
+/// 键随 `parse_cached` 的 `Rc` 复用：同一道图片题滚动 60 帧，整条 base64 的
+/// blake3 只算 1 次、base64 解码也只做 1 次（纹理缓存命中）。
+pub fn texture_for_key(
+    ctx: &egui::Context,
+    key: [u8; 16],
+    uri: &str,
+) -> Option<egui::TextureHandle> {
     if let Some(hit) = CACHE.with(|c| {
         c.borrow()
             .iter()
@@ -104,7 +128,11 @@ fn remember_failure(key: [u8; 16]) {
 }
 
 /// 用 blake3 取 URI 的前 16 字节做键（避免 DefaultHasher 的碰撞串图风险）。
+// 生产路径用解析时预计算的键，本函数仅 `texture_for_uri` 与测试使用。
+#[cfg_attr(not(test), allow(dead_code))]
 fn key_of(uri: &str) -> [u8; 16] {
+    #[cfg(test)]
+    KEY_HASH_CALLS.with(|c| c.set(c.get() + 1));
     let h = blake3::hash(uri.as_bytes());
     let mut key = [0u8; 16];
     key.copy_from_slice(&h.as_bytes()[..16]);
@@ -155,6 +183,8 @@ fn decode_with_limits(bytes: &[u8]) -> Result<image::DynamicImage, image::ImageE
 
 /// 解析 `data:image/png;base64,…`；其它形式（http/文件路径）一律拒绝。
 pub fn decode_data_uri(uri: &str) -> Option<Vec<u8>> {
+    #[cfg(test)]
+    DECODE_CALLS.with(|c| c.set(c.get() + 1));
     let rest = uri.strip_prefix("data:")?;
     let (meta, data) = rest.split_once(',')?;
     if !meta.starts_with("image/") || !meta.contains(";base64") {
@@ -203,6 +233,53 @@ mod tests {
         let ctx = egui::Context::default();
         let tex = texture_for_uri(&ctx, PNG_1PX).expect("应能生成纹理");
         assert_eq!(tex.size(), [1, 1]);
+    }
+
+    /// C-P2-3：渲染层拿解析时算好的键，**不得每帧对整条 data URI 重算 blake3**；
+    /// 失败图第二次也必须走失败缓存（不再 base64 解码）。
+    #[test]
+    fn precomputed_key_skips_rehash_and_redecode() {
+        let ctx = egui::Context::default();
+        // 唯一 URI，避免与其它用例共享线程内缓存。
+        let uri = format!("data:image/png;base64,{}", "A".repeat(120));
+        let key = key_of(&uri); // 基线：只在这里算一次哈希
+        let hash_before = KEY_HASH_CALLS.with(|c| c.get());
+        let decode_before = DECODE_CALLS.with(|c| c.get());
+
+        assert!(
+            texture_for_key(&ctx, key, &uri).is_none(),
+            "坏图必须返回 None"
+        );
+        assert!(
+            texture_for_key(&ctx, key, &uri).is_none(),
+            "第二次走失败缓存"
+        );
+        assert_eq!(
+            KEY_HASH_CALLS.with(|c| c.get()) - hash_before,
+            0,
+            "预计算键路径不得再对整条 URI 做 blake3"
+        );
+        assert_eq!(
+            DECODE_CALLS.with(|c| c.get()) - decode_before,
+            1,
+            "同一张图只解码一次（第二次命中失败缓存）"
+        );
+    }
+
+    /// 有效图片：两次渲染命中同一纹理，且不再重复哈希 URI。
+    #[test]
+    fn same_texture_is_reused_across_frames() {
+        let ctx = egui::Context::default();
+        let key = key_of(PNG_1PX);
+        let hash_before = KEY_HASH_CALLS.with(|c| c.get());
+        let first = texture_for_key(&ctx, key, PNG_1PX).expect("应能生成纹理");
+        let second = texture_for_key(&ctx, key, PNG_1PX).expect("第二次应命中缓存");
+        assert_eq!(first.id(), second.id(), "同一张图必须复用同一纹理句柄");
+        assert_eq!(
+            KEY_HASH_CALLS.with(|c| c.get()) - hash_before,
+            0,
+            "渲染路径不得重复对 URI 做 blake3"
+        );
     }
 
     #[test]

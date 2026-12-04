@@ -217,6 +217,29 @@ pub struct ExamApp {
     /// 为什么不复用 `save_error`：答题卡保存成功会清空 `save_error`，而「账本只写进
     /// 了删卡就一起消失的隐藏文件」是另一件事——被顺手抹掉，老师会以为拦截生效了。
     ledger_error: Option<String>,
+    /// 启动诊断告警（旧卡无法读取/已备份、找不到可写目录）。
+    ///
+    /// **独立于 `save_error`**：旧实现把「原有答题卡无法读取，已备份到 …」写进
+    /// `save_error`，而紧接着首帧自动保存成功就把它清空——告警只画了 1 帧
+    /// （v1.13.3 C-P2-1）。学生根本来不及看到旧答案被备份到了哪里。
+    /// 只在学生点「知道了」或换卷（重新解锁）时清空。
+    startup_notice: Option<String>,
+    /// 「复制路径」成功后的确认反馈（P3-10）。
+    ///
+    /// 旧实现点了没有任何反馈，学生无法确认剪贴板里是路径而不是旧内容。
+    copy_notice: Option<String>,
+    /// 自动定位曾因「文件缺失」告警过（C-P3-5）。
+    ///
+    /// 一次性闸门置位后，学生点「重试保存」把文件补出来也不会再自动定位；
+    /// 这个标志用来在补写成功后重新触发一次。
+    auto_reveal_missing: bool,
+    /// 考试进行中关窗的二次确认框（U-P2-4）。`true` = 正在问。
+    close_confirm: bool,
+    /// 上一次尝试登录的学号：登录失败返回 Idle 时保留（P3-7）。
+    ///
+    /// 旧实现 `Stage::Idle { input: String::new(), … }` 把学号与 PIN 一起清空，
+    /// PIN 错一次就要重输 10 位学号。
+    last_student_input: Option<String>,
     /// 最近一次写答题卡是否**durable 落盘成功**（交卷页要据此判断卡是否真的在盘上）。
     ///
     /// 只由 [`ExamApp::save_sheet_now`] 维护：自动保存也置位（卡确实写成功了），
@@ -286,6 +309,11 @@ impl ExamApp {
             reveal_started: None,
             ledger_pending: false,
             ledger_error: None,
+            startup_notice: None,
+            copy_notice: None,
+            auto_reveal_missing: false,
+            close_confirm: false,
+            last_student_input: None,
             last_save_durable: false,
             review_mode: false,
             last_state_dump: None,
@@ -304,6 +332,8 @@ impl ExamApp {
 
     /// 启动后台解锁。
     fn start_unlock(&mut self, student_id: u64, pin: String) {
+        // P3-7：失败返回 Idle 时要保留学号，所以先记下来。
+        self.last_student_input = Some(student_id.to_string());
         let (tx, rx) = mpsc::channel();
         let opts = self.opts.clone();
         std::thread::spawn(move || {
@@ -333,6 +363,9 @@ impl ExamApp {
             Ok(Ok(unlocked)) => {
                 // 换卷：清掉上一份试卷残留的矩形与跳转请求
                 self.nav.reset_for_new_paper();
+                // 换卷/重新解锁：上一份卷的启动诊断告警不再适用。
+                self.startup_notice = None;
+                self.copy_notice = None;
                 // 以解锁时取到的网络时间为基准建时钟；之后由单调时钟推进
                 self.clock = unlocked.net.as_ref().map(|n| SyncedClock::new(n.unix));
                 self.expired = false;
@@ -365,19 +398,27 @@ impl ExamApp {
                         migrate_legacy_sheet(path, &legacy);
 
                         let mut chosen = path.clone();
-                        restored = std::fs::read(path)
-                            .ok()
-                            .and_then(|b| common::answer_sheet::open(&unlocked.k_manifest, &b).ok())
-                            .filter(|s| {
-                                s.paper_fingerprint == paper_fp
-                                    && s.student_id == unlocked.student_id
-                                    && s.session_id == unlocked.session_id
-                                    && s.qids == expected_qids
-                            });
+                        // 读文件本身可能瞬时失败（杀软扫描/网络共享抖动）：先重试 1–2 次，
+                        // 一次失败就当「损坏」改名备份并新建空卡会把好卡变成空卷（C-P3-1）。
+                        let mut read_failed = false;
+                        let mut restored = match read_file_with_retry(path) {
+                            Ok(bytes) => common::answer_sheet::open(&unlocked.k_manifest, &bytes)
+                                .ok()
+                                .filter(|s| {
+                                    s.paper_fingerprint == paper_fp
+                                        && s.student_id == unlocked.student_id
+                                        && s.session_id == unlocked.session_id
+                                        && s.qids == expected_qids
+                                }),
+                            Err(_) => {
+                                read_failed = true;
+                                None
+                            }
+                        };
                         if restored.is_none()
                             && let Some(rec) = find_recovered_sheet(path)
                         {
-                            let candidate = std::fs::read(&rec)
+                            let candidate = read_file_with_retry(&rec)
                                 .ok()
                                 .and_then(|b| {
                                     common::answer_sheet::open(&unlocked.k_manifest, &b).ok()
@@ -412,15 +453,20 @@ impl ExamApp {
                                     recovered = path.with_extension(format!("eea.recovered.{r}"));
                                 }
                                 chosen = recovered;
-                                self.save_error = Some(format!(
+                                self.startup_notice = Some(format!(
                                     "原有答题卡无法读取，且备份失败：{e}\n原文件保持不动：{}",
                                     path.display()
                                 ));
                             } else {
-                                self.save_error = Some(format!(
-                                    "原有答题卡无法读取，已备份到：{}",
-                                    bak.display()
-                                ));
+                                // 区分「读不了」与「解密/校验不过」：两种情况下一步不同
+                                // （前者可重开程序或稍后再试，后者要监考人工处理）。
+                                let reason = if read_failed {
+                                    "原有答题卡读取失败（已重试多次，可能被安全软件或共享目录占用）"
+                                } else {
+                                    "原有答题卡无法解密（可能来自别的试卷、或文件已损坏）"
+                                };
+                                self.startup_notice =
+                                    Some(format!("{reason}，已备份到：{}", bak.display()));
                             }
                         }
                         save_path = Some(chosen);
@@ -428,13 +474,13 @@ impl ExamApp {
                     None => {
                         // 没有可写目录：**不要**偷偷写到当前目录（开始菜单启动时那是
                         // System32，写不进去），更不要静默——学生必须知道答案不会落盘。
-                        self.save_error = Some(
+                        self.startup_notice = Some(
                             "找不到可写的答题卡目录，本次作答不会落盘；\
                              请把客户端放到可写目录，或设置 LOCALAPPDATA / XDG_DATA_HOME。"
                                 .to_string(),
                         );
                     }
-                }
+                };
                 // #8 换目录恢复：学生把 exe 挪到别处（重新下载到桌面/换机器目录）后，
                 // 期望路径上没有卡，但旧卡还在 exe 原目录或 %LOCALAPPDATA%\ExamSystem\answers。
                 // 新建空卡之前先按 (学生, 场次, 试卷指纹) 精确找回，绝不让学生的作答凭空消失。
@@ -465,6 +511,9 @@ impl ExamApp {
                 // 他就能接着作答并再次交卷——账本命中时必须拦下（或就地冻结）。
                 // 已交卷卡不查：那是学生自己的卡，走正常的已交卷/回看页。
                 let restored_submitted = restored.as_ref().is_some_and(|s| s.submitted);
+                // 本次是**新建空卡**（不是恢复）：上一轮同名卡留下的自动定位标记
+                // 与学生这一轮作答无关，必须清掉——否则这张卡下次交卷时不会自动定位。
+                let created_new_sheet = restored.is_none();
                 let ledger_sheet_dir = save_path
                     .as_deref()
                     .or(sheet_path.as_deref())
@@ -541,6 +590,10 @@ impl ExamApp {
                     .checked_sub(Duration::from_secs(5))
                     .unwrap_or_else(std::time::Instant::now);
                 self.sheet_path = save_path;
+                if created_new_sheet && let Some(path) = self.sheet_path.as_deref() {
+                    // 新空卡：清掉上一轮同名卡的「已自动定位」标记（见上方注释）。
+                    let _ = std::fs::remove_file(reveal_marker_path(path));
+                }
                 // 从磁盘恢复出的**已交卷**卡：它就在盘上（且刚才能解密），
                 // 交卷页不需要再报「未落盘」。未交卷卡要等交卷后的 durable 写盘。
                 self.last_save_durable = restored_submitted;
@@ -550,16 +603,26 @@ impl ExamApp {
                 self.folder_error = None;
                 // 换卷/重登：上一份卡的「自动定位」已无意义，复位闸门并丢掉在途请求，
                 // 否则下一次进入已交卷页不会自动复制/打开（或上了张卡的错误提示）。
-                self.post_submit_revealed = false;
+                //
+                // C-P3-6：同一张卡只自动定位一次——标记文件放在答题卡同目录，
+                // 学生误关/重启客户端后不再重复弹资源管理器、重复覆盖剪贴板。
+                // 换一份卷（文件名含试卷指纹）就是另一张卡，标记自然不命中。
+                self.post_submit_revealed =
+                    self.sheet_path.as_deref().is_some_and(reveal_marker_exists);
+                self.auto_reveal_missing = false;
                 self.reveal_rx = None;
                 self.reveal_started = None;
-                self.ledger_pending = false;
+                // C-P3-2：恢复出**已交卷**卡时补写一次账本（幂等）：上次运行可能只写进了
+                // 隐藏文件（用户目录/注册表失败），不补写的话学生删卡后重启仍能重考。
+                // 放在 ledger_pending 上由 save_sheet_now 成功后 flush，失败会常驻告警。
+                self.ledger_pending = restored_submitted;
                 self.stage = Stage::Paper(Box::new(unlocked));
                 true
             }
             Ok(Err(msg)) => {
+                // P3-7：只清 PIN，保留学号与错误原因（PIN 错一次不用重输 10 位学号）。
                 self.stage = Stage::Idle {
-                    input: String::new(),
+                    input: self.last_student_input.take().unwrap_or_default(),
                     pin: String::new(),
                     error: Some(msg),
                 };
@@ -570,7 +633,7 @@ impl ExamApp {
             Err(TryRecvError::Empty) => false,
             Err(TryRecvError::Disconnected) => {
                 self.stage = Stage::Idle {
-                    input: String::new(),
+                    input: self.last_student_input.take().unwrap_or_default(),
                     pin: String::new(),
                     error: Some("后台线程异常退出（可能是内存不足）".into()),
                 };
@@ -628,10 +691,48 @@ impl eframe::App for ExamApp {
         }
         self.poll();
 
+        // U-P2-4：考试进行中关窗必须二次确认。
+        // 网页端有 beforeunload，桌面端旧实现直接退出（只落盘），学生误触 Alt+F4
+        // 就会中断本次考试界面且剩余时间不暂停。已交卷/到点收卷后不再拦。
+        if ctx.input(|i| i.viewport().close_requested())
+            && should_confirm_close(
+                matches!(self.stage, Stage::Paper(_)),
+                self.expired,
+                self.sheet.as_ref().is_some_and(|s| s.submitted),
+            )
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.close_confirm = true;
+        }
+        if self.close_confirm {
+            match render_close_confirm(ctx) {
+                Some(true) => {
+                    self.close_confirm = false;
+                    self.save_sheet_now();
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+                Some(false) => self.close_confirm = false,
+                None => {}
+            }
+        }
+
         if let Some(err) = &self.save_error {
             egui::TopBottomPanel::top("save_error").show(ctx, |ui| {
                 ui.colored_label(egui::Color32::from_rgb(200, 60, 60), err);
             });
+        }
+        // 启动诊断告警（旧卡已备份 / 无可写目录）：独立于 save_error，学生点「知道了」
+        // 或换卷才清空。旧实现写进 save_error，下一帧保存成功就抹掉（C-P2-1）。
+        if let Some(text) = self.startup_notice.take() {
+            let mut keep = true;
+            egui::TopBottomPanel::top("startup_notice").show(ctx, |ui| {
+                if render_startup_notice(ui, &text) {
+                    keep = false;
+                }
+            });
+            if keep {
+                self.startup_notice = Some(text);
+            }
         }
         // 切屏审计告警是独立面板：与答题卡保存成功/失败互不影响（见字段注释）。
         if let Some(err) = &self.focus_audit_error {
@@ -769,7 +870,7 @@ impl eframe::App for ExamApp {
 
                     ui.add_space(10.0);
                     ui.label(egui::RichText::new("登录 PIN（没有则留空）").size(14.0));
-                    ui.add(
+                    let pin_resp = ui.add(
                         egui::TextEdit::singleline(pin)
                             .hint_text("6 位 PIN")
                             .password(true)
@@ -781,9 +882,15 @@ impl eframe::App for ExamApp {
                     let clicked = ui
                         .add_sized([240.0, 40.0], egui::Button::new("开始考试"))
                         .clicked();
-                    let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    // Enter 在学号框与 PIN 框都要能登录：启用 PIN 的场次里学生最后填的是
+                    // PIN，按回车没反应会以为程序卡了（P3-8）。
+                    let pressed_enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    let enter_student = resp.lost_focus() && pressed_enter;
+                    let enter_pin = pin_resp.lost_focus() && pressed_enter;
 
-                    if clicked || enter {
+                    if (clicked || enter_student || enter_pin) && !self.welcome.is_open() {
+                        // 欢迎弹窗打开时，Enter/Esc 由弹窗消费；不能让登录框同时收到
+                        // 回车提交（否则学生"关弹窗"会顺手发起登录，见 UX P3）。
                         submit = Some((input.clone(), pin.clone()));
                     }
 
@@ -807,16 +914,21 @@ impl eframe::App for ExamApp {
                     ui.spinner();
                     ui.add_space(16.0);
                     let elapsed = started.elapsed().as_secs_f32();
-                    // 分阶段提示：取时约 0.25s，Argon2 约 0.1s；
-                    // 超过 3 秒说明网络慢，给学生一个心理预期。
-                    let msg = if elapsed < 1.0 {
-                        "正在获取网络时间…"
-                    } else if elapsed < 3.0 {
-                        "正在校验考试时间与名单…"
-                    } else {
-                        "网络较慢，仍在尝试获取可信时间…"
-                    };
-                    ui.label(egui::RichText::new(msg).size(16.0));
+                    // 后台到底做到哪一步只有工作线程知道，界面**不能按秒数猜阶段**：
+                    // 旧实现 1s 后一律显示「正在校验考试时间与名单…」，网慢时学生看到
+                    // 的"阶段"是编的（P3-9）。这里只描述正在做的事，慢就如实说慢。
+                    ui.label(
+                        egui::RichText::new("正在连接服务器校验考试时间（需要联网，请稍候）…")
+                            .size(16.0),
+                    );
+                    if elapsed >= 3.0 {
+                        ui.add_space(8.0);
+                        ui.label(
+                            egui::RichText::new("网络较慢，仍在尝试获取可信时间；请勿关闭窗口。")
+                                .size(13.0)
+                                .color(egui::Color32::from_rgb(190, 120, 0)),
+                        );
+                    }
                     ui.add_space(8.0);
                     ui.label(
                         egui::RichText::new(format!("已用时 {elapsed:.1} 秒"))
@@ -859,7 +971,8 @@ impl eframe::App for ExamApp {
                         ui.colored_label(
                             egui::Color32::from_rgb(200, 120, 40),
                             "检测到本机的提交记录，但记录无法校验（可能被改动）。\
-                             为避免重复作答，已按已交卷处理。",
+                             为避免重复作答，已按已交卷处理。\n\
+                             可以先完全关闭本程序再重新打开一次；仍被拦截时请联系监考。",
                         );
                     }
                     // #8：拦截页显示「期望的答题卡路径」，学生/监考才能对上号找卡。
@@ -888,9 +1001,12 @@ impl eframe::App for ExamApp {
                     );
                     ui.add_space(10.0);
                     ui.label(
-                        egui::RichText::new("如确需重考，请联系监考执行重置。")
-                            .size(18.0)
-                            .strong(),
+                        egui::RichText::new(
+                            "如确需重考，请举手联系监考执行重置：重置必须在这台学生机上、\
+                             用该学生的 Windows 账户执行（教师手册 §8.7）。",
+                        )
+                        .size(16.0)
+                        .strong(),
                     );
                     ui.add_space(20.0);
                     ui.label(
@@ -914,12 +1030,14 @@ impl eframe::App for ExamApp {
 
             // 切屏审计文件与答题卡同目录。**路径真的设置成功后**才置位：首帧
             // `sheet_path` 可能还是 None（v1.11 的旧实现无条件置位 → 整场不写日志）。
+            let paper_fp = unlocked.paper.fingerprint();
             self.focus_audit_ready = crate::focus_audit::sync_path(
                 &mut self.focus_audit,
                 self.focus_audit_ready,
                 self.sheet_path.as_deref(),
                 unlocked.student_id,
                 unlocked.session_id,
+                &paper_fp,
             );
 
             // 防截屏/录屏：窗口句柄首帧之后才稳定，只尝试一次。
@@ -1024,8 +1142,11 @@ impl eframe::App for ExamApp {
                         &mut self.folder_error,
                         &mut reveal_requested,
                         &mut retry_requested,
+                        &mut self.copy_notice,
                     );
                 });
+                // 到点收卷的超限分支（frozen=false）也可能显示路径：没有可冻结的卡，
+                // 自动定位只在真的冻结且落盘后才有意义，这里不做额外动作。
                 // 「打开所在文件夹」按钮改为后台线程执行：渲染里只记请求，这里才真正启动。
                 if let Some(path) = reveal_requested.take() {
                     self.start_reveal(path);
@@ -1133,6 +1254,7 @@ impl eframe::App for ExamApp {
                             &mut self.folder_error,
                             &mut reveal_requested,
                             &mut retry_requested,
+                            &mut self.copy_notice,
                         );
                     });
                     // 「打开所在文件夹」按钮改为后台线程执行：渲染里只记请求。
@@ -1177,13 +1299,19 @@ impl eframe::App for ExamApp {
             self.nav.set_answered(flags);
             let nav_submitted = self.sheet.as_ref().is_some_and(|s| s.submitted);
             let nav_can_submit = self.sheet.as_ref().is_some_and(|s| !s.submitted) && !self.expired;
+            let mut cancel_confirm = false;
             self.nav.show(
                 ctx,
                 &sections,
                 nav_can_submit,
                 nav_submitted,
                 confirm_is_active(self.confirm_submit_at, now_instant),
+                &mut cancel_confirm,
             );
+            if cancel_confirm {
+                // 题号卡「取消交卷」：立即退出确认态，不能等到 5 秒超时（P3-1）。
+                self.confirm_submit_at = None;
+            }
             #[allow(clippy::collapsible_if)]
             if self.nav.take_submit_requested() {
                 // 交卷那一刻把切屏次数一起冻结进卡（#3）；先取计数再借 `self.sheet`。
@@ -1283,27 +1411,48 @@ impl eframe::App for ExamApp {
 
         // 闭包结束后再切状态。
         if let Some((raw, pin)) = submit {
-            let trimmed = raw.trim();
-            match trimmed.parse::<u64>() {
-                Ok(0) => {
-                    self.stage = Stage::Idle {
-                        input: raw,
-                        pin,
-                        error: Some("学号必须是正整数".into()),
-                    };
-                    self.focus_pending = true;
-                }
+            match parse_student_input(&raw) {
                 Ok(sid) => self.start_unlock(sid, pin),
-                Err(_) => {
+                Err(message) => {
                     self.stage = Stage::Idle {
                         input: raw,
                         pin,
-                        error: Some("学号必须是纯数字".into()),
+                        error: Some(message),
                     };
                     self.focus_pending = true;
                 }
             }
         }
+    }
+}
+
+/// 登录学号输入 → 学号（或**可行动**的错误文案）。
+///
+/// 旧实现把空输入、超长数字、非数字全报成「学号必须是纯数字」，学生不知道
+/// 到底哪一步错了（P3）。空输入提示「请输入」，全角数字提示切输入法，
+/// 位数超 u64 提示位数——每种情况都要能照着改。
+fn parse_student_input(raw: &str) -> Result<u64, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("请输入学号".to_string());
+    }
+    if trimmed.chars().any(|c| ('０'..='９').contains(&c)) {
+        return Err("学号必须是半角数字（当前含全角数字，请切换输入法后重输）".to_string());
+    }
+    if !trimmed.chars().all(|c| c.is_ascii_digit()) {
+        return Err("学号必须是纯数字（不要包含空格、字母或符号）".to_string());
+    }
+    if trimmed.len() > 19 {
+        return Err(format!(
+            "学号位数不对（最多 19 位数字，当前 {} 位）",
+            trimmed.len()
+        ));
+    }
+    match trimmed.parse::<u64>() {
+        Ok(0) => Err("学号必须是正整数".to_string()),
+        Ok(id) => Ok(id),
+        // 19 位以内仍溢出只可能是超出 u64 上限（10^19 附近），提示可行动信息。
+        Err(_) => Err("学号超出可表示范围，请核对学号".to_string()),
     }
 }
 
@@ -1405,7 +1554,9 @@ fn submitted_path_state(
                 action: "找不到答题卡落盘路径，本次作答没有落盘；请立即举手，由监考现场处理。"
                     .to_string(),
                 show_actions: false,
-                show_retry: true,
+                // 没有可写目录时 `save_sheet_now` 会直接返回：重试按钮是死的（C-P3-3），
+                // 不给按钮，改为文字说明「重试保存不可用」。
+                show_retry: false,
                 danger: true,
             },
         };
@@ -1417,7 +1568,8 @@ fn submitted_path_state(
             .to_string(),
         // 未落盘时禁用复制/打开：路径只是「打算写到这里」，复制出去会误导监考。
         show_actions: false,
-        show_retry: true,
+        // 没有路径 = 没有可写目录：重试保存不会生效（死按钮），改由渲染处给原因（C-P3-3）。
+        show_retry: sheet_path.is_some(),
         danger: true,
     }
 }
@@ -1425,6 +1577,124 @@ fn submitted_path_state(
 /// 冻结后的切屏次数提示（纯函数：0 次不显示，避免"本场切屏 0 次"多余占位）。
 fn frozen_switch_notice(count: u32) -> Option<String> {
     (count > 0).then(|| format!("本场切屏 {count} 次（已冻结）"))
+}
+
+/// 「复制路径」成功后的反馈文案（P3-10：点了必须有反馈）。
+const COPY_PATH_OK: &str = "✓ 已复制路径（可粘贴到提交页）";
+/// 启动诊断告警的确认按钮（学生点掉后才清空，见 `startup_notice` 字段注释）。
+const STARTUP_NOTICE_ACK: &str = "知道了";
+
+/// 读答题卡文件；瞬时失败重试 1–2 次（C-P3-1）。
+///
+/// 杀软扫描、网络共享目录抖动、U 盘短暂占用都会让一次 `std::fs::read` 失败。
+/// 旧实现直接把它当「损坏」→ 改名备份 + 新建空卡，学生当场看到的是空卷
+/// （数据虽在 `.bak`，但考场里没人会去找）。
+fn read_file_with_retry(path: &Path) -> std::io::Result<Vec<u8>> {
+    const ATTEMPTS: usize = 3;
+    let mut last: Option<std::io::Error> = None;
+    for attempt in 0..ATTEMPTS {
+        match std::fs::read(path) {
+            Ok(bytes) => return Ok(bytes),
+            Err(e) => {
+                last = Some(e);
+                if attempt + 1 < ATTEMPTS {
+                    std::thread::sleep(Duration::from_millis(40));
+                }
+            }
+        }
+    }
+    Err(last.unwrap_or_else(|| std::io::Error::other("未知读取错误")))
+}
+
+/// 自动定位的一次性标记文件：与答题卡同目录，`.<答题卡文件名>.revealed`（C-P3-6）。
+fn reveal_marker_path(sheet_path: &Path) -> std::path::PathBuf {
+    let name = sheet_path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "answers.eea".to_string());
+    let marker = format!(".{name}.revealed");
+    match sheet_path.parent() {
+        Some(dir) => dir.join(marker),
+        None => std::path::PathBuf::from(marker),
+    }
+}
+
+/// 这张卡是否已经自动定位过（重启后不再重复弹窗/覆盖剪贴板）。
+fn reveal_marker_exists(sheet_path: &Path) -> bool {
+    reveal_marker_path(sheet_path).is_file()
+}
+
+/// 记录「这张卡已自动定位过」。写失败不影响作答，只是下次启动会再定位一次。
+fn remember_reveal_marker(sheet_path: &Path) {
+    let path = reveal_marker_path(sheet_path);
+    if let Some(dir) = path.parent()
+        && !dir.as_os_str().is_empty()
+    {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = std::fs::write(path, b"revealed-v1");
+}
+
+/// 启动诊断告警面板（独立于 `save_error`，学生点「知道了」才清）。
+///
+/// 返回 `true` = 本帧点了「知道了」，调用方应清空字段。
+fn render_startup_notice(ui: &mut egui::Ui, notice: &str) -> bool {
+    let mut ack = false;
+    egui::Frame::none()
+        .fill(egui::Color32::from_rgb(255, 248, 225))
+        .inner_margin(egui::Margin::symmetric(10.0, 8.0))
+        .show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.colored_label(
+                    egui::Color32::from_rgb(160, 100, 20),
+                    egui::RichText::new(notice).size(13.0),
+                );
+                if ui.button(STARTUP_NOTICE_ACK).clicked() {
+                    ack = true;
+                }
+            });
+        });
+    ack
+}
+
+/// 考试进行中关窗是否需要二次确认（U-P2-4，纯函数便于单测）。
+///
+/// 只有「试卷阶段 + 未到结束时间 + 未交卷」才拦：已交卷/到点收卷后关窗不影响考试，
+/// 拦下来只会让学生无法离开。
+fn should_confirm_close(stage_is_paper: bool, expired: bool, submitted: bool) -> bool {
+    stage_is_paper && !expired && !submitted
+}
+
+/// 关窗确认框的标题与正文（测试与界面共用同一份文案，避免只测纯函数、界面漏接）。
+const CLOSE_CONFIRM_TITLE: &str = "确认退出考试？";
+const CLOSE_CONFIRM_BODY: &str = "退出后本次作答会保存到答题卡，但考试时间不会暂停，\
+                                 重新打开需要再输入学号（剩余时间照常计算）。";
+
+/// 关窗二次确认框。返回 `Some(true)` = 学生确认退出，`Some(false)` = 取消，`None` = 还在选。
+fn render_close_confirm(ctx: &egui::Context) -> Option<bool> {
+    let mut result = None;
+    egui::Window::new(CLOSE_CONFIRM_TITLE)
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+        .show(ctx, |ui| {
+            ui.label(CLOSE_CONFIRM_BODY);
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                if ui.button("继续考试").clicked() {
+                    result = Some(false);
+                }
+                if ui
+                    .button(
+                        egui::RichText::new("退出考试").color(egui::Color32::from_rgb(200, 60, 60)),
+                    )
+                    .clicked()
+                {
+                    result = Some(true);
+                }
+            });
+        });
+    result
 }
 
 /// 进入「已交卷 / 到点收卷」页后，自动定位答题卡要做什么。
@@ -1489,6 +1759,20 @@ fn auto_reveal_supported() -> bool {
     cfg!(any(target_os = "windows", target_os = "linux"))
 }
 
+/// 「打开所在文件夹」后台请求的超时：超过它允许重新发起（C-P3-5）。
+const REVEAL_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// 当前是否可以发起「打开所在文件夹」请求（纯函数便于单测）。
+///
+/// 没有在途请求 → 可以；有在途请求但已超过 `REVEAL_TIMEOUT` → 可以（放弃卡住的那次）；
+/// 否则不可以（给出「正在打开」反馈，不能静默吞点击）。
+fn reveal_request_allowed(busy: bool, waited: Option<Duration>) -> bool {
+    if !busy {
+        return true;
+    }
+    waited.is_some_and(|d| d >= REVEAL_TIMEOUT)
+}
+
 /// 锁定页的答题卡路径区块：大字标题 + 等宽可换行完整路径 + 操作按钮。
 ///
 /// - durable 写盘成功：正常显示路径，「复制路径 / 打开所在文件夹」可用；
@@ -1502,12 +1786,16 @@ fn auto_reveal_supported() -> bool {
 ///
 /// `reveal_requested` 是**出参**：只有「打开所在文件夹」按钮被点击时写入路径，
 /// 由调用方在渲染结束后启动后台线程（Shell API 不能阻塞渲染线程）。
+///
+/// `copy_notice` 是「复制路径」成功后的反馈（P3-10）：点了必须有可见反馈，
+/// 否则学生无法确认剪贴板里是路径而不是旧内容。
 fn render_submitted_path_block(
     ui: &mut egui::Ui,
     sheet_path: Option<&Path>,
     durable: bool,
     folder_error: &mut Option<String>,
     reveal_requested: &mut Option<std::path::PathBuf>,
+    copy_notice: &mut Option<String>,
 ) -> bool {
     // durable 只代表“曾经写成功过”；是否还在盘上必须实时查（学生删卡/被杀软隔离/U 盘拔掉）。
     let file_exists = sheet_path.is_some_and(|path| path.is_file());
@@ -1569,6 +1857,7 @@ fn render_submitted_path_block(
             {
                 ui.ctx().copy_text(path.display().to_string());
                 *folder_error = None;
+                *copy_notice = Some(COPY_PATH_OK.to_string());
             }
             if ui
                 .add_enabled(state.show_actions, egui::Button::new("打开所在文件夹"))
@@ -1578,11 +1867,25 @@ fn render_submitted_path_block(
             {
                 // 不在渲染里调 Shell：只记请求，调用方在帧末起后台线程。
                 *reveal_requested = Some(path.clone());
+                *copy_notice = None;
             }
             if state.show_retry && ui.button(RETRY_SAVE_LABEL).clicked() {
                 retry = true;
             }
         });
+        if state.path.is_none() {
+            ui.add_space(6.0);
+            ui.label(
+                egui::RichText::new(
+                    "（没有可写目录：重试保存不可用；请立即举手，由监考现场处理。）",
+                )
+                .color(egui::Color32::from_rgb(200, 60, 60)),
+            );
+        }
+        if let Some(notice) = copy_notice.as_deref() {
+            ui.add_space(6.0);
+            ui.colored_label(egui::Color32::from_rgb(60, 160, 90), notice);
+        }
         if let Some(err) = folder_error.as_deref() {
             ui.add_space(6.0);
             ui.colored_label(egui::Color32::from_rgb(200, 60, 60), err);
@@ -1926,6 +2229,8 @@ fn render_locked(
     reveal_requested: &mut Option<std::path::PathBuf>,
     // 学生点了「重试保存」时置 true，由调用方复用现有写盘函数重试。
     retry_requested: &mut bool,
+    // 「复制路径」成功后的反馈（P3-10）。
+    copy_notice: &mut Option<String>,
 ) -> egui::Rect {
     /// 卡片内容宽度的上限（不含内边距）
     const CARD_MAX_W: f32 = 380.0;
@@ -1939,9 +2244,11 @@ fn render_locked(
         ui.vertical_centered(|ui| {
             let (title, tip) = match mode {
                 LockedMode::Expired => ("本场考试已结束", "时间到，试卷已关闭。"),
+                // 离线端没有"提交到服务器"这一步：写"已提交"容易让学生以为已经交卡成功
+                // （P3-2）。这里只说事实——已保存到本机，交卡按下方指引。
                 LockedMode::Submitted { .. } => (
                     "已交卷",
-                    "答题卡已提交；如顶部提示保存失败，请立即联系监考。",
+                    "答题卡已保存到本机；请按下方指引交卡，如顶部提示保存失败请立即联系监考。",
                 ),
             };
             ui.heading(title);
@@ -1957,6 +2264,7 @@ fn render_locked(
                     durable,
                     folder_error,
                     reveal_requested,
+                    copy_notice,
                 ) {
                     *retry_requested = true;
                 }
@@ -1967,6 +2275,30 @@ fn render_locked(
                         egui::RichText::new(text).size(16.0).strong(),
                     );
                 }
+            } else if let Some(path) = sheet_path {
+                // C-P3-3：到点但整卡超限 → 拒绝冻结，学生/监考必须仍能看到卡在哪
+                // （旧实现整页不渲染路径，只有顶部一句「需监考处理」）。
+                ui.add_space(14.0);
+                ui.colored_label(
+                    egui::Color32::from_rgb(200, 60, 60),
+                    "答题卡超过大小上限，本次未能自动交卷；请立即举手，由监考现场处理。",
+                );
+                ui.add_space(6.0);
+                ui.label(egui::RichText::new("答题卡位置（供监考处理）：").size(13.0));
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(path.display().to_string())
+                            .monospace()
+                            .size(14.0),
+                    )
+                    .wrap(),
+                );
+                ui.add_space(4.0);
+                ui.label(
+                    egui::RichText::new("不要删除或移动这个文件。")
+                        .size(13.0)
+                        .color(egui::Color32::from_rgb(200, 60, 60)),
+                );
             }
             ui.add_space(14.0);
             ui.label(format!("场次 #{session_id}"));
@@ -1990,10 +2322,14 @@ fn render_locked(
                 ));
             }
             ui.add_space(16.0);
-            ui.label(
-                egui::RichText::new("试卷已关闭，无法继续查看。如需帮助请联系监考老师。")
-                    .color(egui::Color32::GRAY),
-            );
+            // 允许回看时不能再显示「试卷已关闭，无法继续查看」——同页既有「回看试卷」
+            // 按钮又说看不了，学生会以为程序坏了（P3-3）。
+            let closing = if review_available {
+                "试卷已关闭，但可点上方「回看试卷」只读查看。如需帮助请联系监考老师。"
+            } else {
+                "试卷已关闭，无法继续查看。如需帮助请联系监考老师。"
+            };
+            ui.label(egui::RichText::new(closing).color(egui::Color32::GRAY));
         });
 
         // 居中偏下：把卡片推到剩余空间的下半部。
@@ -2126,7 +2462,32 @@ fn render_answer_inputs(
                     ui.make_persistent_id(("option", idx, opt.key.as_str())),
                     sense,
                 );
-                if resp.clicked() && editable {
+                // 键盘可用性（P2-9 / UX P3）：`Sense::click()` 的控件在 egui 里可聚焦，
+                // Tab 能到达；再用 Space/Enter 激活，并画一个焦点环，键盘用户才看得出
+                // 当前选中的是哪一个选项。鼠标故障/无鼠标考生否则只能干瞪眼。
+                let activated_by_key = resp.has_focus()
+                    && ui.input(|i| {
+                        i.key_pressed(egui::Key::Space) || i.key_pressed(egui::Key::Enter)
+                    });
+                if resp.has_focus() {
+                    ui.painter().rect_stroke(
+                        rect,
+                        egui::Rounding::same(4.0),
+                        egui::Stroke::new(2.0_f32, ui.visuals().selection.stroke.color),
+                    );
+                }
+                // 读屏语义：给选项一个可播报的 label 与选中状态（需要 eframe 启用
+                // accesskit 才能真正播报；本构建未启用，属已声明边界）。
+                let plain_opt: String = opt.text.chars().take(80).collect();
+                resp.widget_info(|| {
+                    egui::WidgetInfo::selected(
+                        egui::WidgetType::SelectableLabel,
+                        editable,
+                        on,
+                        format!("{} {}", opt.key, plain_opt),
+                    )
+                });
+                if (resp.clicked() || activated_by_key) && editable {
                     let value = toggle_key(&current, &opt.key, multiple);
                     if sheet.set_answer(idx, value.clone(), now_unix) {
                         changed = true;
@@ -2229,7 +2590,12 @@ fn render_answer_inputs(
                             .id(ui.make_persistent_id(("answer_editor", idx)))
                             .desired_rows(6)
                             .desired_width(ui.available_width())
-                            .hint_text("请在此作答；本题由老师人工评阅"),
+                            // 输入框层面就限制在 5000 字符（与网页端/文档口径一致），
+                            // 避免学生粘贴超长内容后"看起来都在、实际只存前 5000"（C-P2-5）。
+                            .char_limit(ESSAY_MAX_CHARS)
+                            .hint_text(format!(
+                                "请在此作答（上限 {ESSAY_MAX_CHARS} 字符）；本题由老师人工评阅"
+                            )),
                     )
                 };
                 if let Some(lang) = chosen_language
@@ -2241,7 +2607,7 @@ fn render_answer_inputs(
                 let value = if is_code {
                     code_value(&text)
                 } else {
-                    Ok(essay_value(&text))
+                    essay_value(&text)
                 };
                 match value {
                     Ok(value) => {
@@ -2256,48 +2622,73 @@ fn render_answer_inputs(
                         }
                     }
                     Err(message) => {
+                        // 单题超限（问答 5000 字符 / 代码按字节）**不静默截断**：
+                        // 显示原因并保留原答案，让学生自己删减（C-P2-5）。
                         ui.colored_label(egui::Color32::from_rgb(200, 60, 60), message);
                     }
                 }
+                let chars = text.chars().count();
                 let counter = if is_code {
                     format!(
-                        "{} 字符 · 本题 {}/{} KiB（按字节） · 整卡 {}/{} MiB",
-                        text.chars().count(),
+                        "{chars} 字符 · 本题 {}/{} KiB（按字节） · 整卡 {}/{} MiB",
                         text.len() / 1024,
                         crate::code_editor::CODE_MAX_BYTES / 1024,
                         sheet.total_answer_bytes() / (1024 * 1024),
                         common::answer_sheet::MAX_TOTAL_ANSWER_BYTES / (1024 * 1024)
                     )
                 } else {
-                    format!("{} 字符", text.chars().count())
+                    essay_counter_text(chars)
                 };
                 let total_too_large =
                     sheet.total_answer_bytes() > common::answer_sheet::MAX_TOTAL_ANSWER_BYTES;
-                ui.label(
-                    egui::RichText::new(counter)
-                        .size(12.0)
-                        .color(if total_too_large {
-                            egui::Color32::from_rgb(200, 60, 60)
-                        } else {
-                            egui::Color32::GRAY
-                        }),
-                );
+                ui.label(egui::RichText::new(counter).size(12.0).color(
+                    if total_too_large || (!is_code && essay_at_limit(chars)) {
+                        egui::Color32::from_rgb(200, 60, 60)
+                    } else {
+                        egui::Color32::GRAY
+                    },
+                ));
             }
         }
     }
     changed
 }
 
-/// 问答题答案上限：防止单题把答题卡撑爆。
+/// 问答题答案上限：防止单题把答题卡撑爆；与网页端、README/教师手册口径一致。
 const ESSAY_MAX_CHARS: usize = 5000;
 
-/// 把多行文本规整成答题卡值：空白视为未作答，超长按字符截断。
-fn essay_value(text: &str) -> Option<String> {
-    let capped: String = text.chars().take(ESSAY_MAX_CHARS).collect();
-    if capped.trim().is_empty() {
-        None
+/// 是否已达问答题字符上限（计数变红 + 显示「超出部分不会保存」，C-P2-5）。
+fn essay_at_limit(chars: usize) -> bool {
+    chars >= ESSAY_MAX_CHARS
+}
+
+/// 问答题的计数文案：`N/5000 字符`；到上限时明确说明超出部分不会被保存。
+///
+/// 旧实现只显示 `N 字符`，学生粘贴 6000 字后界面看不出问题，保存时却被静默截断。
+fn essay_counter_text(chars: usize) -> String {
+    if essay_at_limit(chars) {
+        format!("{chars}/{ESSAY_MAX_CHARS} 字符（已达上限：超出部分不会保存，请自行删减）")
     } else {
-        Some(capped)
+        format!("{chars}/{ESSAY_MAX_CHARS} 字符")
+    }
+}
+
+/// 把多行文本规整成答题卡值：空白视为未作答；**超过 5000 字符拒绝保存**而不是截断。
+///
+/// 旧实现 `take(5000)` 后仍返回 `Some`，学生看到"已保存"其实后半段被悄悄丢掉。
+/// 现在返回 `Err` 由界面显示原因并保留原答案；输入框本身也设了 `char_limit`
+/// （正常输入到不了这里，只有恢复旧卡/外部写入的超长答案才会触发）。
+fn essay_value(text: &str) -> Result<Option<String>, String> {
+    let chars = text.chars().count();
+    if chars > ESSAY_MAX_CHARS {
+        return Err(format!(
+            "答案 {chars} 字符，超过 {ESSAY_MAX_CHARS} 字符上限，未保存；请先删减再交卷"
+        ));
+    }
+    if text.trim().is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(text.to_string()))
     }
 }
 
@@ -2715,7 +3106,7 @@ fn render_blocks(ui: &mut egui::Ui, blocks: &[crate::markdown::Block], compact: 
                 rows,
                 aligns,
             } => render_table(ui, header, rows, aligns),
-            Block::Image { alt, src } => render_image(ui, alt, src),
+            Block::Image { alt, src, key } => render_image(ui, alt, src, *key),
         }
     }
 }
@@ -2952,8 +3343,11 @@ fn table_row(
 }
 
 /// 图片：只接受 data URI；解码失败显示占位文字，不影响其它题目。
-fn render_image(ui: &mut egui::Ui, alt: &str, src: &str) {
-    match crate::images::texture_for_uri(ui.ctx(), src) {
+///
+/// `key` 是解析时算好的缓存键（`Block::Image` 携带）：渲染时不再对整条 base64
+/// 做 blake3，否则一道 1.5MB 图片题每帧都要哈希 2MB（C-P2-3）。
+fn render_image(ui: &mut egui::Ui, alt: &str, src: &str, key: [u8; 16]) {
+    match crate::images::texture_for_key(ui.ctx(), key, src) {
         Some(tex) => {
             let max_w = avail_w(ui).min(720.0);
             let size = fit_image(tex.size_vec2(), max_w, 480.0);
@@ -3665,11 +4059,17 @@ impl ExamApp {
             // 按实时查盘结果显示，不能塞进可被「复制路径」清空的 folder_error。
             AutoRevealDecision::MissingFile => {
                 write_reveal_log(&path, "auto reveal: file missing");
+                // C-P3-5：记下「本次是文件缺失」，学生点「重试保存」把文件补出来后
+                // 要重新触发一次自动定位（一次性闸门此时已置位）。
+                self.auto_reveal_missing = true;
                 // 让下一帧立刻画上“文件不在预期位置”的红字，不等 1s 周期重绘。
                 ctx.request_repaint();
             }
             AutoRevealDecision::Reveal => {
                 ctx.copy_text(path.display().to_string());
+                self.copy_notice = Some(COPY_PATH_OK.to_string());
+                // C-P3-6：写下「这张卡已自动定位过」标记，重启不再重复弹窗/覆盖剪贴板。
+                remember_reveal_marker(&path);
                 self.start_reveal(path);
             }
             AutoRevealDecision::Wait => unreachable!("Wait 已被一次性闸门拦截"),
@@ -3682,7 +4082,16 @@ impl ExamApp {
     /// 用 mpsc 回传结果（和登录/解锁同一模式），不要为了一行错误加锁。
     fn start_reveal(&mut self, path: std::path::PathBuf) {
         if self.reveal_rx.is_some() {
-            return;
+            let waited = self.reveal_started.map(|t| t.elapsed());
+            if !reveal_request_allowed(true, waited) {
+                // C-P3-5：旧实现只吞掉点击，学生不知道点了有没有生效。
+                self.folder_error =
+                    Some("正在打开文件夹，请稍候；若长时间无响应可稍后再点一次".to_string());
+                return;
+            }
+            // 超时：放弃卡住的那次请求，允许重新发起（Shell/资源管理器可能卡死）。
+            self.reveal_rx = None;
+            self.reveal_started = None;
         }
         self.folder_error = None;
         let (tx, rx) = mpsc::channel();
@@ -3797,6 +4206,12 @@ impl ExamApp {
                 if sheet.submitted {
                     // 交卷那份是 durable 写：只有它成功，交卷页才敢说「已保存到」。
                     self.last_save_durable = true;
+                    // C-P3-5：自动定位曾因「文件缺失」告警过，现在重试保存把文件补出来了
+                    // → 重新打开一次性闸门，让本帧随后的 maybe_auto_reveal 再定位一次。
+                    if self.auto_reveal_missing {
+                        self.auto_reveal_missing = false;
+                        self.post_submit_revealed = false;
+                    }
                 }
                 // #4：答题卡落盘成功之后才写提交账本——账本用来拦"删卡重考"，
                 // 若卡都没写成功就先写账本，会把没真正交成的学生永久拦在门外。
@@ -3914,13 +4329,84 @@ mod tests {
     }
 
     #[test]
-    fn essay_value_trims_blank_and_caps_length() {
-        assert_eq!(essay_value("   \n\t "), None);
-        assert_eq!(essay_value("我的回答"), Some("我的回答".to_string()));
+    fn essay_value_trims_blank_and_rejects_over_limit() {
+        assert_eq!(essay_value("   \n\t "), Ok(None));
+        assert_eq!(essay_value("我的回答"), Ok(Some("我的回答".to_string())));
 
+        // 超限**拒绝保存**而不是静默截断：报错要说明当前字数、上限与下一步。
         let long = "字".repeat(ESSAY_MAX_CHARS + 10);
-        let v = essay_value(&long).expect("非空");
-        assert_eq!(v.chars().count(), ESSAY_MAX_CHARS);
+        let err = essay_value(&long).expect_err("超 5000 字符必须拒绝保存");
+        assert!(
+            err.contains(&format!("{} 字符", ESSAY_MAX_CHARS + 10)),
+            "{err}"
+        );
+        assert!(err.contains("超过 5000 字符上限"), "{err}");
+        assert!(err.contains("未保存"), "{err}");
+        assert!(err.contains("删减"), "{err}");
+
+        // 恰好 5000 字符仍然可以保存（边界不能误伤）。
+        let exact = "字".repeat(ESSAY_MAX_CHARS);
+        assert_eq!(
+            essay_value(&exact),
+            Ok(Some(exact.clone())),
+            "恰好 {ESSAY_MAX_CHARS} 字符应可保存"
+        );
+    }
+
+    /// C-P2-5：计数必须显示 `N/5000`，到上限时明确说「超出部分不会保存」并变红。
+    #[test]
+    fn essay_counter_shows_limit_and_warns_at_cap() {
+        let below = essay_counter_text(12);
+        assert_eq!(below, "12/5000 字符");
+        assert!(!essay_at_limit(12));
+
+        let at = essay_counter_text(ESSAY_MAX_CHARS);
+        assert!(at.starts_with("5000/5000 字符"), "{at}");
+        assert!(at.contains("已达上限"), "{at}");
+        assert!(at.contains("超出部分不会保存"), "{at}");
+        assert!(essay_at_limit(ESSAY_MAX_CHARS));
+    }
+
+    /// C-P2-5：输入框本身要设 `char_limit`（防止粘贴超长内容"看起来都在、实际只存前 5000"）。
+    #[test]
+    fn essay_input_is_char_limited() {
+        let item = common::picker::PaperItem {
+            id: "e1".into(),
+            qtype: "essay".into(),
+            stem: "请简述".into(),
+            options: vec![],
+            body: common::model::QuestionBody::Text,
+            code_languages: Vec::new(),
+            samples: Vec::new(),
+            score: 10,
+        };
+        let mut sheet = common::answer_sheet::AnswerSheet {
+            version: 1,
+            student_id: 1,
+            session_id: 1,
+            paper_fingerprint: "0".repeat(64),
+            qids: vec!["e1".into()],
+            answers: vec![None],
+            updated_unix: 0,
+            submitted: false,
+            submitted_unix: None,
+            chosen_code_languages: Default::default(),
+            focus_lost: 0,
+        };
+        let ctx = egui::Context::default();
+        let mut build = |ui: &mut egui::Ui| {
+            let _ = render_answer_inputs(ui, &item, &mut sheet, 0, true, 0);
+        };
+        let output = run_ui_frame(&ctx, vec![], &mut build);
+        let text = collect_text(&output);
+        assert!(
+            text.contains("0/5000 字符"),
+            "问答计数必须显示 N/5000：{text}"
+        );
+        assert!(
+            text.contains("上限 5000 字符"),
+            "输入框提示必须写明上限：{text}"
+        );
     }
 
     #[test]
@@ -4449,10 +4935,18 @@ mod tests {
             chosen_code_languages: Default::default(),
             focus_lost: 0,
         };
-        assert!(sheet.set_answer(0, essay_value("第一行\n第二行"), 100));
+        assert!(sheet.set_answer(
+            0,
+            essay_value("第一行\n第二行").expect("正常长度应可保存"),
+            100
+        ));
         assert_eq!(sheet.answers[0].as_deref(), Some("第一行\n第二行"));
         assert!(
-            !sheet.set_answer(0, essay_value("第一行\n第二行"), 101),
+            !sheet.set_answer(
+                0,
+                essay_value("第一行\n第二行").expect("正常长度应可保存"),
+                101
+            ),
             "同值不应重复写"
         );
     }
@@ -4682,11 +5176,28 @@ mod tests {
         assert_eq!(
             ok.action,
             common::branding().answer_submit_hint,
-            "交卡三步指引必须引用 branding().answer_submit_hint"
+            "交卡指引必须引用 branding().answer_submit_hint"
         );
         assert!(
             ok.action.contains('①') && ok.action.contains('②') && ok.action.contains('③'),
             "指引必须是 ①②③ 三步：{}",
+            ok.action
+        );
+        // P1-6：文案必须中性——先给「按监考要求提交」的总口径，群链接是条件句，
+        // 并且有现场交卡的兜底；不能把「打开 QQ 群」写成必经步骤。
+        assert!(
+            ok.action.contains("按监考要求"),
+            "交卡指引必须给出「按监考要求」的总口径（不预设渠道）：{}",
+            ok.action
+        );
+        assert!(
+            ok.action.contains("如监考提供了") && ok.action.contains("现场交卡"),
+            "群链接必须是条件句，且要有现场交卡的兜底：{}",
+            ok.action
+        );
+        assert!(
+            !ok.action.contains("打开 QQ 群"),
+            "不得把「打开 QQ 群」写成交卡必经步骤：{}",
             ok.action
         );
         assert!(
@@ -4732,7 +5243,10 @@ mod tests {
         let none = submitted_path_state(None, false, false);
         assert_eq!(none.title, CARD_NOT_DURABLE_WARNING);
         assert!(none.path.is_none());
-        assert!(none.show_retry);
+        assert!(
+            !none.show_retry,
+            "没有可写目录时「重试保存」点了也不会有任何效果（死按钮，C-P3-3）"
+        );
         assert!(!none.show_actions);
         assert!(none.danger);
     }
@@ -4847,6 +5361,7 @@ mod tests {
                     false,
                     &mut folder_error,
                     &mut None,
+                    &mut None,
                 );
             });
         });
@@ -4880,6 +5395,7 @@ mod tests {
                     Some(&path),
                     true,
                     &mut folder_error,
+                    &mut None,
                     &mut None,
                 );
             });
@@ -5363,6 +5879,7 @@ mod tests {
         let mut folder_error: Option<String> = None;
         let mut reveal_requested: Option<std::path::PathBuf> = None;
         let mut retry_requested = false;
+        let mut copy_notice: Option<String> = None;
         let output = ctx.run(input, |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
                 let _ = render_locked(
@@ -5380,6 +5897,7 @@ mod tests {
                     &mut folder_error,
                     &mut reveal_requested,
                     &mut retry_requested,
+                    &mut copy_notice,
                 );
             });
         });
@@ -5756,8 +6274,12 @@ mod tests {
         assert!(joined.contains("答题卡已保存到："), "缺大字标题：{joined}");
         assert!(joined.contains(&path_text), "必须给完整路径：{joined}");
         assert!(
-            joined.contains("接下来这样交卡"),
-            "必须写清交卡步骤：{joined}"
+            joined.contains("按监考要求提交答题卡"),
+            "必须写清交卡总口径（中性、不预设渠道）：{joined}"
+        );
+        assert!(
+            joined.contains('①') && joined.contains('②') && joined.contains('③'),
+            "必须保留 ①②③ 三步指引：{joined}"
         );
         assert!(
             joined.contains("删除它会导致无法再次提交"),
@@ -5847,7 +6369,28 @@ mod tests {
         );
     }
 
-    /// 未冻结（例如超限拒绝冻结的到点页面）不应显示"已保存到"提示。
+    /// C-P2-3：**两次渲染**同一道图片题干只能真实解析一次（计数 helper 断言）。
+    ///
+    /// 旧实现对 >64KiB 的题干直接跳过缓存，图片卷每帧都重新解析+复制整段 base64。
+    #[test]
+    fn image_stem_rendered_twice_parses_once() {
+        let payload = "A".repeat(80 * 1024);
+        let stem = format!("题干说明\n![示意](data:image/png;base64,{payload})");
+        let ctx = egui::Context::default();
+        let before = crate::markdown::PARSE_CALLS.with(|c| c.get());
+        {
+            let mut build = |ui: &mut egui::Ui| {
+                render_stem(ui, &stem);
+            };
+            let _ = run_ui_frame(&ctx, vec![], &mut build); // 第 1 帧：解析
+            let _ = run_ui_frame(&ctx, vec![], &mut build); // 第 2 帧：必须命中缓存
+        }
+        let calls = crate::markdown::PARSE_CALLS.with(|c| c.get()) - before;
+        assert_eq!(calls, 1, "同一道图片题干两次渲染只能真实解析一次（C-P2-3）");
+    }
+
+    /// 未冻结（例如超限拒绝冻结的到点页面）不应显示"已保存到"提示；
+    /// 但 C-P3-3 要求仍要显示答题卡路径（让监考能现场处理），并说明未交卷原因。
     #[test]
     fn locked_page_without_freeze_has_no_path_notice() {
         let path = std::path::Path::new("D:/考试/answers-2021001-1-ab12cd34.eea");
@@ -5856,6 +6399,377 @@ mod tests {
         assert!(
             !joined.contains("答题卡已保存到："),
             "卡没冻结就不该声称已保存：{joined}"
+        );
+        assert!(
+            joined.contains("答题卡超过大小上限，本次未能自动交卷"),
+            "未冻结时必须说明需监考处理：{joined}"
+        );
+        assert!(
+            joined.contains(&path.display().to_string()),
+            "未冻结时也要显示卡路径（P3-3）：{joined}"
+        );
+    }
+
+    // ------------------------------------------------ P3 / C-P2 回归
+
+    /// C-P2-1：旧卡备份告警必须**多帧常驻**（保存成功/重绘都不能清），
+    /// 只有学生点「知道了」才消失。
+    #[test]
+    fn startup_notice_persists_until_acknowledged() {
+        let notice_text =
+            "原有答题卡无法解密（可能来自别的试卷、或文件已损坏），已备份到：D:/考试/x.eea.bak";
+        let ctx = egui::Context::default();
+        let mut notice = Some(notice_text.to_string());
+        let run_frame = |notice: &mut Option<String>, events: Vec<egui::Event>| {
+            let mut ack = false;
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1000.0, 700.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            let output = ctx.run(input, |ctx| {
+                if let Some(text) = notice.as_deref() {
+                    egui::TopBottomPanel::top("startup_notice").show(ctx, |ui| {
+                        ack = render_startup_notice(ui, text);
+                    });
+                }
+            });
+            if ack {
+                *notice = None;
+            }
+            output
+        };
+
+        // 帧 1、帧 2（模拟下一次重绘/保存成功后的帧）：告警必须还在。
+        let out1 = run_frame(&mut notice, vec![]);
+        assert!(
+            collect_text(&out1).contains(notice_text),
+            "首帧必须画出告警"
+        );
+        let out2 = run_frame(&mut notice, vec![]);
+        assert!(
+            collect_text(&out2).contains(notice_text),
+            "重绘后告警不能被清掉（C-P2-1）"
+        );
+        assert!(notice.is_some());
+
+        // 点击「知道了」才清空。
+        let pos = find_text_rect(&out2, STARTUP_NOTICE_ACK).center();
+        let press = egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::default(),
+        };
+        let release = egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::default(),
+        };
+        let _ = run_frame(&mut notice, vec![egui::Event::PointerMoved(pos), press]);
+        let _ = run_frame(&mut notice, vec![release]);
+        assert!(notice.is_none(), "点「知道了」后告警应清空");
+    }
+
+    /// U-P2-4：只有「试卷阶段 + 未到点 + 未交卷」才拦关窗；确认框必须画选项文案。
+    #[test]
+    fn close_confirmation_matrix_and_dialog_text() {
+        assert!(
+            should_confirm_close(true, false, false),
+            "考试中关窗必须确认"
+        );
+        assert!(
+            !should_confirm_close(true, false, true),
+            "已交卷后关窗不拦（学生要离开）"
+        );
+        assert!(
+            !should_confirm_close(true, true, false),
+            "到点收卷后关窗不拦"
+        );
+        assert!(!should_confirm_close(false, false, false), "登录页关窗不拦");
+
+        let ctx = egui::Context::default();
+        let input = || egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(900.0, 700.0),
+            )),
+            ..Default::default()
+        };
+        // 窗口首帧只做布局测量，第二帧才画出标题栏/正文（egui Window 的常规行为）。
+        let _ = ctx.run(input(), |ctx| {
+            let _ = render_close_confirm(ctx);
+        });
+        let output = ctx.run(input(), |ctx| {
+            let _ = render_close_confirm(ctx);
+        });
+        let text = collect_text(&output);
+        assert!(!text.is_empty(), "确认框必须真的画出来（{text:?}）");
+        assert!(text.contains(CLOSE_CONFIRM_TITLE), "{text}");
+        assert!(
+            text.contains("考试时间不会暂停"),
+            "正文必须说明剩余时间不暂停：{text}"
+        );
+        assert!(text.contains("继续考试"), "{text}");
+        assert!(text.contains("退出考试"), "{text}");
+    }
+
+    /// P3-10：点「复制路径」后必须有可见反馈，且剪贴板里是完整路径。
+    #[test]
+    fn copy_path_button_shows_feedback_and_copies_path() {
+        let ctx = egui::Context::default();
+        let path = sheet_path_on_disk("copy-feedback");
+        let run_frame = |events: Vec<egui::Event>, copy_notice: &mut Option<String>| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1000.0, 800.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let mut folder_error = None;
+                    let _ = render_submitted_path_block(
+                        ui,
+                        Some(&path),
+                        true,
+                        &mut folder_error,
+                        &mut None,
+                        copy_notice,
+                    );
+                });
+            })
+        };
+        let mut copy_notice = None;
+        let out = run_frame(vec![], &mut copy_notice);
+        assert!(copy_notice.is_none(), "未点击时不应显示已复制");
+        let pos = find_text_rect(&out, "复制路径").center();
+        let press = egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::default(),
+        };
+        let release = egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::default(),
+        };
+        let _ = run_frame(
+            vec![egui::Event::PointerMoved(pos), press],
+            &mut copy_notice,
+        );
+        let out = run_frame(vec![release], &mut copy_notice);
+        assert_eq!(
+            copy_notice.as_deref(),
+            Some(COPY_PATH_OK),
+            "必须有复制成功反馈"
+        );
+        assert!(
+            collect_text(&out).contains(COPY_PATH_OK),
+            "反馈文案必须真的画到界面上"
+        );
+        assert_eq!(
+            out.platform_output.copied_text,
+            path.display().to_string(),
+            "剪贴板必须是完整答题卡路径"
+        );
+    }
+
+    /// P3-2 / P3-3：交卷页用词（已保存到本机，不说"已提交"）与回看矛盾句条件渲染。
+    #[test]
+    fn locked_page_wording_matches_actual_state() {
+        let ctx = egui::Context::default();
+        let render = |review_available: bool| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1200.0, 1000.0),
+                )),
+                ..Default::default()
+            };
+            let path = sheet_path_on_disk("wording");
+            let output = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let mut r = false;
+                    let mut f = None;
+                    let mut rv = None;
+                    let mut rr = false;
+                    let mut cn = None;
+                    let _ = render_locked(
+                        ui,
+                        1,
+                        "2026-01-01T11:00:00+08:00",
+                        None,
+                        LockedMode::Submitted { at: 1_700_000_000 },
+                        review_available,
+                        &mut r,
+                        Some(&path),
+                        0,
+                        true,
+                        true,
+                        &mut f,
+                        &mut rv,
+                        &mut rr,
+                        &mut cn,
+                    );
+                });
+            });
+            collect_text(&output)
+        };
+
+        let no_review = render(false);
+        assert!(
+            no_review.contains("答题卡已保存到本机"),
+            "交卷页必须说清是保存到本机而不是\"已提交\"：{no_review}"
+        );
+        assert!(
+            no_review.contains("试卷已关闭，无法继续查看"),
+            "不可回看时要说明试卷已关闭：{no_review}"
+        );
+
+        let review = render(true);
+        assert!(review.contains("回看试卷"), "{review}");
+        assert!(
+            !review.contains("试卷已关闭，无法继续查看"),
+            "允许回看时不能同时说无法查看（P3-3）：{review}"
+        );
+        assert!(
+            review.contains("可点上方「回看试卷」只读查看"),
+            "允许回看时文案要给出替代说法：{review}"
+        );
+    }
+
+    /// P3：学号输入错误必须分场景（空 / 全角 / 非数字 / 位数为 0 / 超长）。
+    #[test]
+    fn student_input_errors_are_specific() {
+        assert_eq!(parse_student_input("   "), Err("请输入学号".to_string()));
+        assert_eq!(parse_student_input("2021001"), Ok(2021001));
+        assert_eq!(parse_student_input(" 2021001 "), Ok(2021001));
+        assert_eq!(
+            parse_student_input("２０２１００１"),
+            Err("学号必须是半角数字（当前含全角数字，请切换输入法后重输）".to_string())
+        );
+        assert_eq!(
+            parse_student_input("abc"),
+            Err("学号必须是纯数字（不要包含空格、字母或符号）".to_string())
+        );
+        assert_eq!(
+            parse_student_input("0"),
+            Err("学号必须是正整数".to_string())
+        );
+        let too_long = "9".repeat(20);
+        let err = parse_student_input(&too_long).unwrap_err();
+        assert!(err.contains("位数不对") && err.contains("20 位"), "{err}");
+    }
+
+    /// C-P3-5 / C-P3-6：自动定位的持久标记与「超时后可重试」。
+    #[test]
+    fn reveal_marker_and_timeout_behaviour() {
+        let dir = std::path::Path::new("target").join("reveal-marker-tests");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sheet = dir.join("answers-2021001-1-ab12cd34.eea");
+        std::fs::write(&sheet, b"card").unwrap();
+
+        let marker = reveal_marker_path(&sheet);
+        assert_eq!(
+            marker.file_name().unwrap().to_string_lossy(),
+            ".answers-2021001-1-ab12cd34.eea.revealed"
+        );
+        assert!(!reveal_marker_exists(&sheet), "首次启动不应有标记");
+        remember_reveal_marker(&sheet);
+        assert!(
+            reveal_marker_exists(&sheet),
+            "定位后必须写标记（重启不再弹）"
+        );
+        // 标记命中时，自动定位决策必须是 Wait（不再覆盖剪贴板/弹资源管理器）。
+        let decision =
+            auto_reveal_decision(reveal_marker_exists(&sheet), true, true, true, true, true);
+        assert_eq!(decision, AutoRevealDecision::Wait);
+        // 换一份卷 = 另一个文件名 → 另一张卡，标记不命中。
+        let other = dir.join("answers-2021001-1-ffffffff.eea");
+        std::fs::write(&other, b"card").unwrap();
+        assert!(!reveal_marker_exists(&other));
+
+        // 新建空卡时生产代码会删掉同名旧标记（poll 里 `created_new_sheet` 分支）：
+        // 这里验证标记确实可清除，清除后同一张卡下次交卷仍会重新自动定位一次。
+        std::fs::remove_file(reveal_marker_path(&sheet)).unwrap();
+        assert!(!reveal_marker_exists(&sheet), "新卡必须能清掉旧标记");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // 后台请求超时前后：未超时吞掉并给反馈，超时后允许重发。
+        assert!(reveal_request_allowed(false, None));
+        assert!(!reveal_request_allowed(true, Some(Duration::from_secs(1))));
+        assert!(reveal_request_allowed(true, Some(REVEAL_TIMEOUT)));
+    }
+
+    /// P2-9：选择题必须能用键盘（Tab 聚焦 + Space 选中），不能只能点鼠标。
+    #[test]
+    fn options_can_be_answered_with_keyboard() {
+        use common::model::QuestionBody;
+        let item = common::picker::PaperItem {
+            id: "k1".into(),
+            qtype: "single".into(),
+            stem: "选择题".into(),
+            options: vec!["甲".into(), "乙".into()],
+            body: QuestionBody::Options {
+                options: vec![
+                    common::model::ChoiceOption {
+                        key: "A".into(),
+                        text: "甲".into(),
+                    },
+                    common::model::ChoiceOption {
+                        key: "B".into(),
+                        text: "乙".into(),
+                    },
+                ],
+            },
+            code_languages: Vec::new(),
+            samples: Vec::new(),
+            score: 2,
+        };
+        let mut sheet = common::answer_sheet::AnswerSheet {
+            version: common::answer_sheet::VERSION,
+            student_id: 1,
+            session_id: 1,
+            paper_fingerprint: "0".repeat(64),
+            qids: vec!["k1".into()],
+            answers: vec![None],
+            updated_unix: 0,
+            submitted: false,
+            submitted_unix: None,
+            chosen_code_languages: Default::default(),
+            focus_lost: 0,
+        };
+        let ctx = egui::Context::default();
+        let key = |k: egui::Key| egui::Event::Key {
+            key: k,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::default(),
+        };
+        // 帧 1：布局；帧 2：Tab 聚焦第一个选项；帧 3：Space 选中。
+        {
+            let mut build = |ui: &mut egui::Ui| {
+                let _ = render_answer_inputs(ui, &item, &mut sheet, 0, true, 0);
+            };
+            let _ = run_ui_frame(&ctx, vec![], &mut build);
+            let _ = run_ui_frame(&ctx, vec![key(egui::Key::Tab)], &mut build);
+            let _ = run_ui_frame(&ctx, vec![key(egui::Key::Space)], &mut build);
+        }
+        assert_eq!(
+            sheet.answers[0].as_deref(),
+            Some("A"),
+            "Tab 聚焦后按 Space 必须选中选项（纯键盘可作答）"
         );
     }
 }

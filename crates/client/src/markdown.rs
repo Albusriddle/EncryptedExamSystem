@@ -62,29 +62,52 @@ pub enum Block {
         aligns: Vec<Align>,
     },
     /// 块级图片；`src` 只接受 data URI（离线自包含，链接一律不支持）。
+    ///
+    /// `key` 是 `src` 的 blake3 前 16 字节，**解析时算一次**并随缓存复用：
+    /// 图片纹理缓存 / 失败缓存都用它做键。旧实现每帧对整条 data URI 重算 blake3
+    /// （一道 1.5MB 图 ≈ 2MB base64），滚动时每帧几十 MB 的哈希（C-P2-3）。
     Image {
         alt: String,
         src: String,
+        key: [u8; 16],
     },
 }
 
+// 测试用：真实解析（`parse`）被调用的次数，用于断言「两次渲染不重复解析」（C-P2-3）。
+// 用 thread_local 而不是全局 static：cargo test 并行跑用例，全局计数会被
+// 其它用例的解析污染，断言就变成时红时绿的假证据。
+#[cfg(test)]
+thread_local! {
+    pub(crate) static PARSE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// 缓存条目类型：`(题干哈希, 解析结果, 占用的字节数)`。
+type ParseCache = std::collections::VecDeque<(u64, std::rc::Rc<Vec<Block>>, usize)>;
+
 /// 解析缓存：题干每帧都要画，20 题每帧重新解析纯属浪费。
 ///
-/// 键用 blake3(题干) 的前 8 字节；缓存 128 条（一道题反复出现也不会爆）。
+/// ## 为什么按**字节预算**而不是"超过 64KiB 不缓存"
+///
+/// 图片题干的 data URI 本来就是几十万字符（`docs/图片使用教程.md` 明确建议图片
+/// 长边 1200px、单张 ≤1.5MB）。旧实现 `input.len() > 64KiB` 就直接 `parse`，
+/// 一道图片题每帧都要重新解析并复制整段 base64，鼠标移动时整帧几十 MB 的复制
+/// （C-P2-3）。现在按总字节预算淘汰：正常试卷（含 20 张图）能全部命中缓存。
+///
+/// 键用 blake3(题干) 的前 8 字节；单条超过预算的极长题干不缓存（防一条撑爆）。
 pub fn parse_cached(input: &str) -> std::rc::Rc<Vec<Block>> {
     use std::cell::RefCell;
     use std::collections::VecDeque;
 
     thread_local! {
-        static CACHE: RefCell<VecDeque<(u64, std::rc::Rc<Vec<Block>>)>> =
-            const { RefCell::new(VecDeque::new()) };
+        /// (键, 块列表, 占用的字节数)
+        static CACHE: RefCell<ParseCache> = const { RefCell::new(VecDeque::new()) };
     }
     const LIMIT: usize = 128;
-    /// 超过这个大小就不缓存：题干里可能塞着 4MB 的 base64 图片，
-    /// 缓存 128 条最坏能留下几百 MB。
-    const MAX_CACHE_BYTES: usize = 64 * 1024;
+    /// 缓存总字节预算：图片题干 base64 通常 0.5–3 MB，20 题约 40MB，取 64MiB。
+    /// 与图片纹理缓存（128MB 字节预算）同一量级，考场机可接受。
+    const CACHE_BUDGET_BYTES: usize = 64 * 1024 * 1024;
 
-    if input.len() > MAX_CACHE_BYTES {
+    if input.len() > CACHE_BUDGET_BYTES {
         return std::rc::Rc::new(parse(input));
     }
 
@@ -94,17 +117,23 @@ pub fn parse_cached(input: &str) -> std::rc::Rc<Vec<Block>> {
     if let Some(hit) = CACHE.with(|c| {
         c.borrow()
             .iter()
-            .find(|(k, _)| *k == key)
-            .map(|(_, blocks)| blocks.clone())
+            .find(|(k, _, _)| *k == key)
+            .map(|(_, blocks, _)| blocks.clone())
     }) {
         return hit;
     }
     let blocks = std::rc::Rc::new(parse(input));
+    let bytes = input.len();
     CACHE.with(|c| {
         let mut c = c.borrow_mut();
-        c.push_back((key, blocks.clone()));
-        while c.len() > LIMIT {
-            c.pop_front();
+        c.push_back((key, blocks.clone(), bytes));
+        let mut total: usize = c.iter().map(|(_, _, b)| *b).sum();
+        while c.len() > LIMIT || total > CACHE_BUDGET_BYTES {
+            if let Some((_, _, freed)) = c.pop_front() {
+                total = total.saturating_sub(freed);
+            } else {
+                break;
+            }
         }
     });
     blocks
@@ -112,6 +141,8 @@ pub fn parse_cached(input: &str) -> std::rc::Rc<Vec<Block>> {
 
 /// 把题干解析成块列表。
 pub fn parse(input: &str) -> Vec<Block> {
+    #[cfg(test)]
+    PARSE_CALLS.with(|c| c.set(c.get() + 1));
     let text = input.replace("\r\n", "\n").replace('\r', "\n");
     let lines: Vec<&str> = text.split('\n').collect();
 
@@ -147,9 +178,9 @@ pub fn parse(input: &str) -> Vec<Block> {
             continue;
         }
 
-        if let Some((alt, src)) = parse_image_line(trimmed) {
+        if let Some((alt, src, key)) = parse_image_line(trimmed) {
             flush_para(&mut blocks, &mut para);
-            blocks.push(Block::Image { alt, src });
+            blocks.push(Block::Image { alt, src, key });
             i += 1;
             continue;
         }
@@ -372,7 +403,10 @@ fn strip_list_marker(line: &str) -> &str {
 }
 
 /// `![alt](data:image/png;base64,…)`；链接（http/file）不当图片。
-fn parse_image_line(line: &str) -> Option<(String, String)> {
+///
+/// 同时算好纹理缓存用的 16 字节键：解析结果会被 `parse_cached` 复用，
+/// 因此整条 base64 的 blake3 每道题只算一次（C-P2-3）。
+fn parse_image_line(line: &str) -> Option<(String, String, [u8; 16])> {
     let rest = line.strip_prefix("![")?;
     let close = rest.find("](")?;
     let alt = &rest[..close];
@@ -382,7 +416,10 @@ fn parse_image_line(line: &str) -> Option<(String, String)> {
     if !src.starts_with("data:image/") {
         return None;
     }
-    Some((alt.to_string(), src.to_string()))
+    let h = blake3::hash(src.as_bytes());
+    let mut key = [0u8; 16];
+    key.copy_from_slice(&h.as_bytes()[..16]);
+    Some((alt.to_string(), src.to_string(), key))
 }
 
 /// 解析行内 `code` 与 **加粗**；其余按文本。
@@ -619,9 +656,10 @@ mod tests {
     fn image_block() {
         let b = parse("![示意图](data:image/png;base64,AAAA)");
         match &b[0] {
-            Block::Image { alt, src } => {
+            Block::Image { alt, src, key } => {
                 assert_eq!(alt, "示意图");
                 assert!(src.starts_with("data:image/png"));
+                assert_ne!(*key, [0u8; 16], "图片块必须带纹理缓存键（解析时算一次）");
             }
             other => panic!("应为图片：{other:?}"),
         }
@@ -664,6 +702,35 @@ mod parse_edge_tests {
         assert_eq!(b.len(), 2, "应为 列表 + 表格：{b:?}");
         assert!(matches!(b[0], Block::List { .. }));
         assert!(matches!(b[1], Block::Table { .. }));
+    }
+
+    /// C-P2-3：**图片题干 ≥64KiB 也必须缓存**——真实图片卷就是这种大小，
+    /// 旧实现按 64KiB 硬阈值直接不缓存，每帧都重新解析 + 复制整段 base64。
+    ///
+    /// 用解析计数 helper 断言：两次 `parse_cached` 只能真实解析 1 次。
+    #[test]
+    fn large_image_stem_is_cached_and_parsed_once() {
+        // 构造 >64KiB 的合法 data URI（内容不需要是真 PNG，解析器只认前缀）。
+        let payload = "A".repeat(80 * 1024);
+        let stem = format!("题干说明\n![示意图](data:image/png;base64,{payload})");
+        assert!(stem.len() > 64 * 1024);
+
+        let before = PARSE_CALLS.with(|c| c.get());
+        let a = parse_cached(&stem);
+        let b = parse_cached(&stem);
+        let calls = PARSE_CALLS.with(|c| c.get()) - before;
+        assert_eq!(
+            calls, 1,
+            "同样的大题干只能真实解析一次（第二次必须命中缓存）"
+        );
+        assert!(
+            std::rc::Rc::ptr_eq(&a, &b),
+            "大题干也必须命中同一个缓存条目"
+        );
+        assert!(
+            matches!(&a[1], Block::Image { key, .. } if *key != [0u8; 16]),
+            "图片块要带缓存键，渲染时不必再对整条 URI 做 blake3"
+        );
     }
 }
 

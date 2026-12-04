@@ -415,19 +415,11 @@ pub fn render_code_editor(
 }
 
 /// 全部受支持语言的展示顺序（老师未限制时使用）。
-pub const ALL_LANGUAGES: &[&str] = &[
-    "python",
-    "c",
-    "cpp",
-    "java",
-    "rust",
-    "javascript",
-    "typescript",
-    "go",
-    "sql",
-    "bash",
-    "text",
-];
+///
+/// **直接引用 `common::model::CODE_LANGUAGES`**：这里曾经是同一份 11 种语言的拷贝，
+/// common 增删语言时客户端会静默不同步（渲染/可选清单与答题卡校验的
+/// `set_chosen_language` 白名单分叉，学生选了新语言却保存失败）。
+pub const ALL_LANGUAGES: &[&str] = &common::model::CODE_LANGUAGES;
 
 /// 语言内部名 → 界面显示名。
 pub fn display_name(lang: &str) -> String {
@@ -587,5 +579,25 @@ mod tests {
             let job = highlighted_job(ui, code, Some("not-a-language"));
             assert_eq!(job.text, code);
         });
+    }
+
+    /// C-P3-10：客户端的可选语言清单必须直接引用 common 的唯一来源。
+    ///
+    /// 旧实现是同一份 11 种语言的拷贝：common 增删语言后客户端静默不同步，
+    /// 学生选了新语言却可能通不过答题卡的 `set_chosen_language` 白名单。
+    #[test]
+    fn language_list_comes_from_common() {
+        assert_eq!(
+            ALL_LANGUAGES,
+            &common::model::CODE_LANGUAGES[..],
+            "客户端语言清单必须与 common::model::CODE_LANGUAGES 完全一致"
+        );
+        // 每个语言都要有显示名（不能出现内部名直接裸露）。
+        for lang in ALL_LANGUAGES {
+            assert!(
+                !display_name(lang).is_empty() && display_name(lang) != *lang,
+                "语言 {lang} 缺少界面显示名"
+            );
+        }
     }
 }

@@ -41,6 +41,15 @@ fn expanded_width() -> f32 {
     PER_ROW as f32 * BTN + (PER_ROW - 1) as f32 * GAP + PAD * 2.0
 }
 
+/// 题号卡顶部的作答进度文案（纯函数便于单测；色觉无障碍 P3-17）。
+///
+/// `answered` 与题号同索引（0 号位弃用）：已答/未答原来只能靠颜色区分，
+/// 色觉障碍学生只能数按钮；常驻计数至少给一个非颜色通道。
+pub fn answered_summary(answered: &[bool], total: usize) -> String {
+    let done = answered.iter().skip(1).filter(|v| **v).count();
+    format!("已作答 {done}/{total}")
+}
+
 /// 题号卡状态。
 #[derive(Default)]
 pub struct NavState {
@@ -154,6 +163,9 @@ impl NavState {
         can_submit: bool,
         submitted: bool,
         confirm: bool,
+        // 题号卡确认态的「取消」被点击时置 true（P3-1：确认态旁边必须有取消入口，
+        // 学生用右侧题号卡发起交卷时页内取消按钮可能已滚出视野）。
+        cancel_requested: &mut bool,
     ) {
         // 每帧重置：按钮矩形只反映本帧布局，否则多帧累积会让诊断失真。
         self.button_rects.clear();
@@ -184,12 +196,23 @@ impl NavState {
                     }
                     ui.label(egui::RichText::new("题号").strong());
                 });
+                // 色觉无障碍（P3-17）：已答/未答不能只靠颜色区分——顶部常驻计数，
+                // 色觉障碍学生至少能从「已作答 x/y」判断进度。
+                let total: usize = sections
+                    .iter()
+                    .flat_map(|(_, parts)| parts.iter().map(|(_, n)| *n))
+                    .sum();
+                ui.label(
+                    egui::RichText::new(answered_summary(&self.answered, total))
+                        .size(11.0)
+                        .color(ui.visuals().weak_text_color()),
+                );
                 ui.add_space(6.0);
                 self.panel_inner_width = ui.available_width();
                 self.panel_left = ui.min_rect().left();
 
                 // 题目多时卡片自身也要能滚（行数不限）；底部固定留出交卷按钮。
-                let bottom_h = 48.0;
+                let bottom_h = if confirm && !submitted { 82.0 } else { 48.0 };
                 let scroll_h = (ui.available_height() - bottom_h).max(80.0);
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
@@ -247,6 +270,25 @@ impl NavState {
                     .inner;
                 if resp.clicked() {
                     self.submit_requested = true;
+                }
+                // 确认态必须能在题号卡旁边直接取消（P3-1）：页内「取消」按钮可能已经
+                // 滚出视野，学生只能等 5 秒超时或去编辑某道题。
+                if confirm && !submitted {
+                    ui.add_space(2.0);
+                    let cancel_resp = ui
+                        .allocate_ui_with_layout(
+                            egui::vec2(width, 24.0),
+                            egui::Layout::centered_and_justified(egui::Direction::TopDown),
+                            |ui| {
+                                ui.add(
+                                    egui::Button::new("取消交卷").min_size(egui::vec2(width, 22.0)),
+                                )
+                            },
+                        )
+                        .inner;
+                    if cancel_resp.clicked() {
+                        *cancel_requested = true;
+                    }
                 }
             });
     }
@@ -514,7 +556,34 @@ impl NavState {
             text_color,
         );
         self.button_rects.push((idx, rect));
-        if resp.clicked() {
+        // 键盘可用性（P2-9）：题号也是 `Sense::click()` 的可聚焦控件，Tab 能到达；
+        // 用 Space/Enter 激活跳转，并画焦点环。
+        let activated_by_key = resp.has_focus()
+            && ui.input(|i| i.key_pressed(egui::Key::Space) || i.key_pressed(egui::Key::Enter));
+        if resp.has_focus() {
+            painter.circle_stroke(
+                rect.center(),
+                BTN / 2.0 + 2.0,
+                egui::Stroke::new(2.0_f32, ui.visuals().selection.stroke.color),
+            );
+        }
+        // 读屏语义：说出题号与作答状态（accesskit 未启用时不会真正播报，属已声明边界）。
+        resp.widget_info(|| {
+            egui::WidgetInfo::selected(
+                egui::WidgetType::SelectableLabel,
+                true,
+                current,
+                format!(
+                    "第 {idx} 题{}",
+                    if answered {
+                        "，已作答"
+                    } else {
+                        "，未作答"
+                    }
+                ),
+            )
+        });
+        if resp.clicked() || activated_by_key {
             self.pending = Some(idx);
         }
         resp.on_hover_text(format!("跳到第 {idx} 题"));
@@ -594,7 +663,7 @@ mod tests {
             ..Default::default()
         };
         let _ = ctx.run(input, |ctx| {
-            nav.show(ctx, &sections, true, false, false);
+            nav.show(ctx, &sections, true, false, false, &mut false);
         });
 
         let panel = nav.panel_rect.expect("show() 应记录面板矩形");
@@ -736,5 +805,133 @@ mod nav_state_tests {
             (NavState::luminance(dark.1) - NavState::luminance(dark.0)).abs() > 0.25,
             "深色主题竖条要能和底色区分"
         );
+    }
+
+    // ------------------------------------------------ P3-1 / P3-17 / P2-9 交互
+
+    /// P3-17：题号卡顶部必须有**非颜色**进度文案（色觉障碍学生靠它判断已答数）。
+    #[test]
+    fn answered_summary_counts_done_questions() {
+        assert_eq!(
+            super::answered_summary(&[false, true, false, true], 3),
+            "已作答 2/3"
+        );
+        assert_eq!(super::answered_summary(&[false], 0), "已作答 0/0");
+        assert_eq!(
+            super::answered_summary(&[false, true, true], 2),
+            "已作答 2/2",
+            "0 号位是占位，不参与统计"
+        );
+    }
+
+    fn collect_text(output: &egui::FullOutput) -> String {
+        fn walk(shape: &egui::Shape, out: &mut String) {
+            match shape {
+                egui::Shape::Text(text) => {
+                    out.push_str(text.galley.text());
+                    out.push('\n');
+                }
+                egui::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        walk(shape, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut text = String::new();
+        for clipped in &output.shapes {
+            walk(&clipped.shape, &mut text);
+        }
+        text
+    }
+
+    fn find_text_rect(output: &egui::FullOutput, needle: &str) -> egui::Rect {
+        fn walk(shape: &egui::Shape, needle: &str, out: &mut Option<egui::Rect>) {
+            match shape {
+                egui::Shape::Text(text) => {
+                    if out.is_none() && text.galley.text().contains(needle) {
+                        *out = Some(egui::Rect::from_min_size(text.pos, text.galley.size()));
+                    }
+                }
+                egui::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        walk(shape, needle, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut found = None;
+        for clipped in &output.shapes {
+            walk(&clipped.shape, needle, &mut found);
+        }
+        found.unwrap_or_else(|| panic!("本帧没有画出「{needle}」"))
+    }
+
+    fn nav_input(events: Vec<egui::Event>) -> egui::RawInput {
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1024.0, 768.0),
+            )),
+            events,
+            ..Default::default()
+        }
+    }
+
+    /// P3-1：确认态必须在题号卡旁边渲染「取消交卷」，点击后回传取消请求。
+    ///
+    /// 旧实现确认态只有标题变化，取消按钮只在页内；学生用右侧题号卡发起交卷时，
+    /// 页内取消按钮可能已滚出视野，只能干等 5 秒超时。
+    #[test]
+    fn confirm_state_renders_cancel_button_and_reports_click() {
+        let ctx = egui::Context::default();
+        let mut nav = NavState::default();
+        let sections = vec![("数学".to_string(), vec![(String::new(), 3usize)])];
+
+        // 帧 1：确认态布局，拿到「取消交卷」按钮矩形。
+        let mut cancel = false;
+        let output = ctx.run(nav_input(vec![]), |ctx| {
+            nav.show(ctx, &sections, true, false, true, &mut cancel);
+        });
+        let text = collect_text(&output);
+        assert!(text.contains("确认交卷"), "确认态按钮文案要变化：{text}");
+        assert!(text.contains("取消交卷"), "确认态必须出现取消按钮：{text}");
+        assert!(!cancel, "没有点击时不能误报取消");
+        let rect = find_text_rect(&output, "取消交卷");
+        let pos = rect.center();
+
+        // 帧 2：按下；帧 3：松开 → 点击生效。
+        let press = egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::default(),
+        };
+        let release = egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::default(),
+        };
+        let _ = ctx.run(
+            nav_input(vec![egui::Event::PointerMoved(pos), press]),
+            |ctx| {
+                nav.show(ctx, &sections, true, false, true, &mut cancel);
+            },
+        );
+        let _ = ctx.run(nav_input(vec![release]), |ctx| {
+            nav.show(ctx, &sections, true, false, true, &mut cancel);
+        });
+        assert!(cancel, "点击「取消交卷」必须回传取消请求");
+
+        // 非确认态：不应出现取消按钮（避免误点）。
+        let mut nav = NavState::default();
+        let output = ctx.run(nav_input(vec![]), |ctx| {
+            nav.show(ctx, &sections, true, false, false, &mut false);
+        });
+        let text = collect_text(&output);
+        assert!(!text.contains("取消交卷"), "非确认态不应有取消按钮：{text}");
     }
 }
