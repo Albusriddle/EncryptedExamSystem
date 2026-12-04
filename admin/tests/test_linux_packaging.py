@@ -53,7 +53,7 @@ def test_linux_release_zip_contains_native_tools(tmp_path: Path) -> None:
         put(f"banks/demo/{name}.json", json.dumps({"questions": []}).encode())
 
     result = subprocess.run(
-        ["bash", str(zip_script), "test"],
+        ["bash", "-x", str(zip_script), "test"],
         capture_output=True,
         text=True,
         encoding="utf-8",
