@@ -337,8 +337,25 @@ rm -f "$ZIP"
 if [ "$PLATFORM" = windows ] && command -v powershell.exe >/dev/null 2>&1; then
   powershell.exe -NoProfile -Command \
     "Compress-Archive -Path '$(pwd -W)/ExamAdmin-$VER' -DestinationPath '$(pwd -W)/$ZIP' -Force" >/dev/null
+elif command -v zip >/dev/null 2>&1 && zip -qr "$ZIP" "ExamAdmin-$VER"; then
+  :
 else
-  zip -qr "$ZIP" "ExamAdmin-$VER"
+  # 有的 Linux 环境没有 zip（或 zip 在该目录返回非 0）；用 Python 自带
+  # zipfile 兜底，避免发布脚本因外部命令缺失而中断。保留 Unix 权限位，
+  # 否则 exam-builder/exam-server/学生端模板会丢掉可执行位。
+  python - "$ZIP" "ExamAdmin-$VER" <<'PYZIPCREATE'
+import os
+import sys
+import zipfile
+
+zip_name, root = sys.argv[1], sys.argv[2]
+with zipfile.ZipFile(zip_name, "w", zipfile.ZIP_DEFLATED) as zf:
+    for dirpath, _dirs, files in os.walk(root):
+        for name in files:
+            full = os.path.join(dirpath, name)
+            arc = os.path.relpath(full, ".")
+            zf.write(full, arc)
+PYZIPCREATE
 fi
 
 # 6.1 最终 ZIP 结构自检。
