@@ -102,12 +102,22 @@ print(f"pytest JUnit: tests={tests} failures={failures} errors={errors} skipped=
 if failures or errors:
     # 只打印汇总时 CI 里看不到是哪一个用例：JUnit 有 testcase 名称，失败时
     # 逐个列出（含 classname::name），避免下一轮还要翻 XML/重跑。
+    named = False
     for case in root.iter("testcase"):
         if case.find("failure") is not None or case.find("error") is not None:
+            named = True
             print(
                 f"  ✗ {case.attrib.get('classname', '')}::{case.attrib.get('name', '')}",
                 file=sys.stderr,
             )
+    if not named:
+        # 某些 pytest/插件组合会把失败记在 testsuite 属性上、testcase 里没有
+        # failure 子节点；这种情况必须把原始 XML 打出来，不能只报数字。
+        print("  JUnit XML 无失败 testcase 节点，原始片段：", file=sys.stderr)
+        try:
+            print(open(path, encoding="utf-8", errors="replace").read()[:6000], file=sys.stderr)
+        except OSError as exc:
+            print(f"  读取 JUnit 失败：{exc}", file=sys.stderr)
     print(f"✗ 有用例失败/错误（failures={failures} errors={errors}）", file=sys.stderr)
     raise SystemExit(1)
 if tests < min_tests:

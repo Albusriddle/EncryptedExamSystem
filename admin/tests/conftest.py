@@ -36,4 +36,8 @@ def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
         return
     sys.stdout.flush()
     sys.stderr.flush()
-    os._exit(int(exitstatus))
+    # 只有全过才跳过 teardown；有失败时必须让 pytest 把失败摘要/用例名打印出来，
+    # 否则 CI 只看到「failures=1」却不知道是哪个用例（Qt 退出崩溃本来就是非 0，
+    # 不会把真实失败洗成通过；run-admin-tests.sh 继续按 JUnit 判定）。
+    if exitstatus == 0:
+        os._exit(0)
