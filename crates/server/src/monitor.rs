@@ -47,6 +47,9 @@ pub(crate) struct BlockedEntry {
     pub at: u64,
 }
 
+/// 终止原因的最大字符数（与前端 `maxlength=40` 同口径，见 `block`）。
+const MAX_BLOCK_REASON_CHARS: usize = 40;
+
 /// 监考页写操作的开关。
 ///
 /// 默认 `Allow`：产品决定「机房只跑明文排障时也要能收卷」，代价是明文下令牌可被同网段
@@ -196,7 +199,15 @@ pub(crate) fn load_blocked(answers_dir: &Path) -> std::collections::HashMap<u64,
 ///
 /// 失败只告警、不回滚那次终止：封禁在本次进程内仍然有效，操作也已经写进审计。
 /// 为了「写不进盘」把老师刚做完的终止撤掉，比「重启后失效」更糟。
+///
+/// **「取快照 + 写盘」在同一把专属锁内**：旧实现每次各自取「调用时刻的整表快照」再
+/// 写盘，两次并发写（冷却被调成 0/取消时）可能用更旧的快照覆盖更晚的那次——重启后
+/// 丢一条封禁/解除。锁序：`blocked_write` 在 `state` 之前获取，与其它路径一致（不反向）。
 pub(crate) fn save_blocked(app: &App) -> bool {
+    let _guard = app
+        .blocked_write
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let snapshot: std::collections::BTreeMap<String, BlockedEntry> = {
         let state = app.lock_state();
         state
@@ -206,7 +217,9 @@ pub(crate) fn save_blocked(app: &App) -> bool {
             .collect()
     };
     let path = blocked_path(&app.answers_dir);
-    let tmp = path.with_extension("json.tmp");
+    // 临时名不能再用固定的 `blocked.json.tmp`：两个写者（或两个服务进程）会互相
+    // rename 掉（v1.13.6 检视 P2-6/P3）。
+    let tmp = crate::unique_tmp_path(&path, &app.tmp_seq);
     let bytes = match serde_json::to_vec_pretty(&snapshot) {
         Ok(bytes) => bytes,
         Err(e) => {
@@ -228,6 +241,7 @@ pub(crate) fn save_blocked(app: &App) -> bool {
     match result {
         Ok(()) => true,
         Err(e) => {
+            let _ = std::fs::remove_file(&tmp);
             eprintln!(
                 "⚠ 封禁名单写盘失败 {}：{e}（本次进程内仍有效，重启后会丢失）",
                 path.display()
@@ -604,6 +618,8 @@ fn collect_one(app: &App, student_id: u64) -> CollectOutcome {
             // 监考强制收卷同样把封存时刻的切屏次数写进答题卡（#3）；快照里的值是在
             // 第一段持锁克隆时取的，锁外再做别的操作不会让它漂移。
             snapshot.switches,
+            // 监考收卷**不**吊销学生会话：学生要靠 `/api/time` 发现「已被收卷」。
+            false,
             now,
         )
     }))
@@ -819,6 +835,21 @@ pub(crate) fn block(app: &App, req: &Request) -> Response {
         .filter(|text| !text.is_empty())
         .unwrap_or("监考终止")
         .to_string();
+    // 服务端必须自己限长：前端 `maxlength=40` 只是 UI 提示，带令牌的脚本/改 DOM 可以
+    // 提交任意长度，把 blocked.json / events.jsonl / 登录 403 文案写成几十 KB
+    //（v1.13.6 检视 P3）。控制字符也拒绝：原因会原样进 JSON 与日志/终端。
+    if reason.chars().count() > MAX_BLOCK_REASON_CHARS {
+        return Response::error(
+            400,
+            format!(
+                "终止原因最多 {MAX_BLOCK_REASON_CHARS} 个字符（当前 {} 个），请精简后重试",
+                reason.chars().count()
+            ),
+        );
+    }
+    if reason.chars().any(char::is_control) {
+        return Response::error(400, "终止原因不能包含换行/制表符等控制字符");
+    }
 
     // ① 封存（没有会话时跳过：从未登录过的人没有卡可封）
     let sealed = match collect_one(app, student_id) {

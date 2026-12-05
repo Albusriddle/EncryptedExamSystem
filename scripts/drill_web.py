@@ -73,7 +73,6 @@ class Server:
         port: int,
         answers: Path,
         log: Path,
-        extra_args: list[str] | None = None,
     ):
         self.exe = exe
         self.package = package
@@ -81,7 +80,6 @@ class Server:
         self.port = port
         self.answers = answers
         self.log = log
-        self.extra_args = list(extra_args or [])
         self.proc: subprocess.Popen | None = None
 
     def start(self) -> None:
@@ -118,8 +116,7 @@ class Server:
                     "2048",
                     "--max-conns-per-ip",
                     "2048",
-                ]
-                + self.extra_args,
+                ],
                 stdout=log,
                 stderr=subprocess.STDOUT,
             )
@@ -288,6 +285,26 @@ def build_package(
 
 def exe_name(stem: str) -> str:
     return stem + (".exe" if os.name == "nt" else "")
+
+
+def find_binary_dir() -> Path:
+    """release 二进制所在目录：优先 `target/release`，回退 `target/<triple>/release`。
+
+    为什么需要回退：CI / 发布链用 `cargo build --release --target <triple>` 时产物不在
+    默认目录，旧实现硬编码 `target/release` 会让 drill 在 CI 报「缺少二进制」的假失败
+    （v1.13.6 检视；与 `scripts/lib.sh::find_release_bin` 同口径）。`--server`
+    `--builder` `--client` 显式传参仍然优先（调用方自己决定）。
+    """
+    default = REPO_ROOT / "target" / "release"
+    candidates = [default]
+    target_root = REPO_ROOT / "target"
+    if target_root.is_dir():
+        candidates.extend(sorted(target_root.glob("*/release")))
+    for candidate in candidates:
+        if (candidate / exe_name("exam-server")).is_file():
+            return candidate
+    # 一个都没找到：返回默认目录，让下面的「缺少二进制」提示给出用户熟悉的路径。
+    return default
 
 
 def login_and_answer(port: int, student: int) -> dict:
@@ -585,12 +602,16 @@ def main() -> int:
         "--p95-limit-ms",
         type=float,
         default=5000.0,
-        help="登录/取卷/保存/收卷/首屏并发各阶段 p95 阈值（毫秒，默认 5000）；超过即失败",
+        help=(
+            "登录/取卷/保存/首屏并发各阶段的 p95 阈值（毫秒，默认 5000）。"
+            "5000 是为 CI 抖动留的宽松上限、不是性能目标：真实考场建议先跑一次基线，"
+            "再用 --p95-limit-ms 收紧（例如 p95 基线×2+100ms）；「收卷」阶段没有 p95 断言"
+        ),
     )
     args = parser.parse_args()
 
     work = (REPO_ROOT / args.work).resolve()
-    binary_dir = REPO_ROOT / "target" / "release"
+    binary_dir = find_binary_dir()
     server_exe = Path(args.server) if args.server else binary_dir / exe_name("exam-server")
     builder_exe = Path(args.builder) if args.builder else binary_dir / exe_name("exam-builder")
     client_exe = Path(args.client) if args.client else binary_dir / exe_name("exam-client")

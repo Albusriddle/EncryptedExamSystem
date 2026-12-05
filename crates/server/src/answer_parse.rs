@@ -26,6 +26,61 @@ use common::answer_sheet;
 use common::model::QuestionBody;
 use common::picker::PaperItem;
 
+/// 单题答案允许的最大**行数**（解析前的廉价上限）。
+///
+/// 为什么需要它：`/api/answer` 的 value 上限是 1 MiB，而「1 MiB 全换行」有约 50 万行，
+/// 逐行 `normalize_wide` + `String` 分配会把一次解析放大成几十毫秒；限速又按次数计，
+/// 一个学生就能用很小的请求占满 CPU（v1.13.6 检视 P1-4）。这个上限在**构造任何中间
+/// Vec 之前**先拦掉，保证每次解析的工作量有明确上界。
+///
+/// 512 的依据：结构化填空的空数来自 `blank_count: u8`（≤255），改错题按「一处一行」
+/// 也远小于此；旧题库的自由文本答案要写到 512 行以上，说明用错了题型。
+pub(crate) const MAX_ANSWER_LINES: usize = 512;
+
+/// 解析前的廉价上限：行数超限 / 明显超过本题预期数量时直接拒绝。
+///
+/// 只做一次 `value.lines()` 遍历、不分配字符串，因此可以放心地在构造中间结果之前
+/// 执行（`normalize` 的第一行就调用它）。文案与 `normalize` 的同类错误同一口径：
+/// 说明「未保存」+ 怎么改。
+fn check_line_budget(item: &PaperItem, value: &str) -> Result<(), String> {
+    // 只有逐行解析的题型需要这个上限；其它题型原样保存。
+    let (expected, unit, fill) = match (&item.body, item.qtype.as_str()) {
+        (QuestionBody::Template { blank_count, .. }, "fill") => {
+            (*blank_count as usize, "个空", true)
+        }
+        (QuestionBody::Code { blank_count, .. }, "fix") => (*blank_count as usize, "处", false),
+        _ => return Ok(()),
+    };
+
+    let mut raw_lines = 0usize;
+    let mut meaningful = 0usize;
+    // 填空的尾随空行会被 `normalize_fill` 丢掉，不算「行」；改错的空行是分隔符。
+    // 两种口径都能在一次遍历里算完：fill 记「到最后一个非空行为止的行数」，
+    // fix 只数非空行。
+    let mut last_nonempty = 0usize;
+    for line in value.lines() {
+        raw_lines += 1;
+        let line = line.trim_end_matches('\r');
+        if !line.trim().is_empty() {
+            meaningful += 1;
+            last_nonempty = raw_lines;
+        }
+    }
+    if raw_lines > MAX_ANSWER_LINES {
+        return Err(format!(
+            "本题答案有 {raw_lines} 行，超过单题 {MAX_ANSWER_LINES} 行的上限。\
+             本次未保存，请精简后重试。"
+        ));
+    }
+    let counted = if fill { last_nonempty } else { meaningful };
+    if expected > 0 && counted > expected {
+        return Err(format!(
+            "本题答案有 {counted} 行，本题只有 {expected} {unit}。本次未保存，请调整后重试。"
+        ));
+    }
+    Ok(())
+}
+
 /// 把全角数字/冒号/空格归一成半角，减少中文输入法带来的格式失败。
 fn normalize_wide(input: &str) -> String {
     input
@@ -214,7 +269,12 @@ fn normalize_fill(item: &PaperItem, value: &str) -> Result<String, String> {
 }
 
 /// 按题型把网页输入转换成答题卡存储格式。返回 `Err` 表示**格式错误，拒绝保存**。
+///
+/// **调用方必须在全局状态锁之外调用**：解析成本与输入行数成正比，放进 `App::state`
+/// 锁里会让一个学生的大答案拖慢全场（v1.13.6 检视 P1-4）。`check_line_budget` 在
+/// 这里的第一行执行，保证构造中间结果之前就把超长输入挡掉。
 pub(crate) fn normalize(item: &PaperItem, value: &str) -> Result<String, String> {
+    check_line_budget(item, value)?;
     match item.qtype.as_str() {
         "fill" => normalize_fill(item, value),
         "fix" => normalize_fix(item, value),
@@ -349,5 +409,46 @@ mod tests {
     fn other_types_pass_through_unchanged() {
         let item = paper_item("essay", QuestionBody::Text);
         assert_eq!(normalize(&item, "  原样  ").unwrap(), "  原样  ");
+    }
+
+    /// P1-4：行数上限必须在构造中间结果之前生效。
+    #[test]
+    fn oversized_line_count_is_rejected_before_parsing() {
+        let item = fill_item(2);
+        // 1 MiB 全换行：旧实现会先构造约 50 万个 String 再判行数。
+        let huge = "\n".repeat(MAX_ANSWER_LINES + 1);
+        let started = std::time::Instant::now();
+        let err = normalize(&item, &huge).expect_err("行数超限应拒绝");
+        assert!(
+            err.contains("行") && err.contains("上限"),
+            "错误要说明行数上限：{err}"
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(1),
+            "行数上限必须在构造前拒绝，耗时 {:?}",
+            started.elapsed()
+        );
+        // 上限内仍然按原语义解析（2 空 + 尾随空行允许）。
+        assert!(normalize(&item, "a\n\n").is_ok());
+    }
+
+    /// P1-5：服务端保持严格——半填的改错行必须明确 400，不能静默收下。
+    ///
+    /// 前端已改为不提交半填行；这里钉住「服务端不因前端修复而放宽」。
+    #[test]
+    fn fix_half_filled_rows_are_still_rejected() {
+        let item = fix_item(&["a", "b", "c"], 1);
+        // 「行号 + 冒号 + 空答案」：明确命中「缺少改正后的代码」。
+        let missing_answer = normalize(&item, "2:").expect_err("行号有、答案空必须拒绝");
+        assert!(
+            missing_answer.contains("缺少"),
+            "错误要指出缺改正后的代码：{missing_answer}"
+        );
+        // 旧前端编码出的「2 」（尾随空格被 trim）：按「没有行号」处理，同样是 400。
+        let half = normalize(&item, "2 ").expect_err("半填行必须拒绝");
+        assert!(
+            half.contains("未保存") && half.contains("行号"),
+            "错误要说明格式与后果：{half}"
+        );
     }
 }

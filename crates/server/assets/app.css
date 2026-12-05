@@ -32,6 +32,9 @@
   .structured-row .blank-marker,
   .structured-row .fix-marker { color:#5f6670; font-size:14px; min-width:2.2em; }
   .structured-row .fix-marker { min-width:5.2em; }
+/* 改错行的「未完成」提示：只填了行号或只填了「改为」时显示（v1.13.6 P1-5）。
+   用可被读屏播报的 role=status（见 app.js），样式与 .muted 一致但更醒目一点。 */
+.structured-row .row-state { color:#b45309; font-size:13px; }
   input.answer-input { font-size:15px; padding:7px 9px; border:1px solid #c9ccd2; border-radius:6px; min-width:180px; }
   input.answer-input.fix-line { min-width:72px; max-width:96px; }
   /* 常驻格式说明：放在控件下方（不是 placeholder——一输入就消失，学生就看不到格式了）。 */

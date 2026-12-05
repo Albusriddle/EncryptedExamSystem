@@ -95,6 +95,31 @@ impl Fixture {
         Self::with_banks(tag, vec![demo_bank(count)], pin)
     }
 
+    /// 带一道「代码很长、可改处很多」的改错题：用来测「输入 ≤1 MiB 但编码后超限」
+    /// 与行数上限这类与题目规模相关的边界。
+    fn with_long_fix_question(tag: &str) -> Self {
+        let mut bank = demo_bank(3);
+        bank.questions.push(Question {
+            id: "q-fix-long".into(),
+            qtype: "fix".into(),
+            stem: "长改错".into(),
+            options: Vec::new(),
+            body: QuestionBody::Code {
+                code: (1..=512).map(|line| format!("line {line}")).collect(),
+                blank_count: 255,
+            },
+            code_language: None,
+            code_languages: Vec::new(),
+            samples: Vec::new(),
+            kp: None,
+            difficulty: Some(1),
+            answer: None,
+            judge: None,
+            score: 2,
+        });
+        Self::with_banks(tag, vec![bank], None)
+    }
+
     fn with_banks(tag: &str, banks: Vec<ExamBank>, pin: Option<String>) -> Self {
         let serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let dir = test_dir(tag);
@@ -131,6 +156,8 @@ impl Fixture {
             receipt_log: Mutex::new(()),
             write_locks: Mutex::new(HashMap::new()),
             tmp_seq: std::sync::atomic::AtomicU64::new(0),
+            tls_handshake_timeouts: std::sync::atomic::AtomicUsize::new(0),
+            blocked_write: Mutex::new(()),
             // 真实默认是 60；这里收窄到 20，让「第 21 次 429」的用例短一点。
             login_rate_limit: 20,
             max_conns: 512,
@@ -191,6 +218,8 @@ impl Fixture {
             receipt_log: Mutex::new(()),
             write_locks: Mutex::new(HashMap::new()),
             tmp_seq: std::sync::atomic::AtomicU64::new(0),
+            tls_handshake_timeouts: std::sync::atomic::AtomicUsize::new(0),
+            blocked_write: Mutex::new(()),
             login_rate_limit: old.login_rate_limit,
             max_conns: 512,
             max_conns_per_ip: 64,
@@ -284,7 +313,7 @@ impl Fixture {
     fn seed_answer(&self, token: &str, qid: &str, value: &str) {
         let mut state = self.app.state.lock().unwrap();
         let st = state.students.get_mut(token).expect("token 应有效");
-        st.answers.insert(qid.to_string(), value.to_string());
+        Arc::make_mut(&mut st.answers).insert(qid.to_string(), value.to_string());
     }
 
     /// 往状态表里直接插一个学生（只给「批量收卷部分失败」这类需要在场多人的用例用）。
@@ -308,7 +337,7 @@ impl Fixture {
                 student_id,
                 session_id,
                 paper,
-                answers: BTreeMap::new(),
+                answers: Arc::new(BTreeMap::new()),
                 submitted: false,
                 exported: None,
                 sealed: false,
@@ -1493,12 +1522,12 @@ fn relogin_after_submit_restores_answers() {
     let before = f.paper_json(&token);
     let answers_before = before["answers"].clone();
     assert_ne!(answers_before, json!({}), "交卷前应能读到已保存的答案");
+    // 回看策略必须在**交卷时**就生效：交卷那一刻按当时策略决定会话是否跟交卷失效。
+    f.set_review(common::model::StudentReviewPolicy::Free);
     assert_status(&f.submit(&token), 200, "交卷应成功");
 
     // 交卷后的「答案恢复」只在策略允许回看时才该发生（默认策略是仅教师可查看原卷，
     // 见 `submitted_paper_is_hidden_when_review_is_teacher_only`）。
-    f.set_review(common::model::StudentReviewPolicy::Free);
-
     let again = f.login_ok(STUDENT);
     assert_ne!(again, token, "重新登录应换新 token（旧 token 被顶掉）");
     let after = f.paper_json(&again);
@@ -1877,6 +1906,7 @@ fn stale_snapshot_cannot_overwrite_submitted_state() {
             false,
             None,
             0,
+            false,
             true,
             // 测试的是「交卷后旧快照被丢弃」：序号取一个普通值即可（交卷后的
             // submitted 复查会先命中）。
@@ -2732,7 +2762,10 @@ fn tls_handle_serves_page_with_security_headers() {
     );
 }
 
-/// 用明文（http://）访问 TLS 端口：`handle()` 只返回 Err，不 panic。
+/// 用明文（http://）访问 TLS 端口：握手失败必须被当成「普通失败连接」关闭。
+///
+/// 旧的懒握手实现会让错误从 `serve` 冒出来；v1.13.6 起显式握手 + 绝对截止，
+/// 失败统一在 `handle_with_deadline` 里记录并关闭（返回 Ok，不 panic、不挂住）。
 #[test]
 fn plaintext_on_tls_port_is_rejected_without_panic() {
     use std::io::Write as _;
@@ -2758,7 +2791,14 @@ fn plaintext_on_tls_port_is_rejected_without_panic() {
         .shutdown(std::net::Shutdown::Write)
         .expect("半关闭写端");
     let result = server.join().expect("服务端线程");
-    assert!(result.is_err(), "明文打 TLS 端口必须返回 Err");
+    assert!(
+        result.is_ok(),
+        "握手失败应按普通失败关闭（不能 panic / 上报错给调用方）：{result:?}"
+    );
+    assert!(
+        f.app.tls_handshake_timeouts.load(Ordering::SeqCst) >= 1,
+        "握手失败必须计入诊断计数"
+    );
 }
 
 /// `/api/time` 必须报告 `submitted`：前端靠它发现「服务端已经自动收卷」。
@@ -4833,6 +4873,7 @@ fn stale_snapshot_seq_cannot_overwrite_newer_state() {
                 None,
                 0,
                 false,
+                false,
                 5,
             )
             .expect("新序号写盘"),
@@ -4848,6 +4889,7 @@ fn stale_snapshot_seq_cannot_overwrite_newer_state() {
                 false,
                 None,
                 0,
+                false,
                 false,
                 3,
             )
@@ -5147,8 +5189,10 @@ fn prune_rate_tables_drops_expired_entries() {
     state.attempts.insert(peer(1), (3, now - 1));
     state.attempts.insert(peer(2), (3, now - 120));
     state.attempts_student.insert(STUDENT, (3, now - 120));
-    state.save_rate.insert(STUDENT, (now - 1, 3));
-    state.save_rate.insert(999, (now - 100, 3));
+    state.save_rate.insert((STUDENT, SESSION_ID), (now - 1, 3));
+    state.save_rate.insert((999, SESSION_ID), (now - 100, 3));
+    state.paper_rate.insert((STUDENT, SESSION_ID), (now - 1, 3));
+    state.paper_rate.insert((999, SESSION_ID), (now - 100, 3));
     prune_rate_tables(&mut state, now);
     assert!(state.attempts.contains_key(&peer(1)), "窗口内的条目应保留");
     assert!(!state.attempts.contains_key(&peer(2)), "过期 IP 条目应清理");
@@ -5156,8 +5200,22 @@ fn prune_rate_tables_drops_expired_entries() {
         !state.attempts_student.contains_key(&STUDENT),
         "过期学号条目应清理"
     );
-    assert!(state.save_rate.contains_key(&STUDENT), "窗口内保存计数保留");
-    assert!(!state.save_rate.contains_key(&999), "过期保存计数应清理");
+    assert!(
+        state.save_rate.contains_key(&(STUDENT, SESSION_ID)),
+        "窗口内保存计数保留"
+    );
+    assert!(
+        !state.save_rate.contains_key(&(999, SESSION_ID)),
+        "过期保存计数应清理"
+    );
+    assert!(
+        state.paper_rate.contains_key(&(STUDENT, SESSION_ID)),
+        "窗口内取卷计数保留"
+    );
+    assert!(
+        !state.paper_rate.contains_key(&(999, SESSION_ID)),
+        "过期取卷计数应清理"
+    );
 }
 
 /// 登录页必须按包内 header 告诉学生「本场是否启用 PIN」（P3 UX）。
@@ -5178,5 +5236,580 @@ fn index_html_reports_pin_requirement() {
     assert!(
         html.contains("本场启用了 PIN"),
         "有 PIN 包应提示输入 6 位 PIN"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 16. v1.13.6 检视修复：锁外解析/序列化、限速语义、握手截止、sealed、P3 收口
+// ---------------------------------------------------------------------------
+
+/// `/api/answer` 解析阶段「此刻没有持全局状态锁」的观察器。
+///
+/// 用 `try_lock` 断言（同线程里锁被自己持有时必然失败），是确定性断言而不是计时。
+/// Drop 时卸载，用例 panic 也不会污染后续用例（`state_guard_hook` 是进程级单例）。
+struct StateGuardProbe {
+    saw_unlocked: Arc<AtomicBool>,
+}
+
+impl StateGuardProbe {
+    fn install(app: &Arc<App>, label: &'static str) -> Self {
+        let saw_unlocked = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&saw_unlocked);
+        let app = Arc::clone(app);
+        let observer: state_guard_hook::Observer = Arc::new(move |hit: &'static str| {
+            if hit == label {
+                flag.store(app.state.try_lock().is_ok(), Ordering::SeqCst);
+            }
+        });
+        state_guard_hook::set(Some(observer));
+        Self { saw_unlocked }
+    }
+
+    fn assert_unlocked(&self, what: &str) {
+        assert!(
+            self.saw_unlocked.load(Ordering::SeqCst),
+            "没有观察到「{what}在锁外执行」：钩子未触发，或该阶段又被放回全局锁内"
+        );
+    }
+}
+
+impl Drop for StateGuardProbe {
+    fn drop(&mut self) {
+        state_guard_hook::set(None);
+    }
+}
+
+/// P1-4：接近 1 MiB 的填空解析必须在**全局状态锁之外**执行。
+#[test]
+fn large_answer_is_normalized_outside_state_lock() {
+    let f = Fixture::new("answer-lock-scope");
+    let token = f.login_ok(STUDENT);
+    let probe = StateGuardProbe::install(&f.app, "answer");
+    // 两行、合计接近 1 MiB：旧实现会在锁内逐行 normalize + 分配。
+    let big = format!("{}\n{}", "a".repeat(500_000), "b".repeat(500_000));
+    let resp = f.save(&token, "q-fill", &big);
+    assert_status(&resp, 200, "接近上限的两行填空答案应保存成功");
+    probe.assert_unlocked("answer_parse::normalize");
+}
+
+/// P1-4：行数上限必须在构造中间结果之前生效（否则 1 MiB 全换行 = 50 万次分配）。
+#[test]
+fn oversized_line_count_is_rejected_quickly() {
+    let f = Fixture::new("answer-line-budget");
+    let token = f.login_ok(STUDENT);
+    let huge = "\n".repeat(100_000);
+    let started = std::time::Instant::now();
+    let resp = f.save(&token, "q-fill", &huge);
+    assert_status(&resp, 400, "行数超限必须 400");
+    assert!(
+        err_msg(&resp).contains("行"),
+        "错误要说明行数上限：{}",
+        err_msg(&resp)
+    );
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(2),
+        "行数上限应在构造前快速拒绝，实际耗时 {:?}",
+        started.elapsed()
+    );
+}
+
+/// P1-5：前端「逐键输入」真实产生的 payload 不会 400；服务端对半填行仍严格拒绝。
+///
+/// 与 `answer_parse` 的单测互补：这里走完整 HTTP 路径（鉴权 → 限速 → 解析 → 写盘）。
+#[test]
+fn per_keystroke_fix_input_never_gets_400() {
+    let f = Fixture::with_fix_question("fix-keystroke");
+    let token = f.login_ok(STUDENT);
+    // 学生自然顺序：先填行号，再逐字输入改正代码。修复后的前端只在「行号与代码都非空」
+    // 时才提交，因此实际发出的 payload 依次是这些（首字符 "2 " 半填状态不会被发出）。
+    for value in ["2 r", "2 re", "2 ret", "2 retu", "2 return x*x;"] {
+        let resp = f.save(&token, "q-fix", value);
+        assert_status(&resp, 200, &format!("逐键输入 {value:?} 不应 400"));
+    }
+    // 服务端保持严格：旧前端的半填 payload 必须是 400（不能静默收下残缺答案）。
+    // 注意：`"2 "` 的尾随空格在解析前会被 trim 掉，此时按「没有行号、答案=2」处理，
+    // 报的是「每行应为「行号 改正后的代码」」而不是「缺少改正后的代码」——同样是 400 且
+    // 说明「未保存」，这里只断言这两点，不锁死具体文案分支。
+    let half = f.save(&token, "q-fix", "2 ");
+    assert_status(&half, 400, "半填行必须继续 400");
+    assert!(
+        err_msg(&half).contains("未保存") && err_msg(&half).contains("行号"),
+        "错误要说明格式与后果：{}",
+        err_msg(&half)
+    );
+}
+
+/// P2-1：取卷的整卡构造与序列化必须在**全局状态锁之外**执行。
+#[test]
+fn paper_serialization_runs_outside_state_lock() {
+    let f = Fixture::new("paper-lock-scope");
+    let token = f.login_ok(STUDENT);
+    f.seed_answer(&token, "q-single", &"x".repeat(1_000_000));
+    let probe = StateGuardProbe::install(&f.app, "paper");
+    let data = f.paper_json(&token);
+    assert_eq!(
+        data["answers"]["q-single"].as_str().map(str::len),
+        Some(1_000_000),
+        "1 MiB 作答必须原样下发"
+    );
+    probe.assert_unlocked("paper 整卡构造/序列化");
+}
+
+/// P3：保存限速只对「通过的保存」计数——格式错误/已交卷的重试不再消耗额度。
+#[test]
+fn failed_saves_do_not_consume_save_quota() {
+    let f = Fixture::new("save-rate-failures");
+    let token = f.login_ok(STUDENT);
+    for _ in 0..SAVE_RATE_MAX + 5 {
+        let resp = f.save(&token, "q-fill", "一\n二\n三");
+        assert_status(&resp, 400, "格式错误应 400（且不消耗保存额度）");
+    }
+    let ok = f.save(&token, "q-fill", "一\n二");
+    assert_status(&ok, 200, "失败请求不占额度：随后一次合法保存仍应成功");
+}
+
+/// P3/P2-4：保存 429 必须带 `Retry-After`（前端据它做指数退避 + 尊重服务端等待时间）。
+#[test]
+fn save_rate_limit_returns_retry_after() {
+    let f = Fixture::new("save-rate-retry-after");
+    let token = f.login_ok(STUDENT);
+    {
+        // 直接把窗口计数打到上限，避免真的写 60 次状态文件。
+        let mut state = f.app.lock_state();
+        state
+            .save_rate
+            .insert((STUDENT, SESSION_ID), (f.app.now(), SAVE_RATE_MAX));
+    }
+    let resp = f.save(&token, "q-single", "A");
+    assert_status(&resp, 429, "打满限速后必须 429");
+    let retry_after = resp
+        .headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("Retry-After"))
+        .map(|(_, value)| value.clone())
+        .unwrap_or_else(|| panic!("429 必须带 Retry-After：{:?}", resp.headers));
+    let seconds: u64 = retry_after.parse().expect("Retry-After 应是秒数");
+    assert!(
+        (1..=SAVE_RATE_WINDOW_SECS).contains(&seconds),
+        "Retry-After 应在窗口内：{seconds}"
+    );
+    assert!(err_msg(&resp).contains("保存太频繁"));
+}
+
+/// P2-1：`/api/paper` 也有按学生限速，429 带 `Retry-After`。
+#[test]
+fn paper_rate_limit_returns_retry_after() {
+    let f = Fixture::new("paper-rate-retry-after");
+    let token = f.login_ok(STUDENT);
+    {
+        let mut state = f.app.lock_state();
+        state
+            .paper_rate
+            .insert((STUDENT, SESSION_ID), (f.app.now(), PAPER_RATE_MAX));
+    }
+    let resp = f.route(&get_csrf("/api/paper", peer(1)).token(&token));
+    assert_status(&resp, 429, "打满取卷限速后必须 429");
+    assert!(
+        resp.headers
+            .iter()
+            .any(|(name, value)| name.eq_ignore_ascii_case("Retry-After")
+                && value.parse::<u64>().is_ok()),
+        "取卷 429 必须带 Retry-After 秒数：{:?}",
+        resp.headers
+    );
+    assert!(
+        err_msg(&resp).contains("取卷太频繁"),
+        "文案要说清是取卷限速：{}",
+        err_msg(&resp)
+    );
+}
+
+/// 可以在内存里跑 `serve()` 的读写流（`Cursor` 读输入、`Vec` 收输出）。
+struct DuplexStream {
+    input: std::io::Cursor<Vec<u8>>,
+    output: Vec<u8>,
+}
+
+impl DuplexStream {
+    fn new(input: Vec<u8>) -> Self {
+        Self {
+            input: std::io::Cursor::new(input),
+            output: Vec::new(),
+        }
+    }
+}
+
+impl std::io::Read for DuplexStream {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.input.read(buf)
+    }
+}
+
+impl std::io::Write for DuplexStream {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.output.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// P3：HEAD 的 405 响应**不得带 body**（RFC 9110：HEAD 响应与 GET 同头、无正文）。
+#[test]
+fn head_request_response_has_no_body() {
+    let f = Fixture::new("head-no-body");
+    let request = b"HEAD / HTTP/1.1\r\nHost: t\r\n\r\n".to_vec();
+    let mut stream = DuplexStream::new(request);
+    serve(&f.app, &mut stream, peer(1), None).expect("serve 应正常结束");
+    let text = String::from_utf8_lossy(&stream.output).to_string();
+    let (head, body) = text
+        .split_once("\r\n\r\n")
+        .unwrap_or_else(|| panic!("响应缺少头尾分隔：{text:?}"));
+    assert!(head.starts_with("HTTP/1.1 405"), "HEAD 应 405：{head}");
+    assert!(
+        head.to_ascii_lowercase().contains("allow: get, post, put"),
+        "405 必须带 Allow：{head}"
+    );
+    assert!(
+        body.is_empty(),
+        "HEAD 响应不得带 message body，实际多出 {} 字节：{body:?}",
+        body.len()
+    );
+    // Content-Length 仍按「对应 GET 的正文长度」给出（不是 0 才算正确）。
+    assert!(
+        head.to_ascii_lowercase().contains("content-length: "),
+        "HEAD 也应给出 Content-Length：{head}"
+    );
+}
+
+/// P2-5：连接上限 / `ConnSlot` / 503 拒绝路径的**真实接线**用例（旧实现只有 node 里的
+/// 字符串 `includes` 当门禁，把 `ConnSlot::acquire` 删掉两套测试仍可能全绿）。
+#[test]
+fn connection_slot_limit_returns_503_and_restores_slots() {
+    use std::io::Read as _;
+    use std::net::{TcpListener, TcpStream};
+
+    let mut f = Fixture::new("conn-slot-503");
+    {
+        let app = Arc::get_mut(&mut f.app).expect("fixture 刚建好，Arc 应唯一");
+        app.max_conns = 1;
+        app.max_conns_per_ip = 1;
+    }
+    let listener = TcpListener::bind("127.0.0.1:0").expect("绑定");
+    let port = listener.local_addr().expect("地址").port();
+    let app = Arc::clone(&f.app);
+    let server = std::thread::spawn(move || {
+        // 第一条连接占住唯一槽位（客户端不发请求，服务端阻塞在请求头读取上）。
+        let (first, _) = listener.accept().expect("accept 第一条");
+        let first_app = Arc::clone(&app);
+        let holder = std::thread::spawn(move || handle(first_app, first));
+        for _ in 0..300 {
+            if app.conns.load(Ordering::SeqCst) == 1 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        // 第二条连接超过上限：必须收到可读的明文 503。
+        let (second, _) = listener.accept().expect("accept 第二条");
+        handle(Arc::clone(&app), second).expect("超限连接应回 503 后正常结束");
+        holder
+    });
+    let slow = TcpStream::connect(("127.0.0.1", port)).expect("连第一条");
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    let mut rejected = TcpStream::connect(("127.0.0.1", port)).expect("连第二条");
+    rejected
+        .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+        .expect("设读超时");
+    // 响应分多次到达（头/体可能在不同 TCP 段）：读到 EOF 为止再断言。
+    let mut response = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        match rejected.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => response.extend_from_slice(&buf[..n]),
+            Err(_) => break,
+        }
+    }
+    let text = String::from_utf8_lossy(&response).to_string();
+    assert!(
+        text.starts_with("HTTP/1.1 503"),
+        "超限连接应收到可读的 503，实际：{text:?}"
+    );
+    assert!(text.contains("连接数过多"), "503 文案要可行动：{text}");
+    assert!(
+        f.app.rejected_conns.load(Ordering::SeqCst) >= 1,
+        "拒绝计数必须递增（诊断「上限撞了还是防火墙拦了」）"
+    );
+    // 第一条连接关闭后，服务端线程结束、槽位必须归还（RAII）。
+    drop(slow);
+    let holder = server.join().expect("server 线程");
+    let _ = holder.join().expect("第一条连接处理线程");
+    for _ in 0..300 {
+        if f.app.conns.load(Ordering::SeqCst) == 0 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(
+        f.app.conns.load(Ordering::SeqCst),
+        0,
+        "连接槽位必须在连接结束后归还"
+    );
+}
+
+/// P2-2：TLS 握手有**绝对**截止时间——连上不发数据必须在 deadline 内被断开。
+#[test]
+fn tls_slow_handshake_is_closed_at_deadline() {
+    use std::io::Read as _;
+    use std::net::{TcpListener, TcpStream};
+
+    let mut f = Fixture::new("tls-handshake-deadline");
+    let tls_fixture = test_tls("handshake-deadline");
+    f.set_tls(Arc::clone(&tls_fixture.config));
+    let app = Arc::clone(&f.app);
+    let listener = TcpListener::bind("127.0.0.1:0").expect("绑定");
+    let port = listener.local_addr().expect("地址").port();
+    let server = std::thread::spawn(move || {
+        let (stream, _) = listener.accept().expect("accept");
+        handle_with_deadline(app, stream, std::time::Duration::from_millis(150))
+    });
+    let mut client = TcpStream::connect(("127.0.0.1", port)).expect("连接");
+    client
+        .set_read_timeout(Some(std::time::Duration::from_secs(3)))
+        .expect("设读超时");
+    // 连上后**什么都不发**：旧实现会挂在 5 s 的单次读超时上，slowloris 可长期占槽位。
+    let started = std::time::Instant::now();
+    let mut buf = [0u8; 16];
+    let n = client.read(&mut buf).expect("应读到 EOF");
+    assert_eq!(n, 0, "服务端应在截止时间后关闭连接");
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(2),
+        "握手绝对截止没有生效：实际 {:?}",
+        started.elapsed()
+    );
+    let result = server.join().expect("server 线程");
+    assert!(result.is_ok(), "截止超时应正常关闭而不是报错：{result:?}");
+    assert!(
+        f.app.tls_handshake_timeouts.load(Ordering::SeqCst) >= 1,
+        "握手超时计数必须递增（诊断用）"
+    );
+}
+
+/// P3：主动交卷后切屏上报必须 401（旧实现只冻结计数、仍回 200，与注释不符）。
+#[test]
+fn web_event_is_401_after_voluntary_submit() {
+    let f = Fixture::new("web-event-sealed");
+    let token = f.login_ok(STUDENT);
+    assert_status(&f.submit(&token), 200, "交卷应成功");
+    let resp = f.web_event(&token, "blur");
+    assert_status(&resp, 401, "交卷后切屏上报应 401");
+}
+
+/// P3：交卷后 `sealed` 必须**落盘并随重登恢复**——只恢复 submitted 时，新会话仍能用
+/// `/api/time` 到 cookie TTL。
+#[test]
+fn relogin_after_voluntary_submit_stays_sealed() {
+    let f = Fixture::new("sealed-relogin");
+    let token = f.login_ok(STUDENT);
+    assert_status(&f.save(&token, "q-single", "B"), 200, "保存应成功");
+    assert_status(&f.submit(&token), 200, "交卷应成功");
+
+    let relogin = f.login(STUDENT);
+    assert_status(&relogin, 200, "重登本身应成功（学生要看「已交卷」页）");
+    let token2 = token_from_cookie(&relogin);
+    for path in ["/api/time", "/api/paper"] {
+        let resp = f.route(&get_csrf(path, peer(1)).token(&token2));
+        assert_status(
+            &resp,
+            401,
+            &format!("交卷后重登，{path} 必须 401（sealed 已落盘恢复）"),
+        );
+    }
+    let event = f.web_event(&token2, "blur");
+    assert_status(&event, 401, "交卷后重登，切屏上报也必须 401");
+}
+
+/// 反向：监考强制收卷**不**吊销会话，学生要靠 `/api/time` 发现「已被收卷」。
+///
+/// 单独一条用例：`Fixture` 持有全局串行锁，同一个用例里建两个 fixture 会自锁。
+#[test]
+fn monitor_collect_does_not_seal_session() {
+    let forced = Fixture::new("forced-collect-not-sealed");
+    let token = forced.login_ok(STUDENT);
+    assert_status(
+        &forced.monitor_post("/api/monitor/collect", json!({"student_id": STUDENT})),
+        200,
+        "监考收卷应成功",
+    );
+    let time = forced.route(&get_csrf("/api/time", peer(1)).token(&token));
+    assert_status(&time, 200, "监考收卷后 /api/time 必须仍可用");
+    assert_eq!(
+        json_body(&time)["submitted"],
+        json!(true),
+        "学生应能从 /api/time 看到「已被收卷」"
+    );
+}
+
+/// P3：终止原因必须有服务端长度上限，且不落盘被拒绝的操作；控制字符同样拒绝。
+#[test]
+fn block_reason_is_length_limited_server_side() {
+    let f = Fixture::new("block-reason-limit");
+    let _token = f.login_ok(STUDENT);
+    let too_long = "x".repeat(41);
+    let resp = f.monitor_post(
+        "/api/monitor/block",
+        json!({"student_id": STUDENT, "reason": too_long}),
+    );
+    assert_status(&resp, 400, "超过 40 字符的终止原因必须 400");
+    assert!(
+        err_msg(&resp).contains("40"),
+        "文案要说明上限：{}",
+        err_msg(&resp)
+    );
+    let blocked_path = f.app.answers_dir.join("blocked.json");
+    assert!(!blocked_path.exists(), "被拒绝的终止不得写 blocked.json");
+
+    let control = f.monitor_post(
+        "/api/monitor/block",
+        json!({"student_id": STUDENT, "reason": "换人\n冒充"}),
+    );
+    assert_status(&control, 400, "含换行等控制字符的原因必须 400");
+
+    let ok = f.monitor_post(
+        "/api/monitor/block",
+        json!({"student_id": STUDENT, "reason": "换人作答"}),
+    );
+    assert_status(&ok, 200, "正常长度的原因应成功");
+    let text = std::fs::read_to_string(&blocked_path).expect("blocked.json 应落盘");
+    assert!(text.contains("换人作答"), "原因应落盘：{text}");
+}
+
+/// P3：并发终止/解除不得互相覆盖——`save_blocked` 的「快照 + 写盘」必须串行，
+/// 且临时文件名唯一（旧实现固定 `blocked.json.tmp`）。
+#[test]
+fn concurrent_block_writes_persist_every_entry() {
+    let f = Fixture::new("blocked-concurrent");
+    let _main = f.login_ok(STUDENT);
+    f.insert_fake_student("tok-a", 1001);
+    f.insert_fake_student("tok-b", 1002);
+    f.insert_fake_student("tok-c", 1003);
+    let app = Arc::clone(&f.app);
+    let mut requests = Vec::new();
+    for student in [1001u64, 1002, 1003] {
+        let mut req = post_json(
+            "/api/monitor/block",
+            json!({"student_id": student, "reason": "并发终止"}),
+            peer(1),
+        )
+        .csrf();
+        req.headers
+            .insert("x-monitor-token".into(), f.app.monitor_token.clone());
+        requests.push(req);
+    }
+    let mut handles = Vec::new();
+    for req in requests {
+        let app = Arc::clone(&app);
+        handles.push(std::thread::spawn(move || route(&app, &req)));
+    }
+    for handle in handles {
+        let resp = handle.join().expect("并发终止线程");
+        assert_status(&resp, 200, "并发终止应成功");
+    }
+    let text = std::fs::read_to_string(f.app.answers_dir.join("blocked.json"))
+        .expect("blocked.json 应存在");
+    let parsed: HashMap<String, Value> =
+        serde_json::from_str(&text).expect("blocked.json 应是 JSON 对象");
+    for student in ["1001", "1002", "1003"] {
+        assert!(
+            parsed.contains_key(student),
+            "并发写后缺少学号 {student}（旧实现整表快照互相覆盖）：{text}"
+        );
+    }
+}
+
+/// P3：长期运行的内存表必须按会话生命周期清理（旧实现只清了限速表）。
+#[test]
+fn prune_memory_tables_keeps_active_and_drops_finished() {
+    let f = Fixture::new("prune-memory");
+    let _token = f.login_ok(STUDENT);
+    let now = f.app.now();
+    let windows = f.app.windows.clone();
+    {
+        let mut state = f.app.lock_state();
+        // 场次窗口开着 → 重登继承有意义，必须保留。
+        state
+            .switch_totals
+            .insert((STUDENT, SESSION_ID), (4, now - 100_000));
+        // 场次已结束（不在 windows）且最后计数在 TTL 之前 → 清。
+        state.switch_totals.insert((999, 99), (4, now - 100_000));
+        state.first_login_at.insert(STUDENT, now - 100_000);
+        state.first_login_at.insert(999, now);
+        prune_memory_tables(&mut state, now, &windows);
+        assert!(
+            state.switch_totals.contains_key(&(STUDENT, SESSION_ID)),
+            "场次窗口开着的切屏累计必须保留（重登不清零）"
+        );
+        assert!(
+            !state.switch_totals.contains_key(&(999, 99)),
+            "场次已结束且超 TTL 的切屏累计应清理"
+        );
+        assert!(
+            state.first_login_at.contains_key(&STUDENT),
+            "有活动会话的学号应保留首次登录时刻"
+        );
+        assert!(
+            !state.first_login_at.contains_key(&999),
+            "没有活动会话的学号应清理"
+        );
+    }
+    // `persist_seqs` 同批清理（App 级表）。
+    {
+        let mut seqs = f.app.persist_seqs.lock().unwrap();
+        seqs.insert((STUDENT, SESSION_ID), 7);
+        seqs.insert((999, 99), 7);
+    }
+    let (active, pending) = {
+        let state = f.app.lock_state();
+        (
+            state
+                .students
+                .values()
+                .map(|st| (st.student_id, st.session_id))
+                .collect::<HashSet<_>>(),
+            state.pending_seal.clone(),
+        )
+    };
+    prune_persist_seqs(&f.app, &active, &pending);
+    let seqs = f.app.persist_seqs.lock().unwrap();
+    assert!(seqs.contains_key(&(STUDENT, SESSION_ID)));
+    assert!(!seqs.contains_key(&(999, 99)));
+}
+
+/// P3：改错题输入 ≤1 MiB，但落盘编码后超过 1 MiB → 必须 413（口径按编码后字节）。
+#[test]
+fn fix_answer_encoded_size_expansion_is_rejected() {
+    let f = Fixture::with_long_fix_question("fix-encoded-size");
+    let token = f.login_ok(STUDENT);
+    // 255 行（≤ 行数上限）× 约 4 KiB / 行：输入字节刚好 < 1 MiB，
+    // 但 `[{"line":..,"answer":..}]` 的固定开销让编码后超过 1 MiB。
+    let per_line = 4103usize;
+    let mut value = String::with_capacity(1_048_000);
+    for line in 1..=255usize {
+        let answer_len = if line == 1 { per_line + 145 } else { per_line };
+        value.push_str(&format!("{line} {}\n", "x".repeat(answer_len)));
+    }
+    value.pop(); // 去掉最后一个换行
+    assert!(
+        value.len() <= MAX_ANSWER_BYTES,
+        "测试输入必须 ≤ 输入上限：{}",
+        value.len()
+    );
+    let resp = f.save(&token, "q-fix-long", &value);
+    assert_status(&resp, 413, "编码后超过 1 MiB 的改错答案必须 413");
+    assert!(
+        err_msg(&resp).contains("编码后"),
+        "错误要说明是「编码后」超限：{}",
+        err_msg(&resp)
     );
 }

@@ -54,6 +54,38 @@ s.close()
 PY
 }
 
+# 「本应拒绝启动」用例：后台跑 + 20 秒上限 + 超时强制结束。
+# 为什么不能前台跑：一旦校验回归、服务端正常启动，前台会一直阻塞到 job 超时
+# （preflight/CI 会挂 30 分钟才报错）。与 scripts/smoke-tls-cert.sh 的 run_expect_fail 同模式。
+run_expect_fail() {
+  local desc=$1 log=$2 want=$3
+  shift 3
+  "$SERVER" "$@" >"$log" 2>&1 &
+  local pid=$!
+  local i
+  for i in $(seq 1 40); do
+    if ! kill -0 "$pid" 2>/dev/null; then break; fi
+    sleep 0.5
+  done
+  if kill -0 "$pid" 2>/dev/null; then
+    kill "$pid" 2>/dev/null
+    wait "$pid" 2>/dev/null
+    bad "$desc：应当拒绝启动，却一直在运行（已强制结束，说明校验回归）"
+    return
+  fi
+  wait "$pid" 2>/dev/null
+  local code=$?
+  if [ "$code" -eq 0 ]; then
+    bad "$desc：应当拒绝启动，却返回 0"
+    return
+  fi
+  if grep -q -- "$want" "$log"; then
+    ok "$desc：拒绝启动且提示含「$want」"
+  else
+    bad "$desc：拒绝启动但提示里没有「$want」，实际：$(tail -2 "$log" | tr '\n' ' ')"
+  fi
+}
+
 # ---------------------------------------------------------------- 准备考试包
 MASTER=$("$BUILDER" keygen 2>/dev/null | tr -d '\r\n')
 [ "${#MASTER}" -eq 64 ] || { echo "keygen 输出异常"; exit 1; }
@@ -206,14 +238,10 @@ kill "$PID2" 2>/dev/null
 wait "$PID2" 2>/dev/null
 
 # 7) 弱令牌必须拒绝启动（否则「替全班收卷」的凭据可被枚举）
-"$SERVER" --package "$WORK/pkg" --keyfile "$WORK/key.txt" --answers-dir "$WORK/ans3" \
+run_expect_fail "弱令牌 --monitor-token abc" "$WORK/weak.log" "monitor-token" \
+  --package "$WORK/pkg" --keyfile "$WORK/key.txt" --answers-dir "$WORK/ans3" \
   --port "$(free_port)" --http-redirect-port 0 --time-check off \
-  --tls off --monitor-token abc >"$WORK/weak.log" 2>&1
-if [ $? -ne 0 ] && grep -q 'monitor-token' "$WORK/weak.log"; then
-  ok "弱令牌 --monitor-token abc → 拒绝启动"
-else
-  bad "弱令牌被接受了（见 $WORK/weak.log）"
-fi
+  --tls off --monitor-token abc
 
 # 8) P1-4 补漏：**没有 --roster** 时，被终止学生原来会整行从表格消失
 #    （students=[] 但 counts.blocked=1）。现在必须仍有一行 state=blocked。

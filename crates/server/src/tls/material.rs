@@ -42,6 +42,9 @@ const META_FILE: &str = "server.json";
 /// 到期前这么多天就重签：留出「考试当天才发现过期」的余量。
 const RENEW_BEFORE_SECS: u64 = 30 * 24 * 3600;
 
+/// 私钥临时文件的进程内序号（见 `generate` 里临时名的注释）。
+static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// 元数据格式版本：将来加字段/改语义时，旧文件必须被当成「不认识」而不是被
 /// `serde` 默认值静默接受（否则行为不可预测）。
 const META_VERSION: u32 = 1;
@@ -208,7 +211,12 @@ pub fn generate(dir: &Path, hosts: &[String], days: i64) -> Result<()> {
     ];
     params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
     // 往前留一天，容忍学生设备/教师机的时钟小偏差。
-    let now = time::OffsetDateTime::now_utc();
+    //
+    // 必须用**校准后**的时钟（`unix_now`）：教师机系统时钟偏差大时（时间门禁 warn 档
+    // 会放行），用 `OffsetDateTime::now_utc()` 签出的 notBefore 会在未来，学生浏览器
+    // 显示「尚未生效/证书无效」——这正是 P3-06 的现场现象（v1.13.6 检视 P2-3）。
+    let now = time::OffsetDateTime::from_unix_timestamp(unix_now() as i64)
+        .unwrap_or_else(|_| time::OffsetDateTime::now_utc());
     params.not_before = now - time::Duration::days(1);
     params.not_after = now + time::Duration::days(days.max(1));
 
@@ -227,7 +235,15 @@ pub fn generate(dir: &Path, hosts: &[String], days: i64) -> Result<()> {
     // 私钥「先收紧后落盘」：先写 .tmp、在临时名上收紧权限、再 rename 成最终名。
     // 这样最终文件从出现的第一刻就是 0600（Unix）/ 受保护 DACL（Windows），
     // 不存在「写入瞬间人人可读」的窗口。
-    let key_tmp = dir.join(format!("{KEY_FILE}.tmp"));
+    //
+    // 临时名带 pid + 秒级时间戳 + 进程内序号：固定 `server.key.tmp` 在「两个服务进程
+    // 共用同一 answers 目录」（老师误开两份）时会互相覆盖/rename（v1.13.6 检视 P2-6）。
+    let key_tmp = dir.join(format!(
+        "{KEY_FILE}.{}.{}.{}.tmp",
+        std::process::id(),
+        unix_now(),
+        TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
     std::fs::write(&key_tmp, key_pem.as_bytes())
         .with_context(|| format!("写入私钥 {}", key_tmp.display()))?;
     if let Err(e) = secure_fs::harden_file(&key_tmp) {
@@ -345,8 +361,16 @@ fn write_meta(path: &Path, hosts: &[String], not_after_unix: u64) -> Result<()> 
 /// 网络时间校准偏移（秒）。启动时由 `main` 根据 `clock` 的校准结果写入。
 ///
 /// 为什么证书也要用校准后的时间：教师机系统时钟偏差大时（时间门禁 `warn` 档会放行），
-/// 用系统时钟生成的证书在**学生设备**上会显示「已过期/尚未生效」；自检再用同一个
-/// 错误时钟判断，还会给出误导性的「证书有效」结论（v1.13.3 检视 P3-06）。
+/// 用系统时钟生成的证书在**学生设备**上会显示「已过期/尚未生效」（v1.13.3 检视 P3-06）。
+///
+/// 覆盖范围（如实说明边界）：
+/// - `generate` 的 notBefore/notAfter、`load_or_generate` 的到期比较、`backup_existing`
+///   的时间戳都用这里的校准时间；
+/// - 外部证书自检（`check.rs`）里「证书有效期是否落在当前时间」这一步由 rustls/webpki
+///   用**系统时钟**判定（无法注入时间源）；只有 NotValidYet 的**文案时间**用校准值。
+///
+/// 所以教师机时钟偏差大时，自检结论仍可能偏，但生成/重签已不会再签出未来生效的证书。
+///
 /// 原子量而不是参数：`generate` / `load_or_generate` / `check_external` 共用同一个
 /// `unix_now()`，逐个改签名会让自检与生成的口径再次分叉。
 static CLOCK_OFFSET_SECS: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
@@ -502,11 +526,13 @@ mod tests {
                 "私钥 DACL 必须只授予当前用户"
             );
         }
-        // 「先收紧后落盘」：临时文件必须已经被 rename 走，不留残件
-        assert!(
-            !dir.join(format!("{KEY_FILE}.tmp")).exists(),
-            "私钥临时文件不应残留"
-        );
+        // 「先收紧后落盘」：不允许残留任何私钥临时文件（见 `generate` 里临时名的注释）
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .expect("读目录")
+            .flatten()
+            .filter(|entry| entry.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "私钥临时文件不应残留：{leftovers:?}");
         // 临时目录由 `TestDir` 的 Drop 回收（失败也会回收）；这里不再显式删除，
         // 免得同一件事有两套写法。
     }
@@ -651,5 +677,89 @@ mod tests {
         );
         // 临时目录由 `TestDir` 的 Drop 回收（失败也会回收）；这里不再显式删除，
         // 免得同一件事有两套写法。
+    }
+
+    /// 从 DER 里取证书的 notBefore/notAfter（只用于断言本模块生成的证书）。
+    ///
+    /// 不引入 X.509 解析库：本仓库已有 `rustls` 但不导出有效期字段，而这里只要两个
+    /// UTCTime（tag 0x17、长度 13、`YYMMDDHHMMSSZ`）。tbsCertificate 里的有效期排在
+    /// 签名值之前，按出现顺序取前两个即是 notBefore/notAfter。
+    fn cert_validity(der: &[u8]) -> Option<(i64, i64)> {
+        let mut times = Vec::new();
+        let mut i = 0usize;
+        while i + 15 <= der.len() {
+            if der[i] == 0x17
+                && der[i + 1] == 13
+                && let Ok(text) = std::str::from_utf8(&der[i + 2..i + 15])
+            {
+                let digits = text.get(..12)?;
+                if text.ends_with('Z') && digits.bytes().all(|b| b.is_ascii_digit()) {
+                    times.push(parse_utc_time(digits)?);
+                    i += 15;
+                    continue;
+                }
+            }
+            i += 1;
+        }
+        (times.len() >= 2).then(|| (times[0], times[1]))
+    }
+
+    /// `YYMMDDHHMMSS`（UTC）→ Unix 秒。
+    fn parse_utc_time(digits: &str) -> Option<i64> {
+        let year: i32 = digits.get(0..2)?.parse::<i32>().ok()?;
+        let year = if year >= 50 { 1900 + year } else { 2000 + year };
+        let month: u8 = digits.get(2..4)?.parse().ok()?;
+        let day: u8 = digits.get(4..6)?.parse().ok()?;
+        let hour: u8 = digits.get(6..8)?.parse().ok()?;
+        let minute: u8 = digits.get(8..10)?.parse().ok()?;
+        let second: u8 = digits.get(10..12)?.parse().ok()?;
+        let month = time::Month::try_from(month).ok()?;
+        time::Date::from_calendar_date(year, month, day)
+            .ok()?
+            .with_hms(hour, minute, second)
+            .ok()?
+            .assume_utc()
+            .unix_timestamp()
+            .into()
+    }
+
+    /// 自签证书的有效期必须用**校准后**的时钟（v1.13.6 检视 P2-3）。
+    ///
+    /// 场景：教师机系统时钟慢 10 天（`--time-check warn` 放行），校准后实际时间多 10 天。
+    /// 旧实现用系统时钟签 notBefore，学生端看证书就会是「尚未生效」。
+    #[test]
+    fn generated_cert_validity_uses_calibrated_clock() {
+        // 偏移是进程级全局量：串行化所有会改它的用例，panic 也要恢复。
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        struct ResetOffset;
+        impl Drop for ResetOffset {
+            fn drop(&mut self) {
+                set_clock_offset(0);
+            }
+        }
+        let configured_offset = 10 * 86_400i64;
+        set_clock_offset(configured_offset);
+        let _reset = ResetOffset;
+
+        let dir = test_dir("clock-offset");
+        generate(&dir, &hosts(), 30).expect("生成证书");
+        let pem = std::fs::read(dir.join(CERT_FILE)).expect("读证书");
+        let der = rustls_pemfile::certs(&mut &pem[..])
+            .next()
+            .expect("解析出证书")
+            .expect("证书合法");
+        let (not_before, not_after) = cert_validity(der.as_ref()).expect("证书里应有有效期");
+        let now = unix_now() as i64;
+        // 允许 ±120 s 的挂钟误差（生成与断言之间会有秒级间隔）。
+        assert!(
+            (not_before - (now - 86_400)).abs() <= 120,
+            "notBefore 应≈校准后时间-1天：notBefore={not_before} now={now} \
+             （若这里按系统时钟，差值会≈{configured_offset}）"
+        );
+        assert!(
+            (not_after - (now + 30 * 86_400)).abs() <= 120,
+            "notAfter 应≈校准后时间+30天：notAfter={not_after} now={now}"
+        );
     }
 }

@@ -84,10 +84,14 @@ function nodeSyntaxCheck(relPath) {
 
 /// 扫描未解决的 git 合并冲突标记。
 ///
-/// 只认行首的 `<<<<<<< ` / `>>>>>>> `（**必须带空格**）：`=======` 与 Markdown 的
-/// setext 标题下划线同形，单独匹配会把正常文档判红。
+/// 只认行首的 `<<<<<<<` / `>>>>>>>`（标记后可跟空格或直接行尾）：`=======` 与 Markdown
+/// 的 setext 标题下划线同形，单独匹配会把正常文档判红。
+/// 正则与 `scripts/check-release-hygiene.sh` / `scripts/make-release-zip.sh` 统一为
+/// `^(<<<<<<<|>>>>>>>)( |$)`：Git 正常写的是 `<<<<<<< HEAD`，但手工编辑可能留下
+/// 行尾恰好是标记本身的情况，两边口径必须一致（v1.13.6 检视 P2；infra 已统一另外两处）。
 /// 扫描范围排除构建产物/依赖/虚拟环境；`docs/**` 与源码全在范围内（v1.13.3 的
 /// `docs/学生端交互规格.md` 带着冲突标记进了发布 ZIP，就是没有这条门禁）。
+const CONFLICT_MARKER_RE = /^(<<<<<<<|>>>>>>>)( |$)/;
 const DEFAULT_SCAN_EXCLUDES = new Set([
   '.git', 'target', 'node_modules', '.venv', '__pycache__', 'dist', 'build',
   '.ruff_cache', '.pytest_cache', '.tmp-review', 'release', 'out', '.accept', '.dl',
@@ -126,7 +130,7 @@ function scanConflictMarkers(root, excludes = DEFAULT_SCAN_EXCLUDES) {
         continue;
       }
       text.split('\n').forEach((line, index) => {
-        if (/^(<<<<<<< |>>>>>>> )/.test(line)) {
+        if (CONFLICT_MARKER_RE.test(line)) {
           hits.push(relative(ROOT, full) + ':' + (index + 1) + ': ' + line.trim());
         }
       });
@@ -173,6 +177,26 @@ check('冲突标记扫描变异自测：注入标记必须被扫到，setext 下
   eq(hits.length, 2, '应扫到 1 组冲突的 2 行，实际：' + JSON.stringify(hits));
 });
 
+check('冲突标记扫描：行尾直接是标记（无空格）也必须命中，与 hygiene 脚本口径一致', () => {
+  mkdirSync(GATE_DIR, { recursive: true });
+  const dir = join(GATE_DIR, 'marker-scan-edge');
+  mkdirSync(dir, { recursive: true });
+  // Git 正常写 `<<<<<<< HEAD`；但手工编辑/截断可能留下行尾恰好是标记本身。
+  // 两边脚本（hygiene / make-release-zip）已按 `( |$)` 统一，这里也要一致。
+  writeFileSync(
+    join(dir, 'bad-edge.md'),
+    '<<<<<<< HEAD\nx\n>>>>>>>\n',
+    'utf8',
+  );
+  writeFileSync(join(dir, 'ok-notmarker.md'), '<<<<<<<< 不是标记\n>>>>>>>> 也不是\n', 'utf8');
+  const hits = scanConflictMarkers(dir, new Set());
+  eq(hits.length, 2, '带空格的 <<<<<<< HEAD 与行尾的 >>>>>>> 都应命中，实际：' + JSON.stringify(hits));
+  ok(
+    hits.every((hit) => hit.includes('bad-edge.md')),
+    '不得扫到不合法的 <<<<<<<<：' + JSON.stringify(hits),
+  );
+});
+
 
 // ---------------------------------------------------------------- 源码剥离（断言只认代码）
 //
@@ -188,15 +212,41 @@ function stripJsComments(text) {
 /// Rust 简单剥法（够用即可，不引入解析器）：
 /// 1. 块注释整段删；
 /// 2. 行注释删到行尾；`(^|[^:])` 保护 `https://` 这类字符串；
-/// 3. `#[cfg(test)]` 覆盖的顶层项整段删——本仓库测试模块都在文件尾部、以行首 `}` 结束。
+/// 3. `#[cfg(test)]` 覆盖的**测试模块/测试函数**整段删——本仓库测试模块都在文件尾部、
+///    以行首 `}` 结束；
+/// 4. 但 `#[cfg(test)]` 也可能标在**生产代码里的可观测点**上（例如
+///    `#[cfg(test)] state_guard_hook::notify("answer");`）：这种只删除属性行、保留语句，
+///    否则「锁外解析」这类接线断言会被自己的剥离逻辑吃掉（v1.13.6 检视 P2-5）。
 function stripRustComments(text) {
   const lines = text.replace(/\/\*[\s\S]*?\*\//g, '').split('\n');
   const out = [];
-  let skipping = false;
-  for (const line of lines) {
-    if (!skipping && line.trim() === '#[cfg(test)]') { skipping = true; continue; }
-    if (skipping) { if (/^\}\s*$/.test(line)) skipping = false; continue; }
+  let i = 0;
+  while (i < lines.length) {
+    const line = lines[i];
+    if (line.trim() === '#[cfg(test)]') {
+      let j = i + 1;
+      while (j < lines.length && lines[j].trim() === '') j += 1;
+      const next = j < lines.length ? lines[j].trim() : '';
+      const isModule = /^(pub(\([^)]*\))?\s+)?mod\s+\w+\s*(;|\{)$/.test(next);
+      const isFn = /^(pub(\([^)]*\))?\s+)?fn\s+\w+/.test(next);
+      if (isModule && next.endsWith(';')) {
+        i = j + 1; // `mod tests;` 只有声明：连同属性一起删掉
+        continue;
+      }
+      if (isModule || isFn) {
+        i = j; // 从 mod/fn 行开始，按行首 `}` 找结尾（嵌套块都缩进）
+        while (i < lines.length) {
+          const current = lines[i];
+          i += 1;
+          if (/^\}\s*$/.test(current)) break;
+        }
+        continue;
+      }
+      i += 1; // 语句上的 cfg(test)：只去掉属性，保留代码
+      continue;
+    }
     out.push(line.replace(/(^|[^:])\/\/.*$/, '$1'));
+    i += 1;
   }
   return out.join('\n');
 }
@@ -418,6 +468,18 @@ function extractFunction(src, name) {
   if (!m) throw new Error('在 app.js 里找不到函数 ' + name);
   // eslint-disable-next-line no-new-func
   return new Function(m[0] + '; return ' + name + ';')();
+}
+
+/// 一次取出多个互相引用的纯函数（放进同一个作用域执行）。
+function extractFunctions(src, names) {
+  const parts = names.map((name) => {
+    const re = new RegExp('function ' + name + '\\([^)]*\\) \\{[\\s\\S]*?\\n\\}');
+    const m = src.match(re);
+    if (!m) throw new Error('在 app.js 里找不到函数 ' + name);
+    return m[0];
+  });
+  // eslint-disable-next-line no-new-func
+  return new Function(parts.join('\n') + '; return {' + names.join(',') + '};')();
 }
 
 check('水印文本：学号 · 场次 · 实时时间（HH:MM:SS）', () => {
@@ -893,6 +955,102 @@ check('学生端交互契约：focus_lost / --reset-submission / verify-answer-s
 const SERVER_MAIN = read('crates/server/src/main.rs');
 const MONITOR_RS = read('crates/server/src/monitor.rs');
 const ANSWER_PARSE_RS = read('crates/server/src/answer_parse.rs');
+const TLS_MATERIAL_RS = read('crates/server/src/tls/material.rs');
+
+// 断言对象一律是**剥注释后**的源码（与上面 GUI_CODE 同一约定）：注释里写「旧实现是…」
+// 不能让门禁变绿，也不能因为注释提到某个已删函数而假红；`#[cfg(test)]` 段同样剥掉。
+const SERVER_MAIN_CODE = stripRustComments(SERVER_MAIN);
+const MONITOR_CODE = stripRustComments(MONITOR_RS);
+const ANSWER_PARSE_CODE = stripRustComments(ANSWER_PARSE_RS);
+const TLS_MATERIAL_CODE = stripRustComments(TLS_MATERIAL_RS);
+
+/// 取 Rust 顶层函数体（本仓库 rustfmt 下函数结尾的 `}` 在行首、嵌套块都缩进）。
+function rustFnBody(code, signature) {
+  const start = code.indexOf(signature);
+  if (start < 0) return null;
+  const end = code.indexOf('\n}', start);
+  if (end < 0) return null;
+  return code.slice(start, end + 2);
+}
+
+/// 服务端关键接线检查（返回缺失项列表）。
+///
+/// 把「标识符在源码里出现过」升级为「调用真的发生在对应函数体内」：旧断言只 grep
+/// `ConnSlot` 字面量，把 `handle()` 里的 `ConnSlot::acquire` 删掉、或把
+/// `/api/answer` 的解析移回全局锁内，整套断言仍会全绿（v1.13.6 检视 P2-5）。
+function serverWiringProblems(src) {
+  const code = stripRustComments(src);
+  const misses = [];
+  const want = (label, body, needle) => {
+    if (body === null) misses.push(label + '：找不到函数体');
+    else if (!body.includes(needle)) misses.push(label + '：函数体缺少 ' + JSON.stringify(needle));
+  };
+
+  const handle = rustFnBody(code, 'fn handle_with_deadline(');
+  want('handle', handle, 'ConnSlot::acquire(&app, peer)');
+  want('handle', handle, 'rejected_conns.fetch_add');
+  want('handle', handle, '连接数过多');
+  want('handle', handle, 'HandshakeIo::new(');
+  want('handle', handle, 'complete_handshake(');
+  want('handle', handle, 'tls_handshake_timeouts');
+
+  const paperBody = rustFnBody(code, 'fn paper(');
+  want('paper', paperBody, 'state_guard_hook::notify("paper")');
+  want('paper', paperBody, 'Arc::clone(&st.answers)');
+  want('paper', paperBody, 'rate_record(');
+  if (paperBody !== null && paperBody.includes('json!(st.answers)')) {
+    misses.push('paper：整卡作答不得在锁内 json! 深拷贝');
+  }
+
+  const save = rustFnBody(code, 'fn save_answer(');
+  want('save_answer', save, 'state_guard_hook::notify("answer")');
+  want('save_answer', save, 'answer_parse::normalize(');
+  want('save_answer', save, 'rate_peek(');
+  want('save_answer', save, 'rate_record(');
+  want('save_answer', save, '"Retry-After"');
+  if (save !== null) {
+    const notifyAt = save.indexOf('state_guard_hook::notify("answer")');
+    const parseAt = save.indexOf('answer_parse::normalize(');
+    if (!(notifyAt >= 0 && parseAt > notifyAt)) {
+      misses.push('save_answer：normalize 必须排在「已放锁」观察点之后');
+    }
+  }
+
+  const write = rustFnBody(code, 'fn write_response(');
+  want('write_response', write, '!resp.suppress_body');
+  const route = rustFnBody(code, 'fn route(');
+  want('route', route, 'suppress_body()');
+  want('route', route, 'method == "HEAD"');
+
+  const webEvent = rustFnBody(code, 'fn web_event(');
+  want('web_event', webEvent, 'student.sealed');
+  // 监考模块的接线：`block` / `save_blocked` 在 monitor.rs（不在 main.rs）。
+  const monitorCode = stripRustComments(MONITOR_RS);
+  const block = rustFnBody(monitorCode, 'fn block(');
+  want('block', block, 'MAX_BLOCK_REASON_CHARS');
+  const saveBlocked = rustFnBody(monitorCode, 'fn save_blocked(');
+  want('save_blocked', saveBlocked, 'blocked_write');
+  want('save_blocked', saveBlocked, 'unique_tmp_path');
+  if (saveBlocked !== null && saveBlocked.includes('with_extension("json.tmp")')) {
+    misses.push('save_blocked：不得再用固定 .tmp 名');
+  }
+  if (!code.includes('student.sealed = restored.sealed')) {
+    misses.push('login：重登必须恢复 sealed');
+  }
+
+  // TLS 证书有效期：必须用校准时钟（旧实现直接用 OffsetDateTime::now_utc()）。
+  const generate = rustFnBody(stripRustComments(TLS_MATERIAL_RS), 'fn generate(');
+  want('tls::generate', generate, 'from_unix_timestamp(unix_now()');
+  if (generate !== null) {
+    const nowLine = generate
+      .split('\n')
+      .find((line) => line.trim().startsWith('let now ='));
+    if (!nowLine || !nowLine.includes('from_unix_timestamp(unix_now()')) {
+      misses.push('tls::generate：有效期基准时间没有使用校准时钟（unix_now）');
+    }
+  }
+  return misses;
+}
 
 check('监考 P1-4：blocked_reason 对象/字符串两态都不显示 [object Object]', () => {
   const objectShape = monitor.badgeTitle({
@@ -951,7 +1109,22 @@ check('监考 P3-10/P3-14：<dialog> 降级 + 终止原因输入', () => {
   has(MON_CODE, 'window.prompt', '批量收卷降级时仍要求确认词');
   has(MON_CODE, 'buildBlockExtra', '终止原因输入');
   has(MON_CODE, 'blockReason', '原因输入框 id');
-  has(MON_CODE, 'const reason = (reasonInput && reasonInput.value.trim()) || \'监考终止\';', '原因要传给 API');
+  has(MON_CODE, 'DEFAULT_BLOCK_REASON', '原因默认值要集中定义（降级路径也用它）');
+  has(MON_CODE, 'const reason = (reasonInput && reasonInput.value.trim()) || DEFAULT_BLOCK_REASON;', '原因要传给 API');
+});
+
+check('监考 P3：<dialog> 降级区分确认词与普通输入 + 写后刷新不被闸跳过', () => {
+  // 纯函数执行仓库实现：旧实现把「有 buildExtra」当成需要确认词，旧浏览器上点「终止」
+  // 会弹「请输入『收卷』二字确认」（v1.13.6 检视 P3）。
+  eq(monitor.confirmFallbackKind({ requireWord: true, buildExtra: () => {} }), 'prompt', '批量收卷');
+  eq(monitor.confirmFallbackKind({ buildExtra: () => {} }), 'confirm', '终止原因输入不能当确认词');
+  eq(monitor.confirmFallbackKind({}), 'confirm', '无附加输入的普通确认');
+  has(MON_CODE, 'requireWord: true', '批量收卷必须显式声明需要确认词');
+  has(MON_CODE, "confirmFallbackKind(opts) === 'prompt'", '降级路径必须按 requireWord 决定是否 prompt');
+  has(MON_CODE, '当前浏览器不支持自定义输入框', '降级时说明原因退回默认值');
+  has(MON_CODE, 'refreshQueued', '在途刷新期间的新刷新必须排队（不能静默丢弃）');
+  has(MON_CODE, 'setTimeout(() => refresh(false), 0)', '在途请求结束后必须补一次刷新');
+  has(MON_CODE, 'inconsistencyShown', '「计数与表格不一致」告警必须能清除');
 });
 
 check('监考 P3-6/P3-11：sr-only 摘要去噪 + 明文告警按写权限分文案', () => {
@@ -980,6 +1153,80 @@ check('学生 P1-3：填空/改错结构化输入 + 常驻说明 + 提交前格�
   eq(extractFunction(APP_JS, 'decodeFixRows')('2：return x*x;')[0].line, '2');
 });
 
+check('学生 P1-5：改错半填行不提交 + 可见「未完成」提示 + 可访问名称', () => {
+  const { fixRowState, encodeFixRows, fixRowsIncomplete } = extractFunctions(APP_JS, [
+    'fixRowState',
+    'encodeFixRows',
+    'fixRowsIncomplete',
+  ]);
+  eq(fixRowState({ line: '', answer: '' }), 'empty', '两个框都空 = 未作答行');
+  eq(fixRowState({ line: '2', answer: '' }), 'incomplete', '只填行号 = 未完成');
+  eq(fixRowState({ line: '', answer: 'x' }), 'incomplete', '只填改为 = 未完成');
+  eq(fixRowState({ line: '2', answer: 'x' }), 'complete');
+  eq(fixRowState({ line: '', answer: 'x' }, true), 'complete', '单行代码允许省略行号');
+  // 场景：学生先填行号、停顿超过 600 ms 触发自动保存。旧实现会编码成 "2 " → 服务端 400。
+  eq(encodeFixRows([{ line: '2', answer: '' }]), '', '半填行不得进入 payload');
+  eq(encodeFixRows([{ line: '2', answer: '' }, { line: '', answer: '' }]), '', '多行时同样过滤');
+  eq(encodeFixRows([{ line: '2', answer: 'return x*x;' }]), '2 return x*x;', '完整行照常编码');
+  eq(fixRowsIncomplete([{ line: '2', answer: '' }]), true);
+  eq(fixRowsIncomplete([{ line: '2', answer: 'x' }]), false);
+  // 接线：UI 必须真的用这套判定，并给可见提示。
+  has(APP_CODE, 'if (hasIncomplete)', '半填状态必须阻止本题提交');
+  has(APP_CODE, 'incompleteByQid[item.id] = true', '半填题必须被记住（交卷前提示）');
+  has(APP_CODE, 'row-state', '半填行有可见提示位');
+  has(APP_CODE, '未完成：请填', '提示文案要指出缺什么');
+  has(APP_CODE, 'incompleteByQid[qid]', '保存时必须跳过半填题');
+  has(APP_CODE, "setAttribute('inputmode', 'numeric')", '行号输入应给数字键盘');
+  has(APP_CODE, "input.setAttribute('aria-label', ariaLabel)", '结构化输入要有可访问名称');
+  has(APP_CODE, '第 ${k + 1} 空', '填空输入的可访问名称要带序号');
+  has(APP_CODE, '第 ${k + 1} 处改为', '改错「改为」输入的可访问名称');
+});
+
+check('学生 P2-4：429/408/503 视为可重试并尊重 Retry-After', () => {
+  has(APP_CODE, 'e.status === 429 || e.status === 408 || e.status === 503', '三种状态都必须走可重试分支');
+  has(APP_CODE, 'retrySaveSoon(waitMs)', '429 的退避要使用服务端给的等待时间');
+  has(APP_CODE, 'e.retryAfter = Number(retryAfter)', 'api() 要暴露 Retry-After');
+  has(APP_CODE, '服务器限速', '429 文案要说明是限速');
+  // 这三条状态码不能落进「确定性 4xx」分支（旧实现的 bug）。
+  const code = APP_CODE;
+  const retryAt = code.indexOf('e.status === 429 || e.status === 408 || e.status === 503');
+  const deterministicAt = code.indexOf('e.status >= 400 && e.status < 500');
+  ok(retryAt > 0 && deterministicAt > 0 && retryAt < deterministicAt, '可重试分支必须排在确定性 4xx 之前');
+});
+
+check('学生 P3：formatProblems 对旧包也做校验（含半填提示、不误报旧填空）', () => {
+  const formatProblems = extractFunction(APP_JS, 'formatProblems');
+  eq(formatProblems(null, {}, {}).length, 0, '空卷不报问题');
+  // 旧题库改错（无 blank_count）：每行必须带行号；缺行号必须报问题（旧实现直接跳过）。
+  const legacyFix = {
+    sections: [{ items: [{ id: 'q1', qtype: 'fix', body: { code: ['a', 'b', 'c'] } }] }],
+  };
+  ok(
+    formatProblems(legacyFix, { q1: 'return x*x;' }, {}).length > 0,
+    '旧包改错缺行号必须报问题（旧实现是死代码）',
+  );
+  eq(
+    formatProblems(legacyFix, { q1: '2 return x*x;' }, {}).length,
+    0,
+    '旧包合法输入不应误报',
+  );
+  // 结构化输入：半填行不进 answers，但必须在交卷前提示。
+  const structuredFix = {
+    sections: [{ items: [{ id: 'q2', qtype: 'fix', body: { code: ['a', 'b'], blank_count: 1 } }] }],
+  };
+  ok(
+    formatProblems(structuredFix, {}, { q2: true }).some((p) => p.includes('未填完')),
+    '半填行必须在交卷前提示',
+  );
+  // 旧题库填空没有预期空数：不应凭「行多」误报。
+  const legacyFill = { sections: [{ items: [{ id: 'q3', qtype: 'fill', body: {} }] }] };
+  eq(
+    formatProblems(legacyFill, { q3: 'a\nb\nc' }, {}).length,
+    0,
+    '旧包填空没有空数口径，不应误报',
+  );
+});
+
 check('学生 P3-8：visibilitychange 只注册一次，resubmitAt 死变量已删除', () => {
   has(APP_CODE, 'pollListenersBound', '监听器只绑一次的标记');
   hasNot(APP_CODE, 'resubmitAt', '死变量 resubmitAt 不得残留');
@@ -1001,47 +1248,65 @@ check('学生 P3-5：小字/徽章对比度提升（不再用 #777）', () => {
 });
 
 check('server P1-2：监考收卷登记 pending_seal 并共用回填，坏卡仍可重导出', () => {
-  has(MONITOR_RS, '.pending_seal', 'claim_for_collect 必须登记 pending_seal');
+  has(MONITOR_CODE, '.pending_seal', 'claim_for_collect 必须登记 pending_seal');
   has(
-    MONITOR_RS,
+    MONITOR_CODE,
     '.insert((snapshot.student_id, snapshot.session_id))',
     'pending_seal 的 key 必须是 (学号, 场次)',
   );
-  has(MONITOR_RS, 'backfill_sealed_student', '收卷第三段必须共用回填（按学号+场次找回重登会话）');
+  has(MONITOR_CODE, 'backfill_sealed_student', '收卷第三段必须共用回填（按学号+场次找回重登会话）');
   has(
-    MONITOR_RS,
+    MONITOR_CODE,
     '.remove(&(snapshot.student_id, snapshot.session_id));',
     '收卷第三段必须清掉 pending_seal',
   );
-  has(MONITOR_RS, 'reset_stale_export', '坏卡重导出路径必须保留');
-  has(MONITOR_RS, 'valid_sheet_name', 'exported 文件名必须过白名单');
-  has(MONITOR_RS, 'catch_unwind', '封存 panic 必须收敛（P3-07）');
+  has(MONITOR_CODE, 'reset_stale_export', '坏卡重导出路径必须保留');
+  has(MONITOR_CODE, 'valid_sheet_name', 'exported 文件名必须过白名单');
+  has(MONITOR_CODE, 'catch_unwind', '封存 panic 必须收敛（P3-07）');
 });
 
 check('server P1-4：snapshot ids 并入 blocked，无会话 blocked 行输出 state=blocked', () => {
-  has(MONITOR_RS, 'for id in state.blocked.keys()', 'ids 必须并入封禁表');
-  has(MONITOR_RS, '"state": "blocked"', '无会话 blocked 行必须输出 blocked 状态');
-  has(MONITOR_RS, '"blocked_reason": blocked_reason', '行必须带终止原因对象');
+  has(MONITOR_CODE, 'for id in state.blocked.keys()', 'ids 必须并入封禁表');
+  has(MONITOR_CODE, '"state": "blocked"', '无会话 blocked 行必须输出 blocked 状态');
+  has(MONITOR_CODE, '"blocked_reason": blocked_reason', '行必须带终止原因对象');
   // counts.blocked 按行统计（不再是 state.blocked.len()）
-  hasNot(MONITOR_RS, 'let blocked = state.blocked.len();', 'blocked 计数必须按行统计');
+  hasNot(MONITOR_CODE, 'let blocked = state.blocked.len();', 'blocked 计数必须按行统计');
 });
 
 check('server P1-3：fill/fix 走统一解析入口，格式错误明确 400', () => {
-  has(SERVER_MAIN, 'answer_parse::normalize', '保存接口必须调用解析/校验入口');
-  hasNot(SERVER_MAIN, 'fn normalize_answer', '旧的无校验解析必须删除');
-  has(ANSWER_PARSE_RS, '本次未保存', '格式错误文案必须说明「未保存」');
-  has(ANSWER_PARSE_RS, 'normalize_wide', '必须容忍全角冒号/全角数字');
-  has(ANSWER_PARSE_RS, 'normalize_line_no', '行号必须规范化/校验');
+  has(SERVER_MAIN_CODE, 'answer_parse::normalize', '保存接口必须调用解析/校验入口');
+  hasNot(SERVER_MAIN_CODE, 'fn normalize_answer', '旧的无校验解析必须删除');
+  has(ANSWER_PARSE_CODE, '本次未保存', '格式错误文案必须说明「未保存」');
+  has(ANSWER_PARSE_CODE, 'normalize_wide', '必须容忍全角冒号/全角数字');
+  has(ANSWER_PARSE_CODE, 'normalize_line_no', '行号必须规范化/校验');
 });
 
 check('server V-P2-1/V-P2-2：慢连接总时限、连接上限/每 IP、保存限速', () => {
-  has(SERVER_MAIN, 'HEADER_DEADLINE', '请求头绝对截止时间');
-  has(SERVER_MAIN, 'REQUEST_DEADLINE', '单请求总时限');
-  has(SERVER_MAIN, 'MAX_CONNS_PER_IP', '每 IP 连接上限');
-  has(SERVER_MAIN, 'ConnSlot', '连接计数必须 RAII 归还');
-  has(SERVER_MAIN, 'SAVE_RATE_MAX', '按学生保存限速');
-  has(SERVER_MAIN, 'MAX_ANSWER_BYTES', '单题答案上限');
-  has(SERVER_MAIN, 'MAX_TOTAL_ANSWER_BYTES', '整卡答案上限');
+  has(SERVER_MAIN_CODE, 'HEADER_DEADLINE', '请求头绝对截止时间');
+  has(SERVER_MAIN_CODE, 'REQUEST_DEADLINE', '单请求总时限');
+  has(SERVER_MAIN_CODE, 'MAX_CONNS_PER_IP', '每 IP 连接上限');
+  has(SERVER_MAIN_CODE, 'ConnSlot', '连接计数必须 RAII 归还');
+  has(SERVER_MAIN_CODE, 'SAVE_RATE_MAX', '按学生保存限速');
+  has(SERVER_MAIN_CODE, 'MAX_ANSWER_BYTES', '单题答案上限');
+  has(SERVER_MAIN_CODE, 'MAX_TOTAL_ANSWER_BYTES', '整卡答案上限');
+});
+
+check('server 接线：ConnSlot/503、TLS 握手绝对截止、锁外解析/序列化、Retry-After', () => {
+  const misses = serverWiringProblems(SERVER_MAIN);
+  eq(misses.length, 0, '服务端接线缺失：\n  ' + misses.join('\n  '));
+  has(SERVER_MAIN_CODE, 'TLS_HANDSHAKE_DEADLINE', 'TLS 握手绝对截止常量');
+  has(SERVER_MAIN_CODE, 'PAPER_RATE_MAX', '取卷按学生限速');
+});
+
+check('server P3 收口：行数上限 / 原因限长 / 原子写临时名 / HEAD 无 body / sealed', () => {
+  has(ANSWER_PARSE_CODE, 'MAX_ANSWER_LINES', '解析前行数上限');
+  has(ANSWER_PARSE_CODE, 'check_line_budget', '行数预算在构造前执行');
+  has(MONITOR_CODE, 'MAX_BLOCK_REASON_CHARS', '终止原因服务端限长');
+  has(MONITOR_CODE, 'char::is_control', '终止原因拒绝控制字符');
+  has(SERVER_MAIN_CODE, 'unique_tmp_path', '状态/封禁文件原子写临时名去固定化');
+  has(TLS_MATERIAL_CODE, 'TMP_SEQ', 'TLS 私钥临时名去固定化');
+  has(ANSWER_PARSE_CODE, 'encode_fixes', '改错编码口径（膨胀检查依赖 encode_fixes）');
+  has(SERVER_MAIN_CODE, '编码后', '单题上限按编码后字节判定');
 });
 
 // ---------------------------------------------------------------- 变异自测（断言本身可信吗）
@@ -1107,6 +1372,38 @@ check('变异自测：删掉 branding.json 的交卡关键片段后断言必须�
   }
 });
 
+check('变异自测：删掉服务端真实接线后断言必须变红', () => {
+  eq(serverWiringProblems(SERVER_MAIN).length, 0, '原始源码本身就不合格：先修源码，再谈变异');
+  const noSlot = SERVER_MAIN.replace(
+    'ConnSlot::acquire(&app, peer)',
+    'Some(_slot) = Some(()) /* 变异：删掉真实接线 */',
+  );
+  ok(noSlot !== SERVER_MAIN, '变异失败：找不到 ConnSlot::acquire 调用');
+  ok(serverWiringProblems(noSlot).length > 0, '删掉连接槽位占用后断言仍绿（门禁没有看函数体）');
+
+  const noPaperHook = SERVER_MAIN.replace('state_guard_hook::notify("paper")', '');
+  ok(noPaperHook !== SERVER_MAIN, '变异失败：找不到取卷锁外观察点');
+  ok(serverWiringProblems(noPaperHook).length > 0, '删掉取卷锁外观察点后断言仍绿');
+
+  const noSealRestore = SERVER_MAIN.replace('student.sealed = restored.sealed', '');
+  ok(noSealRestore !== SERVER_MAIN, '变异失败：找不到重登 sealed 恢复');
+  ok(serverWiringProblems(noSealRestore).length > 0, '删掉 sealed 恢复后断言仍绿');
+});
+
+check('变异自测：只往注释里塞服务端标识符不影响断言（剥注释生效）', () => {
+  // 往注释里塞满「已经接好」的假证据：连接槽位、锁外观察点、Retry-After、行数上限。
+  const commented =
+    SERVER_MAIN +
+    '\n// ConnSlot::acquire(&app, peer) state_guard_hook::notify("paper") ' +
+    'answer_parse::normalize student.sealed = restored.sealed Retry-After\n';
+  eq(serverWiringProblems(commented).length, 0, '注释里的标识符不应被当真');
+  hasNot(
+    stripRustComments(commented),
+    'ConnSlot::acquire(&app, peer) state_guard_hook::notify("paper")',
+    '剥注释后不应留下注释内容',
+  );
+});
+
 // ---------------------------------------------------------------- 发布预检接线（v1.13.1）
 //
 // 前端自测必须进发布预检，否则改文案/删接线的缺陷在本地 `preflight` 仍全绿。
@@ -1120,6 +1417,14 @@ check('发布预检已接入前端自测（第 13 节，且调用未被注释）
 
 // ---------------------------------------------------------------- 汇总
 
+/// 用例数基线：新增用例时上调；低于基线说明用例被删/整批跳过（AGENTS §3 禁止）。
+const MIN_CHECKS = 77;
+if (passed + failures.length < MIN_CHECKS) {
+  failures.push([
+    '用例数基线',
+    `只运行了 ${passed + failures.length} 条用例，低于基线 ${MIN_CHECKS}（是否有用例被删/跳过？）`,
+  ]);
+}
 const total = passed + failures.length;
 console.log('');
 console.log('前端自测：' + passed + '/' + total + ' 通过' + (failures.length ? '，' + failures.length + ' 失败' : ''));

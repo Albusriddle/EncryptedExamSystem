@@ -23,6 +23,8 @@
   const POLL_MS = 15000;
   const FETCH_TIMEOUT_MS = 5000;
   const CONFIRM_WORD = '收卷';
+  /// 终止原因的默认值：降级路径（旧浏览器无自定义输入框）也必须与服务端口径一致。
+  const DEFAULT_BLOCK_REASON = '监考终止';
 
   const $ = (id) => document.getElementById(id);
 
@@ -31,12 +33,16 @@
   let busy = false;
   let stopped = false;
   let refreshing = false;
+  /// 在途刷新期间又来了 refresh 请求（写操作后的强制刷新/手动刷新）：结束后补一次。
+  let refreshQueued = false;
   let pollTimer = null;
   let clockTimer = null;
   let clockOffsetMs = 0;
   let toastTimer = null;
   // 上一次写进断线横幅的文本：`role="alert"` 每次赋值都会被读屏播报，同样的话不能每 15 s 说一遍。
   let netShown = '';
+  /// 「计数与表格不一致」告警是否正在显示：一致恢复后要清掉（见 render）。
+  let inconsistencyShown = false;
 
   // 行对象缓存：学号 → { tr, badge, answered, seen, login, opsCell, opsKey }
   const rowsById = new Map();
@@ -322,16 +328,31 @@
   // 老浏览器（Firefox <98 / Safari <15.4 / 内嵌旧 WebView）没有 `showModal`：
   // 旧实现会让 Promise 内部抛 TypeError、点击后无任何反应（v1.13.3 检视 P3-10）。
   // 有特性检测时降级到原生 confirm/prompt，至少操作可完成。
+  //
+  // 降级路径必须区分两类附加输入（v1.13.6 检视 P3）：
+  // - `requireWord`：批量收卷的确认词，prompt 必须输入「收卷」才继续；
+  // - `buildExtra`：普通文本输入（终止原因）。旧实现把「有 buildExtra」当成「要确认词」，
+  //   旧浏览器上点「终止」会弹出「请输入『收卷』二字确认」——语义完全错位，且原因被丢弃。
+  /// 降级确认的形态（纯函数，可单测）：
+  /// `requireWord`（批量收卷）→ prompt 输入确认词；只有普通附加输入（终止原因）→ confirm。
+  function confirmFallbackKind(opts) {
+    return opts && opts.requireWord ? 'prompt' : 'confirm';
+  }
+
   function confirmAction(opts) {
     const dlg = $('confirmDlg');
     if (typeof dlg.showModal !== 'function') {
-      if (opts.buildExtra) {
-        // 批量收卷依赖确认词：prompt 里再问一次，输入「收卷」才继续。
+      if (confirmFallbackKind(opts) === 'prompt') {
         return Promise.resolve(
           window.prompt(opts.title + '\n' + opts.body + '\n\n请输入「' + CONFIRM_WORD + '」二字确认') === CONFIRM_WORD,
         );
       }
-      return Promise.resolve(window.confirm(opts.title + '\n' + opts.body));
+      let body = opts.body;
+      if (opts.buildExtra) {
+        // 旧浏览器没法渲染自定义输入框：原因退回默认值，并在确认文案里说明。
+        body += '\n（当前浏览器不支持自定义输入框，终止原因将记为「' + DEFAULT_BLOCK_REASON + '」）';
+      }
+      return Promise.resolve(window.confirm(opts.title + '\n' + body));
     }
     // 已经开着就别再 `showModal()`：规范规定对 open 的 dialog 再调会抛 InvalidStateError，
     // 表现是「快速点两行的按钮，第二次没反应」。
@@ -401,7 +422,7 @@
     input.type = 'text';
     input.id = 'blockReason';
     input.maxlength = 40;
-    input.value = '监考终止';
+    input.value = DEFAULT_BLOCK_REASON;
     input.autocomplete = 'off';
     input.setAttribute('aria-label', '终止原因');
     extra.appendChild(hint);
@@ -681,6 +702,7 @@
     //（v1.13.3 检视补漏-4）。出现不一致时别让老师对着矛盾数据猜。
     const blockedRows = (stats.students || []).filter((st) => isBlockedRow(st)).length;
     if (Number(counts.blocked || 0) !== blockedRows) {
+      inconsistencyShown = true;
       setActionMsg(
         '⚠ 状态计数与表格不一致（计数 ' +
           Number(counts.blocked || 0) +
@@ -688,6 +710,11 @@
           blockedRows +
           '）：请点「立即刷新」；若仍不一致请重启服务端',
       );
+    } else if (inconsistencyShown) {
+      // 一致性恢复后必须清掉告警：否则问题早已消失，红字还挂在页面上误导判断
+      //（v1.13.6 检视 P3）。只清自己写的那条，不动批量收卷结果等其它提示。
+      inconsistencyShown = false;
+      setActionMsg('');
     }
     updateClock();
   }
@@ -722,6 +749,10 @@
     }
     // 并发闸：慢响应 + 切回前台都会触发 refresh，没有闸会堆出多个并发请求。
     if (refreshing) {
+      // **不能静默丢弃**：写操作（终止/收卷/解除）后的那次 refresh 若撞上在途轮询，
+      // 表格会停在 15 s 前的旧状态，老师可能重复点击（v1.13.6 检视 P3）。
+      // 记一笔，等在途请求结束后立刻补一次（在途响应是写之前取的，不能算数）。
+      refreshQueued = true;
       if (manual) toast('正在刷新，请稍候', '');
       return;
     }
@@ -748,6 +779,11 @@
       setNet('已断开：' + netErrText(err) + '，正在重试（显示的是最后一次数据）');
     } finally {
       refreshing = false;
+      if (refreshQueued && !stopped) {
+        refreshQueued = false;
+        // 让出当前微任务再刷新：避免在 finally 里同步重入 refresh 造成递归。
+        setTimeout(() => refresh(false), 0);
+      }
     }
   }
 
@@ -822,7 +858,7 @@
     });
     if (!ok) return;
     const reasonInput = $('blockReason');
-    const reason = (reasonInput && reasonInput.value.trim()) || '监考终止';
+    const reason = (reasonInput && reasonInput.value.trim()) || DEFAULT_BLOCK_REASON;
     setBusy(true);
     const data = await doWrite('/api/monitor/block', { student_id: st.id, reason });
     setBusy(false);
@@ -892,6 +928,9 @@
         '\n（刚登录、还没出现在上表里的学生也可能包含在内；只封存已保存的作答）',
       okText: '批量收卷',
       danger: true,
+      // 显式声明「要确认词」：降级路径据此走 prompt，而不是靠「有没有 buildExtra」
+      // 猜（会把终止原因输入误当成确认词，v1.13.6 检视 P3）。
+      requireWord: true,
       buildExtra: buildBatchExtra,
     });
     if (!ok) return;
@@ -978,6 +1017,7 @@
       writesAllowed,
       opsAvailability,
       collectAllState,
+      confirmFallbackKind,
     };
   }
 

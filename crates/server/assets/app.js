@@ -6,6 +6,9 @@ let paper = null;
 let answers = Object.create(null);
 let submitted = false;
 let dirty = new Set();
+/// 有「半填改错行」的题目：这些题暂不提交（服务端会 400），交卷前提示学生补全。
+/// key 是 qid；值只有 true（删除即表示已填完/重新渲染）。
+let incompleteByQid = Object.create(null);
 let editable = true;
 let serverOffset = 0;    // 服务端时间 - 本机时间（秒）
 let endUnix = 0;
@@ -56,7 +59,17 @@ async function api(path, opts = {}) {
   if (!init.signal) { const sig = timeoutSignal(API_TIMEOUT_MS); if (sig) init.signal = sig; }
   const res = await fetch(path, init);
   const data = await res.json().catch(() => ({}));
-  if (!res.ok) { const e = new Error(data.error || ('HTTP ' + res.status)); e.status = res.status; throw e; }
+  if (!res.ok) {
+    const e = new Error(data.error || ('HTTP ' + res.status));
+    e.status = res.status;
+    // 429（保存限速）/503（封存中）会带 Retry-After（秒）：可重试路径据此决定退避时长，
+    // 不要盲猜一个比服务端要求更短的间隔（v1.13.6 检视 P2-4）。
+    const retryAfter = res.headers.get('Retry-After');
+    if (retryAfter && Number.isFinite(Number(retryAfter)) && Number(retryAfter) > 0) {
+      e.retryAfter = Number(retryAfter);
+    }
+    throw e;
+  }
   return data;
 }
 
@@ -149,6 +162,8 @@ function apply(data) {
   }
   paper = data.paper;
   answers = Object.assign(Object.create(null), data.answer_text || data.answers || {});
+  // 重新渲染后「半填行」状态由 DOM 重新推导：清掉上一轮的标记，避免交卷时误报。
+  incompleteByQid = Object.create(null);
   choices = new Map();
   $('done').classList.add('hidden');
   $('exam').classList.remove('hidden');
@@ -398,78 +413,145 @@ function decodeFixRows(text) {
       return m ? { line: m[1], answer: m[2] } : { line: '', answer: line.trim() };
     });
 }
-function encodeFixRows(rows) {
+/// 改错行的填写状态（纯函数；编码与「未完成」提示共用同一判定）。
+///
+/// - `empty`：两个框都空（未作答的行，不参与编码）
+/// - `complete`：行号与改正代码都有；单行代码允许省略行号（与服务端唯一例外一致）
+/// - `incomplete`：只填了一半——**绝不提交**：服务端对半填行严格 400，逐键自动保存
+///   会因此稳定闪「保存失败」红条（v1.13.6 检视 P1-5）。
+function fixRowState(row, allowUnnumbered) {
+  const line = String(row == null || row.line == null ? '' : row.line).trim();
+  const answer = String(row == null || row.answer == null ? '' : row.answer);
+  if (!line && !answer.trim()) return 'empty';
+  if (line && answer.trim()) return 'complete';
+  if (!line && answer.trim() && allowUnnumbered) return 'complete';
+  return 'incomplete';
+}
+/// 只编码**已填完**的改错行；半填行留给界面显示「未完成」，由填完后自动保存。
+function encodeFixRows(rows, opts) {
+  const allowUnnumbered = !!(opts && opts.allowUnnumbered);
   return rows
-    .map((row) => String(row.answer == null ? '' : row.answer))
-    .map((answer, index) => {
-      const line = String(rows[index].line == null ? '' : rows[index].line).trim();
-      // 行号为空时只存答案：服务端会明确拒绝并给出格式说明（不是静默 0 分）。
+    .filter((row) => fixRowState(row, allowUnnumbered) === 'complete')
+    .map((row) => {
+      const line = String(row.line == null ? '' : row.line).trim();
+      const answer = String(row.answer == null ? '' : row.answer);
+      // 行号为空时只存答案：仅单行代码允许（服务端会明确拒绝其它情况，不会静默 0 分）。
       return line ? `${line} ${answer}` : answer;
     })
     .join('\n');
+}
+/// 是否存在半填的改错行（有的话这一题先不保存，等填完再发）。
+function fixRowsIncomplete(rows, opts) {
+  const allowUnnumbered = !!(opts && opts.allowUnnumbered);
+  return rows.some((row) => fixRowState(row, allowUnnumbered) === 'incomplete');
 }
 
 function renderText(item) {
   const body = item.body || {};
   const count = Number(body.blank_count || 0);
+  const codeLen = Array.isArray(body.code) ? body.code.length : 0;
   const box = document.createElement('div');
   box.className = 'answer-box';
   const hint = document.createElement('div');
   hint.className = 'fmt-hint muted';
-  const inputs = [];
-  const sync = () => {
-    if (!editable) return;
-    if (item.qtype === 'fill') {
-      setAnswer(item.id, encodeFillParts(inputs.map((input) => input.value)));
-    } else {
-      setAnswer(item.id, encodeFixRows(inputs.map((pair) => ({ line: pair[0].value, answer: pair[1].value }))));
-    }
-  };
-  const addInput = (row, extraClass, placeholder) => {
+  // 事件监听在输入框都建好、`sync` 定义之后再统一绑定（`sync` 要引用全部输入框）。
+  const inputEls = [];
+  const addInput = (row, extraClass, placeholder, ariaLabel) => {
     const input = document.createElement('input');
     input.type = 'text';
     input.className = 'answer-input' + (extraClass ? ' ' + extraClass : '');
     input.placeholder = placeholder || '';
+    // 可访问名称不能只靠 placeholder（输入后消失、读屏也不稳定）：
+    // 每个框明确说明「第几个空 / 第几处行号 / 第几处改为」（v1.13.6 检视 P3）。
+    if (ariaLabel) input.setAttribute('aria-label', ariaLabel);
     input.autocomplete = 'off';
     input.spellcheck = false;
     input.disabled = !editable;
-    input.addEventListener('input', sync);
+    inputEls.push(input);
     row.appendChild(input);
     return input;
+  };
+  const bindInputs = (sync) => {
+    inputEls.forEach((input) => input.addEventListener('input', sync));
+    if (hint.textContent) box.appendChild(hint);
+    return box;
   };
   if (item.qtype === 'fill' && count > 0) {
     hint.textContent = '每空一格，按 ①②③ 顺序填写（自动保存）';
     const parts = decodeFillParts(answers[item.id] || '');
+    const inputs = [];
     for (let k = 0; k < count; k += 1) {
       const row = document.createElement('div');
       row.className = 'structured-row';
+      row.setAttribute('role', 'group');
+      row.setAttribute('aria-label', `第 ${k + 1} 空`);
       const label = document.createElement('span');
       label.className = 'blank-marker';
       label.textContent = blankMarker(k);
+      label.setAttribute('aria-hidden', 'true');
       row.appendChild(label);
-      inputs.push(addInput(row, 'fill-input', '作答'));
+      inputs.push(addInput(row, 'fill-input', '作答', `第 ${k + 1} 空`));
       const input = inputs[inputs.length - 1];
       input.value = parts[k] == null ? '' : parts[k];
       box.appendChild(row);
     }
+    return bindInputs(() => {
+      if (!editable) return;
+      setAnswer(item.id, encodeFillParts(inputs.map((input) => input.value)));
+    });
   } else if (item.qtype === 'fix' && count > 0) {
     hint.textContent = '每处填「行号」与「改正后的代码」；行号按代码左侧从 1 数，空行也算（自动保存）';
+    const allowUnnumbered = count === 1 && codeLen <= 1;
     const rows = decodeFixRows(answers[item.id] || '');
+    const pairs = [];
     for (let k = 0; k < count; k += 1) {
       const row = document.createElement('div');
       row.className = 'structured-row';
+      row.setAttribute('role', 'group');
+      row.setAttribute('aria-label', `第 ${k + 1} 处修改`);
       const label = document.createElement('span');
       label.className = 'fix-marker';
       label.textContent = `第 ${k + 1} 处：`;
+      label.setAttribute('aria-hidden', 'true');
       row.appendChild(label);
-      const lineInput = addInput(row, 'fix-line', '行号');
-      const answerInput = addInput(row, 'fix-answer', '改为');
+      const lineInput = addInput(row, 'fix-line', '行号', `第 ${k + 1} 处行号`);
+      // 行号是判分键：手机上给数字键盘，减少「第2行」这类输入（服务端仍严格校验）。
+      lineInput.setAttribute('inputmode', 'numeric');
+      const answerInput = addInput(row, 'fix-answer', '改为', `第 ${k + 1} 处改为`);
+      const incomplete = document.createElement('span');
+      incomplete.className = 'row-state';
+      incomplete.setAttribute('role', 'status');
+      row.appendChild(incomplete);
       const current = rows[k] || { line: '', answer: '' };
       lineInput.value = current.line;
       answerInput.value = current.answer;
-      inputs.push([lineInput, answerInput]);
+      pairs.push([lineInput, answerInput, incomplete]);
       box.appendChild(row);
     }
+    const sync = () => {
+      if (!editable) return;
+      const rowValues = pairs.map((pair) => ({ line: pair[0].value, answer: pair[1].value }));
+      let hasIncomplete = false;
+      pairs.forEach((pair, index) => {
+        const state = fixRowState(rowValues[index], allowUnnumbered);
+        if (state === 'incomplete') hasIncomplete = true;
+        pair[2].textContent =
+          state === 'incomplete'
+            ? String(rowValues[index].line).trim()
+              ? '未完成：请填「改为」'
+              : '未完成：请填行号'
+            : '';
+      });
+      if (hasIncomplete) {
+        // 半填行不提交：服务端对「2 」这类输入会 400，逐键自动保存会稳定闪失败横幅。
+        // 先记下来（交卷前会提示补全），填完后下一次 input 自然恢复保存。
+        incompleteByQid[item.id] = true;
+        return;
+      }
+      delete incompleteByQid[item.id];
+      setAnswer(item.id, encodeFixRows(rowValues, { allowUnnumbered }));
+    };
+    return bindInputs(sync);
   } else {
     // 旧题库（没有 blank_count）或问答/代码题：普通文本框 + **常驻**格式说明。
     const ta = document.createElement('textarea');
@@ -490,32 +572,47 @@ function renderText(item) {
   return box;
 }
 
-/// 提交前的格式自检（纯函数式，返回「第 N 题…」的人类可读问题列表）。
+/// 提交前的格式自检（纯函数，返回「第 N 题…」的人类可读问题列表）。
 ///
-/// 结构化输入下基本不会命中；它兜的是旧题库 textarea、以及「网页被手工改 DOM /
-/// 直接调 API」这类情况。命中时在交卷确认里逐条列出来，**不静默**。
-function answerFormatProblems() {
+/// 为什么拆成纯函数：学生端规格把「提交前列出格式问题」写成可验收行为，但旧实现
+/// 读全局变量，node 测试无法执行；这里让 `answerFormatProblems()` 只做取数。
+///
+/// 覆盖两种输入：
+/// - 结构化输入（`blank_count > 0`）：值由界面生成，只有「半填行被拦下」这类情况才命中；
+/// - 旧题库 textarea（`blank_count <= 0`）：旧实现直接 `continue` 跳过，等于对唯一会产生
+///   自由文本的路径**从不校验**（v1.13.6 检视 P3）。旧包用宽松规则：改错每行必须以
+///   行号开头（单行代码除外，与服务端唯一例外一致）。
+function formatProblems(paperValue, answersMap, incompleteMap) {
   const problems = [];
-  if (!paper || !paper.sections) return problems;
+  if (!paperValue || !paperValue.sections) return problems;
   let number = 0;
-  for (const section of paper.sections) {
+  for (const section of paperValue.sections) {
     for (const item of section.items) {
       number += 1;
       const body = item.body || {};
       const count = Number(body.blank_count || 0);
-      if (count <= 0) continue;
-      const raw = answers[item.id] || '';
-      const rows = splitLines(raw).filter((line) => line.trim() !== '');
-      if (item.qtype === 'fill' && rows.length > count) {
-        problems.push(`第 ${number} 题（填空）写了 ${rows.length} 行，本题只有 ${count} 个空`);
+      const raw = (answersMap && answersMap[item.id]) || '';
+      // 半填的改错行不会进 answers（前端不提交），但必须提示——否则学生以为已保存。
+      if (incompleteMap && incompleteMap[item.id]) {
+        problems.push(`第 ${number} 题（改错）有未填完的修改（只填了行号或只填了改正代码），请补全后再交卷`);
       }
-      if (item.qtype !== 'fix') continue;
+      if (item.qtype !== 'fill' && item.qtype !== 'fix') continue;
+      const rows = String(raw == null ? '' : raw)
+        .split('\n')
+        .filter((line) => line.trim() !== '');
       const codeLen = Array.isArray(body.code) ? body.code.length : 0;
+      if (item.qtype === 'fill') {
+        if (count > 0 && rows.length > count) {
+          problems.push(`第 ${number} 题（填空）写了 ${rows.length} 行，本题只有 ${count} 个空`);
+        }
+        continue;
+      }
       const seen = new Set();
       for (const row of rows) {
         const m = row.match(/^\s*(\d+)\s*[：:\s]\s*(.*)$/);
         if (!m) {
-          if (!(count === 1 && codeLen <= 1)) problems.push(`第 ${number} 题（改错）有一行没写行号`);
+          // 单行代码允许省略行号（服务端唯一例外）；其余（含旧包）必须写行号。
+          if (!(count <= 1 && codeLen <= 1)) problems.push(`第 ${number} 题（改错）有一行没写行号`);
           continue;
         }
         const no = Number(m[1]);
@@ -526,12 +623,15 @@ function answerFormatProblems() {
         seen.add(no);
         if (!m[2].trim()) problems.push(`第 ${number} 题（改错）有一行缺少改正后的代码`);
       }
-      if (rows.length > count) {
+      if (count > 0 && rows.length > count) {
         problems.push(`第 ${number} 题（改错）写了 ${rows.length} 处，本题只有 ${count} 处`);
       }
     }
   }
   return problems;
+}
+function answerFormatProblems() {
+  return formatProblems(paper, answers, incompleteByQid);
 }
 
 /// 在 textarea **已经挂到 DOM 之后**初始化 CodeMirror。
@@ -584,10 +684,19 @@ async function saveDirty() {
 
 async function doSaveDirty() {
   const items = [...dirty]; dirty.clear();
+  let skippedIncomplete = 0;
   try {
-    for (const qid of items) await api('/api/answer', { method: 'PUT', body: JSON.stringify({ qid, value: answers[qid] || '' }) });
+    for (const qid of items) {
+      // 改错题有半填行（行号/代码只填了一个）时整题暂不提交：服务端严格 400，
+      // 逐键自动保存会稳定闪「保存失败」红条（v1.13.6 检视 P1-5）。填完后下一次
+      // input 会重新触发保存；题内已有可见的「未完成」提示。
+      if (incompleteByQid[qid]) { dirty.add(qid); skippedIncomplete += 1; continue; }
+      await api('/api/answer', { method: 'PUT', body: JSON.stringify({ qid, value: answers[qid] || '' }) });
+    }
     retryDelay = 2000;
-    $('saveState').textContent = '已保存 ' + fmtClock(new Date());
+    $('saveState').textContent = skippedIncomplete
+      ? '有未填完的改错行：填完后自动保存'
+      : '已保存 ' + fmtClock(new Date());
     setNet('');
     return true;
   } catch (e) {
@@ -604,7 +713,17 @@ async function doSaveDirty() {
       toast('答题卡已被封存，考试已结束');
       return false;
     }
-    // 4xx（除 401/409）是确定性错误（413 单题超限、400 格式、403 无权限）：
+    // 429（保存限速）/408（慢客户端超时）/503（正在封存）都是**可重试**的：
+    // 旧实现按「4xx 一律确定性失败」处理，自动重试链直接断掉、横幅永久挂在页面上
+    //（v1.13.6 检视 P2-4）。429/503 若带 Retry-After 就按服务端要求的时间等。
+    if (e.status === 429 || e.status === 408 || e.status === 503) {
+      const waitMs = e.retryAfter ? Math.min(e.retryAfter * 1000, 20000) : 0;
+      const why = e.status === 429 ? '服务器限速' : e.status === 408 ? '请求超时' : '答题卡正在封存';
+      setNet(`保存暂时没成功（${why}）：作答还在这台电脑上，正在自动重试；请不要关闭页面。`);
+      retrySaveSoon(waitMs);
+      return false;
+    }
+    // 其余 4xx（413 单题超限、400 格式、403 无权限）是确定性错误：
     // 重试永远不会成功，只会刷屏并让学生以为「在重试、马上就好」。
     if (e.status && e.status >= 400 && e.status < 500) {
       const advice = e.status === 413
@@ -617,14 +736,17 @@ async function doSaveDirty() {
     }
     // 服务端挂了与断网对学生的观感一样：必须显式告诉他「答案还在，正在重试」。
     setNet('保存失败（' + netErrText(e) + '）：作答暂存在本页，正在自动重试；请不要关闭页面。');
-    retrySaveSoon();
+    retrySaveSoon(0);
     return false;
   }
 }
 
-function retrySaveSoon() {
+/// 安排一次保存重试；`minWaitMs` 来自服务端 `Retry-After`（429/503），至少等这么久。
+function retrySaveSoon(minWaitMs) {
   if (retryTimer || submitted) return;
-  retryTimer = setTimeout(() => { retryTimer = null; saveDirty(); }, retryDelay);
+  const explicit = Number(minWaitMs) > 0 ? minWaitMs : 0;
+  const wait = Math.max(retryDelay, explicit);
+  retryTimer = setTimeout(() => { retryTimer = null; saveDirty(); }, wait);
   retryDelay = Math.min(retryDelay * 2, 20000);
 }
 

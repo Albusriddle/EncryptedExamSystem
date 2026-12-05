@@ -192,7 +192,7 @@ X-EES-CSRF: 1
 - 交卷幂等；重复交卷不会产生第二份卡；
 - 事件日志 `<answers-dir>/events.jsonl`（并发写有锁 + 整行一次写出）；
 - 回看策略按包里的 `student_review` 执行：默认 `none` 时交卷后 `/api/paper` 只返回 `submitted` / `review`，网页端切到「已交卷」页；
-- 网页端作答控件：单选/判断用 radio、多选用 checkbox（答案是 `B` / `AC`），填空/改错用 textarea（服务端把纯文本规范化成离线端的 JSON 编码，判分口径一致）；代码题用 CodeMirror 5（行号 + C 系 `clike` 近似高亮 + Python 专属高亮），静态资源内嵌；
+- 网页端作答控件：单选/判断用 radio、多选用 checkbox（答案是 `B` / `AC`）；**填空 / 改错用结构化输入**（v1.13.4 起：填空按 `blank_count` 每空一格、改错每处「行号 + 改为」；旧包缺 `blank_count` 时退回带常驻格式说明的 textarea）；服务端 `answer_parse` 把输入规范化成离线端的 JSON 编码，判分口径一致；格式无法解析时回 400 并给出补救说明（不再静默 0 分）。代码题用 CodeMirror 5（行号 + C 系 `clike` 近似高亮 + Python 专属高亮），静态资源内嵌；
 - **题目级 `samples`（v1.9.0 起；v1.9.1 补网页端）**：输入 / 输出示例渲染成独立代码框，单个示例框限高 **`max-height: 240px`**（是 px，不是 pt），超长内容在框内滚动；输入与输出都为空时不渲染（服务端已按 `input + output` 合计 ≤4096 字节、最多 20 组做过校验）；
 - 断线提示：保存失败时底部红色横幅说明「作答暂存在本页，正在自动重试」，退避重试（2 s→20 s）；剩余时间改为本地倒计时 + 15 s 校准；教师机重启导致会话失效时给「重新登录」按钮（答案在服务端磁盘上，重登即恢复）；
 - 会话：`ees_token` cookie `HttpOnly; SameSite=Strict; Max-Age=3600`（TLS 下加 `Secure`），`/api/paper`、`/api/time` 滑动续期；交卷（默认策略）与退出立即失效；同一学号重新登录会顶掉旧 token。
@@ -269,7 +269,7 @@ exam-builder verify-receipts --answers-dir web-answers \
 ```
 
 - `writes_allowed` 是**服务端算好的**「现在能不能写」：`tls-only` 只禁明文写，HTTPS 下仍为 `true`。前端必须用它而不是自己从 `write_mode` 推断（v1.10.x 曾因此在 HTTPS 下禁用全部写按钮）；
-- `rejected_conns` 是因并发超过 256 被拒绝的连接累计数（用于区分「上限撞了」与「网络问题」）；
+- `rejected_conns` 是因并发超过 `--max-conns`（默认 512）或单 peer IP 超过 `--max-conns-per-ip`（默认 64）被拒绝的连接累计数（用于区分「上限撞了」与「网络问题」）；
 - `roster_known=false` 时 `counts.roster` 是「信封数」而不是「名单人数」，页面显示「名单未提供」；
 - `switches` 是该生「离开页面/切换标签页」的累计次数（网页端上报；未登录显示 `—`，已登录 0 次显示 `0`）。**重登 / 换设备登录不清零**（按 `(学号, 场次)` 存在服务端内存里，登录时恢复），**服务进程重启清零**；**交卷 / 场次结束后冻结**（封存答题卡时写进 `focus_lost`，见 §5.2）；它**只做参考，不参与任何判定**；
 - `last_seen` 是**距今秒数**，未登录为 `null`；要绝对时间用 `last_seen_unix`；
