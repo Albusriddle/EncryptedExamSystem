@@ -311,7 +311,9 @@ if command -v uv >/dev/null 2>&1 && [ -d "$ROOT/admin" ]; then
   if (cd "$ROOT" && bash scripts/run-admin-tests.sh >"$PYTEST_LOG" 2>&1); then
     ok "pytest 全部通过"
   else
-    bad "pytest 失败：$(tail -3 "$PYTEST_LOG" | tr '\n' ' ')"
+    # 只 tail -3 时 CI 里看不到失败原因（v1.13.6 踩过：只看到两个用例名）。
+    bad "pytest 失败（末 40 行见下）"
+    tail -40 "$PYTEST_LOG" >&2
   fi
   rm -f "$PYTEST_LOG"
 else

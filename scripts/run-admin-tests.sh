@@ -73,7 +73,7 @@ assert_collect_count() {
   set -e
   collected="$(grep -Eo '[0-9]+ tests? collected' "$log" | tail -1 | grep -Eo '^[0-9]+' || true)"
   if [ "$collect_code" -ne 0 ] || [ -z "$collected" ]; then
-    tail -20 "$log" >&2
+    tail -40 "$log" >&2
     rm -f "$log"
     echo "✗ 基线 meta 断言失败：pytest --collect-only 失败或无法解析用例数" >&2
     return 1
@@ -138,6 +138,14 @@ if failures or errors:
                 f"  ✗ {case.attrib.get('classname', '')}::{case.attrib.get('name', '')}",
                 file=sys.stderr,
             )
+            # 只打印用例名时 CI 里看不到断言/异常原因，还要再翻一次 XML 重跑。
+            # 这里把 failure/error 的文本（pytest 写的是 traceback）截断打印。
+            node = case.find("failure")
+            if node is None:
+                node = case.find("error")
+            text = (node.text or "").strip() if node is not None else ""
+            for line in text.splitlines()[-12:]:
+                print(f"      {line}", file=sys.stderr)
     if not named:
         # 某些 pytest/插件组合会把失败记在 testsuite 属性上、testcase 里没有
         # failure 子节点；这种情况必须把原始 XML 打出来，不能只报数字。

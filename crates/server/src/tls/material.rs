@@ -416,6 +416,7 @@ mod tests {
     /// 生成后能立刻加载，且指纹是 32 组冒号分隔的大写十六进制。
     #[test]
     fn generated_cert_loads_and_has_fingerprint() {
+        let _guard = clock_test_lock();
         let dir = test_dir("gen");
         generate(&dir, &hosts(), 30).expect("生成证书");
         let material = load_or_generate(&dir, &hosts(), 30).expect("加载证书");
@@ -432,7 +433,10 @@ mod tests {
             material.fingerprint
         );
         assert_eq!(material.hosts, hosts(), "元数据里应记下 SAN 列表");
-        assert!(material.not_after_unix > unix_now(), "到期时间应在未来");
+        assert!(
+            material.not_after_unix > unix_now(),
+            "到期时间应在未来（若这里失败，先看是否有别的用例改了全局时钟偏移）"
+        );
         // 临时目录由 `TestDir` 的 Drop 回收（失败也会回收）；这里不再显式删除，
         // 免得同一件事有两套写法。
     }
@@ -440,6 +444,8 @@ mod tests {
     /// 证书到期前 30 天内必须重签（文档承诺「到期会自动重签」，就得真的做到）。
     #[test]
     fn expired_meta_triggers_regeneration() {
+        // 与改时钟偏移的用例串行，否则断言里的 unix_now() 会被别人推快（CI 抖动根因）。
+        let _guard = clock_test_lock();
         let dir = test_dir("expire");
         generate(&dir, &hosts(), 30).expect("生成证书");
         // 把元数据改成「已经过期」
@@ -723,6 +729,17 @@ mod tests {
             .into()
     }
 
+    /// 证书测试里唯一允许改全局时钟偏移的闸门。
+    ///
+    /// `CLOCK_OFFSET_SECS` 是进程级全局量，而 cargo test 默认并行：某个用例把它改成
+    /// +10 天，另一个用例同时读 `unix_now()` 就会算出「证书即将过期/已过期」，
+    /// 在 CI 上表现为随机失败（v1.13.6 上 Linux runner 实踩）。所有**读时钟**或
+    /// **改时钟**的证书用例都必须先拿这把锁。
+    fn clock_test_lock() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// 自签证书的有效期必须用**校准后**的时钟（v1.13.6 检视 P2-3）。
     ///
     /// 场景：教师机系统时钟慢 10 天（`--time-check warn` 放行），校准后实际时间多 10 天。
@@ -730,8 +747,7 @@ mod tests {
     #[test]
     fn generated_cert_validity_uses_calibrated_clock() {
         // 偏移是进程级全局量：串行化所有会改它的用例，panic 也要恢复。
-        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = clock_test_lock();
         struct ResetOffset;
         impl Drop for ResetOffset {
             fn drop(&mut self) {
