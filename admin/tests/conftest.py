@@ -29,6 +29,11 @@ import pytest
 def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
     if os.environ.get("QT_QPA_PLATFORM") != "offscreen":
         return
+    # `--collect-only` 不创建任何 Qt 对象，没有 teardown 崩溃要绕；而 os._exit 会
+    # 抢在终端报告器写「N tests collected」之前退出 —— 发布预检里的
+    # 「收集数 == 基线」meta 断言就是因此读不到输出（Linux CI 实踩，Windows 不走这条分支）。
+    if getattr(session.config.option, "collectonly", False):
+        return
     # Windows 上跳过：PySide6 的 teardown 在 Windows 是正常的，而 os._exit 会在
     # ExitProcess 的 DLL detach 阶段触发 access violation（CI 实测：全部测试通过，
     # 收尾时 "Windows fatal exception: access violation" → 退出码 1）。
