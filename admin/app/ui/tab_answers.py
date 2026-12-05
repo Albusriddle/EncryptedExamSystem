@@ -10,7 +10,9 @@ from __future__ import annotations
 import csv
 import json
 import os
+import shutil
 import subprocess
+import tempfile
 from datetime import datetime
 from pathlib import Path
 
@@ -36,7 +38,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from app.core.csvsafe import sanitize_cell
+from app.core.csvsafe import sanitize_row
 from app.core.grading import (
     TYPE_LABELS,
     TYPE_ORDER,
@@ -118,14 +120,57 @@ def _write_csv_atomic(path: Path, header: list, rows: list) -> None:
     """原子写 CSV：断电/磁盘满不会留下半截成绩表；单元格做公式注入转义。"""
     import io
 
-    from app.core.secure import atomic_write
+    from app.core.fsutil import atomic_write
 
     buf = io.StringIO()
     writer = csv.writer(buf)
-    writer.writerow([sanitize_cell(h) for h in header])
+    writer.writerow(sanitize_row(header))
     for row in rows:
-        writer.writerow([sanitize_cell(v) for v in row])
+        writer.writerow(sanitize_row(row))
     atomic_write(Path(path), buf.getvalue().encode("utf-8-sig"))
+
+
+def write_export_bundle(
+    base: Path,
+    csv_files: list[tuple[str, list, list]],
+    extra_files: dict[str, bytes] | None = None,
+) -> list[Path]:
+    """把一组导出文件"全有或全无"地落到目标目录，返回写出的路径。
+
+    为什么不能逐个直接写目标目录：判分导出一次写 5 个 CSV + 说明.txt，磁盘满/
+    目录只读/某个 CSV 正被 Excel 占用时，旧实现会在目录里留下 1–4 个 CSV 却没有
+    说明.txt，老师无法判断这次导出是否完整（A-P3-3）。
+    这里先写进目标目录内的临时子目录（同卷，`os.replace` 才是原子的），全部成功
+    后再逐个移动；任何一步失败都清掉临时目录与已移动文件，目标目录保持原样。
+    """
+    from app.core.fsutil import atomic_write
+
+    # 临时目录必须建在目标目录里：跨卷 rename 不是原子操作。
+    staging = Path(tempfile.mkdtemp(prefix=".ees-export-", dir=base))
+    names = [name for name, _header, _rows in csv_files]
+    extra = extra_files or {}
+    names += list(extra)
+    moved: list[Path] = []
+    try:
+        for name, header, rows in csv_files:
+            _write_csv_atomic(staging / name, header, rows)
+        for name, payload in extra.items():
+            atomic_write(staging / name, payload)
+        for name in names:
+            target = base / name
+            os.replace(staging / name, target)
+            moved.append(target)
+    except BaseException:
+        for path in moved:
+            # 回滚已移动的文件；清理失败不能掩盖真正的写盘异常。
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        raise
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)
+    return moved
 
 
 def run_tool(cmd: list[str], env: dict[str, str]) -> tuple[str, str, int]:
@@ -761,7 +806,7 @@ class AnswersTab(QWidget):
                 return
             data = build_receipt(files, package=pkg_text, signer=key)
             # 原子写：收据是收卷审计凭证，半截 JSON 等于凭证作废。
-            from app.core.secure import atomic_write
+            from app.core.fsutil import atomic_write
 
             atomic_write(
                 Path(path),
@@ -832,12 +877,18 @@ class AnswersTab(QWidget):
 
     def _on_review_done(self, stdout: str, out: Path) -> None:
         try:
-            from app.core.secure import atomic_write
+            from app.core.fsutil import atomic_write
 
             atomic_write(out, stdout.encode("utf-8"))
-        except OSError as e:
+        except Exception as e:  # noqa: BLE001 - Qt 槽里抛出会变成全局"程序遇到错误"
             self.status.setText("原卷导出失败")
-            QMessageBox.critical(self, "查看原卷失败", f"写入 {out} 失败：{e}")
+            QMessageBox.critical(
+                self,
+                "查看原卷失败",
+                f"写入 {out} 失败（{type(e).__name__}: {e}）。\n"
+                "常见原因：文件正被占用、目录只读/已被移除、磁盘已满。\n"
+                "请换个目录或关闭占用该文件的程序后重试。",
+            )
             return
         self.status.setText("原卷已导出")
         QMessageBox.information(self, "原卷已导出", f"已保存：\n{out}")
@@ -854,13 +905,32 @@ class AnswersTab(QWidget):
         except Exception as e:  # noqa: BLE001
             QMessageBox.critical(self, "无法读取收据私钥", str(e))
             return
-        pw, ok = QInputDialog.getText(self, "备份口令", "设置备份口令（至少 8 位，留空=不加密）")
+        pw, ok = QInputDialog.getText(
+            self,
+            "备份口令",
+            "设置备份口令（至少 8 位，留空=不加密）：",
+            QLineEdit.EchoMode.Password,
+        )
         if not ok:
             return
         pw = pw.strip()
         if pw and len(pw) < 8:
             QMessageBox.warning(self, "口令太短", "备份口令至少 8 位。")
             return
+        if pw:
+            # 与工程保存/打包页的口令流程一致：避免手滑打错一个字符，备份出来的
+            # 私钥以后再也打不开（收据私钥是审计链路的根，丢了只能重新签发）。
+            pw2, ok2 = QInputDialog.getText(
+                self,
+                "备份口令",
+                "再次输入备份口令：",
+                QLineEdit.EchoMode.Password,
+            )
+            if not ok2:
+                return
+            if pw2.strip() != pw:
+                QMessageBox.warning(self, "口令不一致", "两次输入的口令不一致，未导出备份。")
+                return
         path, _ = QFileDialog.getSaveFileName(
             self, "备份收据私钥", f"receipt-key-{fingerprint(signer=key)}.pem", "PEM (*.pem)"
         )
@@ -894,8 +964,13 @@ class AnswersTab(QWidget):
         try:
             # 统一写回本机可用的未加密 PEM；否则后续 load_key() 没有口令会失败
             export_key(key_path(), key, None)
-        except OSError as e:
-            QMessageBox.critical(self, "恢复失败", str(e))
+        except (OSError, ImportError) as e:
+            QMessageBox.critical(
+                self,
+                "恢复失败",
+                f"无法写入本机收据私钥位置（{type(e).__name__}: {e}）。\n"
+                "请检查用户数据目录是否可写/磁盘是否已满后重试。",
+            )
             return
         QMessageBox.information(
             self, "已恢复", f"收据私钥已恢复。\n指纹：{fingerprint(signer=key)}"
@@ -1038,7 +1113,7 @@ class AnswersTab(QWidget):
                         "是否作答": "否" if value is None else "是",
                         "学生自报语言": _language_note(
                             chosen.get(str(qid), ""),
-                            bank.get((sid, str(qid))),
+                            self._question(bank, sid, qid),
                         ),
                         "交卷时间": submitted,
                     }
@@ -1050,11 +1125,21 @@ class AnswersTab(QWidget):
         if not path:
             return
         # utf-8-sig：Excel 直接双击打开不会乱码；原子写 + 公式注入转义。
-        _write_csv_atomic(
-            Path(path),
-            list(rows[0].keys()),
-            [[row[k] for k in rows[0]] for row in rows],
-        )
+        try:
+            _write_csv_atomic(
+                Path(path),
+                list(rows[0].keys()),
+                [[row[k] for k in rows[0]] for row in rows],
+            )
+        except Exception as e:  # noqa: BLE001 - Qt 槽异常会变成全局"程序遇到错误"
+            QMessageBox.critical(
+                self,
+                "导出失败",
+                f"写入 {path} 失败（{type(e).__name__}: {e}）。\n\n"
+                "常见原因：文件正被 Excel 打开、目录只读/已被移除、磁盘已满。\n"
+                "请关闭占用该文件的程序或换一个目录后重试。",
+            )
+            return
         tail = f"\n另有 {skipped} 张校验失败/未校验的卡未导出。" if skipped else ""
         QMessageBox.information(self, "完成", f"已导出 {len(rows)} 行到\n{path}{tail}")
 
@@ -1103,6 +1188,23 @@ class AnswersTab(QWidget):
                     seen.setdefault(q.id, key)
                     out.setdefault((int(s.session_id), q.id), q)
         return out
+
+    def _question(self, bank: dict, session_id: int, qid) -> object | None:
+        """按 `(场次, qid)` 查题；**只有工程里完全没有场次时**才回退扁平 qid。
+
+        为什么必须加这个统一入口：`_bank_by_qid()` 在"没有任何场次定义"时会退化
+        成扁平 `qid -> Question`（例如判分页单独打开/换机后只打开收卷页），
+        而 `grade_sheet()` 自带扁平回退、`_preflight`/`_export_csv` 以前只查
+        `(sid, qid)` ——同一份退化映射，判分能跑、预检却把所有题号报成"找不到"
+        （A-P3-4）。三处必须用同一个查询口径。
+
+        为什么不能无条件回退：有场次时扁平回退会把场次 1 的卡按场次 2 的标准
+        答案判分（A-P1-1）——退化只允许发生在"根本没有场次可解析"时。
+        """
+        q = bank.get((session_id, str(qid)))
+        if q is None and not self.state.sessions:
+            q = bank.get(str(qid))
+        return q
 
     def _verified_sheets(self) -> list[dict]:
         sheets = []
@@ -1156,7 +1258,7 @@ class AnswersTab(QWidget):
                 unknown_sessions += 1
                 continue
             for qid in sheet.get("qids") or []:
-                q = bank.get((sid, str(qid)))
+                q = self._question(bank, sid, qid)
                 if q is None:
                     missing_qids.add(str(qid))
                 elif self._answer_missing(q):
@@ -1382,10 +1484,12 @@ class AnswersTab(QWidget):
         judged = [r for r in self.grade_rows if is_graded(r)]
         unjudged = [r for r in self.grade_rows if not is_graded(r)]
 
+        # 先收集、后一次性落盘：任何一步失败都不会在目标目录留下半套文件。
+        bundle: list[tuple[str, list, list]] = []
+
         def write(name: str, header: list[str], rows: list[list]) -> None:
             # 原子写 + 公式注入转义：成绩表是教师直接双击用 Excel 打开的。
-            path = base / name
-            _write_csv_atomic(path, header, rows)
+            bundle.append((name, header, rows))
 
         detail_header = [
             "学号",
@@ -1531,22 +1635,30 @@ class AnswersTab(QWidget):
             score_data.append(line)
         write(f"考生成绩表-{tag}.csv", score_header, score_data)
 
-        from app.core.secure import atomic_write
-
-        atomic_write(
-            base / "说明.txt",
-            (
-                "保密考试系统 判分结果\n\n"
-                f"生成时间：{stamp}\n"
-                f"判分口径：{policy.describe()}\n"
-                f"已判题：{len(detail_rows)} 行；未判题：{len(unjudged_rows)} 行\n\n"
-                "文件：\n"
-                f"  {names['detail']}\n  {names['summary']}\n  {names['unjudged']}\n"
-                f"  {names['all']}\n  {names['scores']}\n"
-                "\n考生成绩表：按学号排序；满分按整卷统计（含未判题），"
-                '未判题不计分，状态列会标"含未判"。\n'
-            ).encode("utf-8-sig"),
+        note = (
+            "保密考试系统 判分结果\n\n"
+            f"生成时间：{stamp}\n"
+            f"判分口径：{policy.describe()}\n"
+            f"已判题：{len(detail_rows)} 行；未判题：{len(unjudged_rows)} 行\n\n"
+            "文件：\n"
+            f"  {names['detail']}\n  {names['summary']}\n  {names['unjudged']}\n"
+            f"  {names['all']}\n  {names['scores']}\n"
+            "\n考生成绩表：按学号排序；满分按整卷统计（含未判题），"
+            '未判题不计分，状态列会标"含未判"。\n'
         )
+        try:
+            write_export_bundle(base, bundle, {"说明.txt": note.encode("utf-8-sig")})
+        except Exception as e:  # noqa: BLE001 - Qt 槽异常会变成全局"程序遇到错误"
+            QMessageBox.critical(
+                self,
+                "导出失败",
+                f"写入导出目录失败（{type(e).__name__}: {e}）。\n\n"
+                f"目录：{out_dir}\n"
+                "本次导出没有写入任何文件（不会留下半套 CSV）。\n"
+                "常见原因：目录只读/已被移除、磁盘已满、文件正被 Excel 占用。\n"
+                "请关闭占用文件的程序或换一个目录后重试。",
+            )
+            return
 
         skipped = sum(1 for r in self.results.values() if not r.get("ok"))
         tail = f"\n另有 {skipped} 张校验失败/未校验的答题卡未参与判分。" if skipped else ""

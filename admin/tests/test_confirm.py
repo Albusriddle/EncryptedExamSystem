@@ -89,3 +89,36 @@ def test_offscreen_without_default_enters_yes(qapp) -> None:
         "Qt 行为变化：未指定默认按钮时不再是 Yes；本测试的前提需要复核"
     )
     box.close()
+
+
+def test_delete_class_goes_through_confirm_danger(qapp, monkeypatch) -> None:
+    """`StudentsTab.delete_class` 必须走统一确认入口，默认「否」（A-P2-1）。
+
+    这是 v1.13.4 清单里唯一漏网的删除确认：裸 `QMessageBox.question(3 参)` 的
+    默认按钮是「是」，教师习惯性回车就会删掉班级（不可撤销）。
+    """
+    from app.core.state import ProjectState
+    from app.ui import tab_students as students_mod
+
+    st = ProjectState(students=[1, 2])
+    st.add_class("一班")
+    tab = students_mod.StudentsTab(st)
+    try:
+        calls: list[tuple[str, str]] = []
+
+        def refuse(parent, title, text):  # noqa: ANN001
+            calls.append((str(title), str(text)))
+            return False
+
+        monkeypatch.setattr(students_mod, "confirm_danger", refuse)
+        tab.current = "一班"
+        tab.delete_class()
+        assert calls, "delete_class 没有调用 confirm_danger（危险确认漏网）"
+        assert "删除班级" in calls[0][0]
+        assert st.class_by_name("一班") is not None, "选「否」后班级必须保留"
+
+        monkeypatch.setattr(students_mod, "confirm_danger", lambda *a, **k: True)
+        tab.delete_class()
+        assert st.class_by_name("一班") is None, "选「是」后必须真的删除"
+    finally:
+        tab.deleteLater()

@@ -130,6 +130,19 @@ def test_time_with_offset_is_accepted() -> None:
     _session(start="2026-10-23T03:00:00Z", end="2026-10-23T08:00:00Z")
 
 
+def test_time_with_lowercase_z_is_accepted_like_rust() -> None:
+    """Rust 接受小写 `z`（timegate::parse_rfc3339），Python 的时区校验必须一致。
+
+    `Session._check_time` 曾只认大写 `Z`：Rust 能打包的时间写法在管理端被拒绝，
+    违反"Python 与 Rust 校验规则一致"的不变量（P3 小项 3）。
+    """
+    from app.core.timeparse import parse_rfc3339
+
+    sess = _session(start="2026-10-23T03:00:00z", end="2026-10-23T08:00:00z")
+    assert parse_rfc3339(sess.start) == parse_rfc3339("2026-10-23T03:00:00Z")
+    assert parse_rfc3339(sess.end) == parse_rfc3339("2026-10-23T08:00:00Z")
+
+
 def test_cross_timezone_inverted_window_is_rejected() -> None:
     """03:00Z 开始、10:00+08:00(=02:00Z) 结束 —— 按字符串比较会漏掉。"""
     with pytest.raises(ValidationError, match="开始时间必须早于结束时间"):

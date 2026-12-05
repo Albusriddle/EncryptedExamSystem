@@ -147,6 +147,48 @@ def test_export_writes_four_csvs(tab, monkeypatch) -> None:
     rows = list(csv.reader(detail.read_text(encoding="utf-8-sig").splitlines()))
     assert rows[0][0] == "学号"
     assert "调整时间" in rows[0]
+    assert not list(out.glob(".ees-export-*")), "导出完成后必须清理临时暂存目录"
+
+
+def test_export_grading_failure_leaves_no_partial_files(tab, monkeypatch, tmp_path) -> None:
+    """多文件导出中途失败时，目标目录不能留下半套 CSV（A-P3-3）。
+
+    旧实现逐个直接写目标目录：第 3 个 CSV 失败时，前 2 个已经落盘、说明.txt 没有，
+    老师无法判断这次导出完整不完整。现在先写临时子目录、全部成功才移动。
+    """
+    import app.ui.tab_answers as answers_mod
+
+    tab._grade()
+    out = tmp_path / "out"
+    out.mkdir()
+    monkeypatch.setattr(QFileDialog, "getExistingDirectory", staticmethod(lambda *a, **k: str(out)))
+    real_write = answers_mod._write_csv_atomic
+    calls = {"n": 0}
+
+    def flaky(path, header, rows):
+        calls["n"] += 1
+        if calls["n"] == 3:
+            raise OSError(28, "No space left on device")
+        real_write(path, header, rows)
+
+    monkeypatch.setattr(answers_mod, "_write_csv_atomic", flaky)
+    criticals: list[tuple[str, str]] = []
+    monkeypatch.setattr(
+        QMessageBox,
+        "critical",
+        staticmethod(lambda p, t, text: criticals.append((str(t), str(text)))),
+    )
+
+    tab._export_grading()
+
+    assert criticals, "写盘失败必须给出可行动提示，不能从 Qt 槽里抛出去"
+    title, message = criticals[0]
+    assert title == "导出失败", criticals
+    assert "没有写入任何文件" in message, criticals
+    assert "磁盘" in message or "目录" in message, criticals
+    assert list(out.glob("*.csv")) == [], "失败时目标目录不能留下半套 CSV"
+    assert not (out / "说明.txt").exists()
+    assert not list(out.glob(".ees-export-*")), "失败后必须清理临时暂存目录"
 
 
 def test_essay_manual_score_moves_to_judged_export(tab, monkeypatch) -> None:

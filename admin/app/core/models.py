@@ -407,7 +407,9 @@ class Session(BaseModel):
         # 必须显式带时区。不带偏移的 "2026-10-23 11:00" 会被当成 **UTC**，
         # 教师若按北京时间手写就会整体错 8 小时，而且两端解析结果一致、
         # 不报任何错——属于"静默偏移"，比报错更难查。
-        tz = re.compile(r"(Z|[+-]\d{2}:?\d{2})$")
+        # 小写 `z` 也接受：Rust `container::has_explicit_offset` 与
+        # `timegate::parse_rfc3339` 都收小写（两端校验规则必须一致，P3-3）。
+        tz = re.compile(r"([Zz]|[+-]\d{2}:?\d{2})$")
         for label, val in (("开始", self.start), ("结束", self.end)):
             if not tz.search(val.strip()):
                 raise ValueError(

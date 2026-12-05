@@ -82,7 +82,7 @@ def stash_pin_file(src: Path, stamp: str) -> Path:
     Windows 上 `chmod` 只切「只读」位、拿不到 ACL；目录本身已是用户私有，
     失败不致命，但不能因此静默——用 warnings 让它在日志里可见。
     """
-    from app.core.secure import atomic_write
+    from app.core.fsutil import atomic_write
 
     dest = pin_stash_dir() / f"ees-pin-{stamp}.csv"
     atomic_write(dest, Path(src).read_bytes(), mode=0o600)
@@ -1435,7 +1435,7 @@ class BuildTab(QWidget):
                 target.parent.mkdir(parents=True, exist_ok=True)
                 # 原子写：PIN 表是学生登录的唯一凭据，半截文件等于整场登录失败。
                 # 0600 创建：表里是明文学号+PIN。
-                from app.core.secure import atomic_write, restrict_permissions
+                from app.core.fsutil import atomic_write, restrict_permissions
 
                 atomic_write(target, Path(src).read_bytes(), mode=0o600)
                 warn = restrict_permissions(target)

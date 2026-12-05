@@ -36,7 +36,7 @@ from PySide6.QtWidgets import (
 )
 
 from app.branding import branding
-from app.core.audit import AuditLog, verify_chain
+from app.core.audit import AuditLog, has_anchor, verify_chain
 from app.core.bank_import import BankImportError
 from app.core.default_banks import new_demo_project
 from app.core.models import Manifest
@@ -511,6 +511,14 @@ class MainWindow(QMainWindow):
             self.setToolTip(f"缺失题库：{names}")
         else:
             self.statusBar().showMessage(f"已打开工程：{path}", 8000)
+        if self.state.load_warnings:
+            # 旧工程可能带 v1.13.4 之前产生的非法题库键：跳过它们而不是让整份工程
+            # 打不开，但必须如实告诉老师"少了什么、怎么办"，不能静默丢数据。
+            QMessageBox.warning(
+                self,
+                "工程已打开，但有部分内容被忽略",
+                "\n\n".join(self.state.load_warnings),
+            )
         return True
 
     def _on_built(self, out: str) -> None:
@@ -637,15 +645,27 @@ class MainWindow(QMainWindow):
         if not files:
             QMessageBox.information(self, "没有审计日志", "当前工程还没有审计记录。")
             return
-        # 校验整个目录的哈希链（含跨月链接），而不是只看最近一份：
-        # 只验最近一份发现不了"上个月的日志被整份删掉"。
+        # 校验整个目录的哈希链（含跨月链接 + 审计锚点），而不是只看最近一份：
+        # 只验最近一份发现不了"上个月的日志被整份删掉"，也发现不了最新一份被删。
         ok, problems = verify_chain(self._audit_dir())
         box = QMessageBox(self)
         box.setWindowTitle("审计日志")
         box.setIcon(QMessageBox.Icon.Information if ok else QMessageBox.Icon.Warning)
         box.setText(f"审计日志目录：\n{self._audit_dir()}\n\n共 {len(files)} 份")
         if ok:
-            box.setInformativeText("哈希链校验：通过（含跨月链接）")
+            if has_anchor(self._audit_dir()):
+                box.setInformativeText(
+                    "哈希链校验：通过（含跨月链接与审计锚点；最新一份日志被删/清空也会被发现）"
+                )
+            else:
+                # 旧版本日志没有锚点：不能承诺"最新一份被整份删除也能发现"——
+                # 那是无外部锚点哈希链的固有限制，宁可如实提示也不要给假保证。
+                box.setInformativeText(
+                    "哈希链校验：通过（含跨月链接）\n\n"
+                    "⚠ 本目录没有审计锚点（audit-anchor.json，旧版本日志）：中间月份被删能被发现，"
+                    "但**最新一份日志被整份删除/清空无法仅靠本链发现**。"
+                    "下次产生审计记录时会自动建立锚点。"
+                )
         else:
             summary = "哈希链校验：**断链/被改过/有日志缺失**\n\n" + "\n".join(
                 f"· {p}" for p in problems[:8]

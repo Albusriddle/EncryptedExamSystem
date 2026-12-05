@@ -749,3 +749,227 @@ def test_dump_ui_missing_argument_is_actionable() -> None:
     assert proc.returncode == 2, (proc.returncode, proc.stdout, proc.stderr)
     assert "--dump-ui 需要一个输出目录" in proc.stderr, proc.stderr
     assert "IndexError" not in proc.stderr
+
+
+# ---------------------------------------------------------------- r3 收口（A-P3）
+
+
+def test_audit_dialog_states_anchor_boundary(qapp, tmp_path, monkeypatch) -> None:
+    """审计对话框要如实说明"最新一份被删能否发现"（A-P3-1 的文案口径）。
+
+    旧文案写死"通过（含跨月链接）"，暗示删除都能发现；实际最新一份没有后继文件，
+    没有锚点时发现不了。现在有锚点/无锚点分别给出不同结论。
+    """
+    from app.core.audit import ANCHOR_NAME, AuditLog
+
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "localappdata"))
+    directory = tmp_path / "audit"
+    log = AuditLog(directory)
+    log.append("open_project", path="a")
+    (directory / ANCHOR_NAME).unlink()
+    captured: dict = {}
+
+    def fake_exec(self):  # noqa: ANN001
+        captured["informative"] = self.informativeText()
+        return 0
+
+    monkeypatch.setattr(QMessageBox, "exec", fake_exec)
+    win = MainWindow()
+    try:
+        monkeypatch.setattr(win, "_audit_dir", lambda: directory)
+        win.show_audit()
+        assert "没有审计锚点" in captured["informative"], captured
+
+        # 下次写审计记录会自动建立锚点，此时必须能承诺覆盖"最新一份被删/清空"。
+        AuditLog(directory).append("save_project", path="a")
+        win.show_audit()
+        assert "审计锚点" in captured["informative"], captured
+        assert "被删/清空也会被发现" in captured["informative"], captured
+    finally:
+        win.deleteLater()
+
+
+def test_open_project_warns_about_ignored_bank_keys(qapp, tmp_path, monkeypatch) -> None:
+    """打开带非法题库键的旧工程：能打开，但要如实提示"忽略了什么"（P3 小项 2）。"""
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "localappdata"))
+    proj = tmp_path / "old.eesproj"
+    proj.write_text(
+        json.dumps(
+            {
+                "version": 2,
+                "salt": "00" * 16,
+                "students": [1],
+                "bank_paths": {"第一章 选择题": "x.json"},
+                "sessions": [],
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    warnings: list[str] = []
+    monkeypatch.setattr(
+        QMessageBox, "warning", staticmethod(lambda p, t, text: warnings.append(str(text)))
+    )
+    win = MainWindow()
+    try:
+        assert win._load_project(proj) is True, "非法题库键不能把整份工程锁死"
+        assert warnings, "跳过了非法题库键却不告诉老师"
+        assert "已忽略" in warnings[0] and "第一章 选择题" in warnings[0], warnings
+        assert win.state.bank_paths == {}
+    finally:
+        win.deleteLater()
+
+
+def test_export_csv_write_failure_is_actionable(qapp, tmp_path, monkeypatch) -> None:
+    """明细 CSV 写盘失败要弹"发生了什么 + 怎么办"，不能从 Qt 槽里抛出去（A-P3-3）。"""
+    tab = _cross_session_tab(tmp_path)
+    out = tmp_path / "明细.csv"
+    monkeypatch.setattr(
+        QFileDialog, "getSaveFileName", staticmethod(lambda *a, **k: (str(out), ""))
+    )
+
+    def boom(*_a, **_k):
+        raise OSError(13, "Permission denied")
+
+    monkeypatch.setattr(answers_mod, "_write_csv_atomic", boom)
+    criticals: list[tuple[str, str]] = []
+    monkeypatch.setattr(
+        QMessageBox,
+        "critical",
+        staticmethod(lambda p, t, text: criticals.append((str(t), str(text)))),
+    )
+    try:
+        tab._export_csv()
+    finally:
+        tab.deleteLater()
+    assert criticals, "写盘失败必须给出提示"
+    assert criticals[0][0] == "导出失败", criticals
+    assert "Excel" in criticals[0][1], "提示要说明常见原因（文件被 Excel 占用等）"
+    assert not out.exists()
+
+
+def test_no_session_degraded_bank_lookup_matches_grading(qapp, tmp_path, monkeypatch) -> None:
+    """工程里没有场次时，判分预检/CSV 导出必须和判分本身用同一份扁平回退（A-P3-4）。
+
+    旧实现：`_bank_by_qid()` 在"无场次"时退化成扁平 `qid -> Question`，但
+    `_preflight`/`_export_csv` 只查 `(session_id, qid)`——判分能跑通，预检却把所有
+    题号报成"本场次题库里找不到"、CSV 的"学生自报语言"也全部为空，把老师引向
+    一个不存在的问题（换错工程）。
+    """
+    from app.core.models import ExamBank, Question
+
+    st = ProjectState(salt="00" * 16)
+    st.banks["m"] = ExamBank(
+        exam_id="m",
+        title="数学",
+        pick=1,
+        questions=[
+            Question(id="q1", type="code", stem="写个函数", code_language="python", score=5)
+        ],
+    )
+    tab = AnswersTab(st)
+    f = tmp_path / "a.eea"
+    tab.files = [f]
+    tab.results = {
+        str(f): {
+            "ok": True,
+            "sheet": {
+                "student_id": 1,
+                "session_id": 1,
+                "qids": ["q1"],
+                "answers": ["print(1)"],
+                "submitted": True,
+                "chosen_code_languages": {"q1": "cobol"},
+            },
+        }
+    }
+    shown: list[str] = []
+    monkeypatch.setattr(
+        QMessageBox, "information", staticmethod(lambda p, t, text: shown.append(str(text)))
+    )
+    out = tmp_path / "明细.csv"
+    monkeypatch.setattr(
+        QFileDialog, "getSaveFileName", staticmethod(lambda *a, **k: (str(out), ""))
+    )
+    try:
+        tab._precheck()
+        text = shown[-1]
+        assert "找不到的题号" not in text, text
+        assert "数据齐全" in text, text
+
+        tab._export_csv()
+        content = out.read_text(encoding="utf-8-sig")
+        assert "cobol（超出允许：python）" in content, (
+            "无场次退化模式下 CSV 也必须能解析到题目（否则语言列全空）"
+        )
+    finally:
+        tab.deleteLater()
+
+
+def test_backup_receipt_key_masks_password_and_confirms(qapp, tmp_path, monkeypatch) -> None:
+    """备份收据私钥的口令必须密码回显 + 二次确认（A-P3-5）。"""
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from PySide6.QtWidgets import QLineEdit
+
+    import app.core.receipt as receipt_mod
+
+    key = Ed25519PrivateKey.generate()
+    monkeypatch.setattr(receipt_mod, "load_or_create_key", lambda *a, **k: key)
+    out = tmp_path / "receipt-key.pem"
+    entered = ["backup-pass", "backup-pass"]
+    prompts: list[tuple[str, str, tuple]] = []
+
+    def fake_get_text(parent, title, label, *args, **kwargs):  # noqa: ANN001
+        prompts.append((str(title), str(label), args))
+        return entered[len(prompts) - 1], True
+
+    monkeypatch.setattr(QInputDialog, "getText", staticmethod(fake_get_text))
+    monkeypatch.setattr(
+        QFileDialog, "getSaveFileName", staticmethod(lambda *a, **k: (str(out), ""))
+    )
+    infos: list[str] = []
+    monkeypatch.setattr(
+        QMessageBox, "information", staticmethod(lambda p, t, text: infos.append(str(text)))
+    )
+    tab = AnswersTab(ProjectState())
+    try:
+        tab._backup_receipt_key()
+    finally:
+        tab.deleteLater()
+
+    assert len(prompts) == 2, "设置口令后必须再输入一次确认"
+    for _title, _label, args in prompts:
+        assert args and args[0] == QLineEdit.EchoMode.Password, "口令输入框必须密码回显"
+    assert out.is_file()
+    loaded = receipt_mod.load_key(out, "backup-pass")
+    assert receipt_mod.fingerprint(signer=loaded) == receipt_mod.fingerprint(signer=key)
+    assert infos and "已导出" in infos[0], infos
+
+
+def test_backup_receipt_key_rejects_mismatched_confirmation(qapp, tmp_path, monkeypatch) -> None:
+    """两次口令不一致时不能导出备份（否则备份出来的私钥永远打不开）。"""
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+    import app.core.receipt as receipt_mod
+
+    key = Ed25519PrivateKey.generate()
+    monkeypatch.setattr(receipt_mod, "load_or_create_key", lambda *a, **k: key)
+    out = tmp_path / "receipt-key.pem"
+    entered = iter(["backup-pass-1", "backup-pass-2"])
+    monkeypatch.setattr(
+        QInputDialog, "getText", staticmethod(lambda *a, **k: (next(entered), True))
+    )
+    monkeypatch.setattr(
+        QFileDialog, "getSaveFileName", staticmethod(lambda *a, **k: (str(out), ""))
+    )
+    warnings: list[str] = []
+    monkeypatch.setattr(
+        QMessageBox, "warning", staticmethod(lambda p, t, text: warnings.append(str(text)))
+    )
+    tab = AnswersTab(ProjectState())
+    try:
+        tab._backup_receipt_key()
+    finally:
+        tab.deleteLater()
+    assert warnings and "不一致" in warnings[0], warnings
+    assert not out.exists(), "口令不一致时不能写出备份文件"

@@ -687,6 +687,49 @@ def test_roster_write_failure_does_not_block_startup(qapp, tmp_path) -> None:
         dlg.close()
 
 
+def test_roster_write_import_error_does_not_block_startup(qapp, tmp_path, monkeypatch) -> None:
+    """名单写入路径抛 ImportError 时也不能拦住启动（A-P2-3）。
+
+    历史事故：v1.13.4 把文件写入绑到强依赖 `cryptography` 的 `app.core.secure`，
+    打包漏带该模块时 `import` 抛 ImportError；旧代码只 `except OSError` 接不住，
+    异常从 `start_server` 槽里抛出 → 全局错误弹窗、网页考试服务起不来——
+    与"名单写不进去不影响启动"的设计原则相反。现在写盘走零依赖的 fsutil，
+    同时保留 Exception 兜底，防止以后再把通用写盘绑回加密模块。
+    """
+    from app.core import fsutil
+
+    dlg = _make_dialog(tmp_path)
+    try:
+        dlg._roster_ids = [2021002]
+
+        def boom(*_a, **_k):
+            raise ImportError("No module named 'cryptography'")
+
+        monkeypatch.setattr(fsutil, "atomic_write", boom)
+        assert dlg._write_roster() is None, "ImportError 必须被接住并返回 None"
+        assert "--roster" not in dlg._command_args()
+        log = dlg.log.toPlainText()
+        assert "监考名单写入失败" in log, log
+        assert "ImportError" in log, "日志要能看出是依赖/导入问题，便于排障"
+    finally:
+        dlg.close()
+
+
+def test_roster_write_uses_zero_dependency_fsutil(tmp_path) -> None:
+    """名单写入不能走 `app.core.secure`（它强依赖 cryptography/argon2）。
+
+    这里直接对源码做结构检查：`_write_roster` 的写盘入口必须来自
+    `app.core.fsutil`，避免以后又被"顺手统一到 secure"改回去。
+    """
+    import inspect
+
+    from app.ui.web_exam_dialog import WebExamDialog
+
+    source = inspect.getsource(WebExamDialog._write_roster)
+    assert "app.core.fsutil import atomic_write" in source
+    assert "app.core.secure import" not in source
+
+
 def test_tab_build_passes_project_students_as_roster(qapp, monkeypatch) -> None:
     """接线：`tab_build.open_web_exam()` 必须把项目学号传给对话框。
 

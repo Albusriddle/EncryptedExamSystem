@@ -139,13 +139,23 @@ class AttendanceDialog(QDialog):
         # 原子写 + 公式注入转义：说明列里有学生文件名/错误文本，来自不可信输入。
         import io
 
-        from app.core.csvsafe import sanitize_cell
-        from app.core.secure import atomic_write
+        from app.core.csvsafe import sanitize_row
+        from app.core.fsutil import atomic_write
 
         buf = io.StringIO()
         writer = csv.writer(buf)
-        writer.writerow([sanitize_cell(v) for v in ["场次", "学号", "班级", "状态", "说明"]])
+        writer.writerow(sanitize_row(["场次", "学号", "班级", "状态", "说明"]))
         for row in csv_rows(self.result):
-            writer.writerow([sanitize_cell(v) for v in row])
-        atomic_write(Path(path), buf.getvalue().encode("utf-8-sig"))
+            writer.writerow(sanitize_row(list(row)))
+        try:
+            atomic_write(Path(path), buf.getvalue().encode("utf-8-sig"))
+        except Exception as exc:  # noqa: BLE001 - Qt 槽里抛出会变成全局"程序遇到错误"
+            QMessageBox.critical(
+                self,
+                "导出失败",
+                f"写入 {path} 失败（{type(exc).__name__}: {exc}）。\n\n"
+                "常见原因：文件正被 Excel 打开、目录只读/已被移除、磁盘已满。\n"
+                "请关闭占用该文件的程序或换一个目录后重试。",
+            )
+            return
         QMessageBox.information(self, "完成", f"已导出到：\n{path}")

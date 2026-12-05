@@ -151,3 +151,68 @@ def test_backup_master_key_reports_permission_warning(tmp_path: Path, monkeypatc
 def test_backup_master_key_returns_none_when_permissions_ok(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setattr(secure, "restrict_permissions", lambda _p: None)
     assert secure.backup_master_key("ab" * 32, tmp_path / "k.eekey", "pw") is None
+
+
+# ---------------------------------------------------------------- 通用写盘的依赖方向
+
+
+def test_fsutil_works_without_crypto_dependencies(tmp_path: Path) -> None:
+    """通用写盘（CSV 导出/监考名单/PIN 表）不能依赖 cryptography/argon2（A-P2-3）。
+
+    打包漏带 cryptography 时（v0.12.2 真实发生过），若这些路径的写盘入口在
+    `app.core.secure` 里，`import` 阶段就会抛 ImportError。这里在子进程里把
+    cryptography/argon2 置成不可导入，验证 `app.core.fsutil` 仍能正常写文件；
+    同时确认"屏蔽确实生效"（`app.core.secure` 应导入失败），避免测试假绿。
+    """
+    import subprocess
+    import sys
+
+    target = tmp_path / "out.bin"
+    code = (
+        "import pathlib, sys\n"
+        "sys.modules['cryptography'] = None\n"
+        "sys.modules['argon2'] = None\n"
+        "from app.core.fsutil import atomic_write\n"
+        "atomic_write(pathlib.Path(sys.argv[1]), b'ok')\n"
+        "try:\n"
+        "    import app.core.secure  # noqa: F401\n"
+        "except ImportError:\n"
+        "    print('secure-blocked')\n"
+        "print('fsutil-ok')\n"
+    )
+    admin = Path(__file__).resolve().parents[1]
+    proc = subprocess.run(
+        [sys.executable, "-c", code, str(target)],
+        cwd=str(admin),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=120,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert "fsutil-ok" in proc.stdout, proc.stdout + proc.stderr
+    assert "secure-blocked" in proc.stdout, "屏蔽 cryptography 未生效，本用例没有验证作用"
+    assert target.read_bytes() == b"ok"
+
+
+def test_ui_write_paths_use_fsutil_not_crypto_module() -> None:
+    """结构守护：app/ui 里不允许再从 `app.core.secure` 拿写盘函数。"""
+    import ast
+
+    ui_dir = Path(__file__).resolve().parents[1] / "app" / "ui"
+    offenders: str = ""
+    for path in sorted(ui_dir.glob("*.py")):
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.ImportFrom):
+                continue
+            if node.module != "app.core.secure":
+                continue
+            imported = {alias.name for alias in node.names}
+            if imported & {"atomic_write", "restrict_permissions"}:
+                offenders += f"\n{path.name}:{node.lineno}"
+    assert not offenders, (
+        "app/ui 的写盘入口必须用零依赖的 app.core.fsutil，"
+        "否则缺 cryptography 时导出/监考名单会 ImportError：" + offenders
+    )

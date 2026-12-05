@@ -445,6 +445,23 @@ def test_csv_sanitize_keeps_normal_cells(safe) -> None:
     assert sanitize_cell(safe) == safe
 
 
+def test_csv_sanitize_row_is_used_by_export_writers() -> None:
+    """整行安全化 helper 不能是死代码：导出写入器必须走它（P3 小项 4）。
+
+    旧实现只有 `sanitize_cell`，`sanitize_row` 全仓无调用——"以为走了统一入口"
+    的误解比重复代码更危险。这里同时验证行为与接线（写入器源码里使用 sanitize_row）。
+    """
+    import inspect
+
+    from app.core.csvsafe import sanitize_row
+    from app.ui.attendance_dialog import AttendanceDialog
+    from app.ui.tab_answers import _write_csv_atomic
+
+    assert sanitize_row(["=1+1", "正常", 3]) == ["'=1+1", "正常", 3]
+    assert "sanitize_row" in inspect.getsource(_write_csv_atomic)
+    assert "sanitize_row" in inspect.getsource(AttendanceDialog._export)
+
+
 # ---------------------------------------------------------------- P3-12 大文件哈希流式
 
 
@@ -530,8 +547,14 @@ def test_load_actionable_errors(tmp_path: Path) -> None:
         ProjectState.load(sess)
 
 
-def test_load_rejects_path_traversal_bank_key(tmp_path: Path) -> None:
-    """手改工程把 bank_paths 的 key 写成 ../../x 就是路径穿越（P3-16）。"""
+def test_load_skips_invalid_bank_key_instead_of_locking_project(tmp_path: Path) -> None:
+    """非法 bank_paths key 跳过而不是整份拒绝（P3 小项 2）。
+
+    旧实现任一 key 非法就让整份工程打不开，而界面没有修改入口——旧版本（早于
+    exam_id 校验）保存过带空格/中文标点 key 的工程会进入"打不开、也修不了"的
+    锁死状态。现在跳过该条并记录可读告警，工程照常打开；真正的路径穿越仍由
+    `write_temp_banks` 的 `safe_bank_path` 挡住（见 test_security.py）。
+    """
     p = tmp_path / "p.eesproj"
     p.write_text(
         json.dumps(
@@ -539,14 +562,16 @@ def test_load_rejects_path_traversal_bank_key(tmp_path: Path) -> None:
                 "version": 2,
                 "salt": "00" * 16,
                 "students": [1],
-                "bank_paths": {"../../evil": "x.json"},
+                "bank_paths": {"../../evil": "x.json", "good": "good.json"},
                 "sessions": [],
             }
         ),
         encoding="utf-8",
     )
-    with pytest.raises(ValueError, match="题库 ID 非法"):
-        ProjectState.load(p)
+    st = ProjectState.load(p)
+    assert "../../evil" not in st.bank_paths
+    assert st.bank_paths == {"good": "good.json"}
+    assert any("已忽略" in w and "../../evil" in w for w in st.load_warnings), st.load_warnings
 
 
 def test_save_uses_unique_tmp_and_restricts_permissions(tmp_path: Path, monkeypatch) -> None:

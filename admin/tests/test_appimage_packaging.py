@@ -154,7 +154,7 @@ def test_student_appimage_requires_a_current_client(
     ok: bool,
 ) -> None:
     client = tmp_path / "exam-client"
-    client.write_bytes(b"\x7fELF\0EXAMKEY:EMBEDDED")
+    client.write_bytes(b"\x7fELF\0EXAMKEY:PLAIN")
     (tmp_path / "VERSION").write_text("1.2.3\n", encoding="utf-8")
     monkeypatch.setattr(sys, "argv", ["build_appimage", "--student-only", "--client", str(client)])
     monkeypatch.setattr(sys, "platform", "linux")
@@ -186,3 +186,32 @@ def test_student_appimage_requires_a_current_client(
         message = capsys.readouterr().err
         assert "学生模板" in message and "1.2.3" in message and "cargo build" in message
         assert not stub.exists()
+
+
+def test_student_appimage_rejects_embedded_key_client(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """内嵌 K_manifest 的 client 不能当 AppImage 发布模板（与 check-stub 同口径）。
+
+    旧实现按 `(EMBEDDED, PLAIN)` 顺序取第一个命中的标记并**接受**内嵌态：拿"已经
+    打过包的成品"当模板，会把它自带的密钥/行为一起打进 AppImage，而发布模板必须
+    是 PLAIN 公共构建（发布链的 `make-release-zip` / `build_exe` / `check-stub`
+    都明确拒绝 EMBEDDED）。版本号校验不能替代这条密钥状态校验。
+    """
+    client = tmp_path / "exam-client"
+    client.write_bytes(b"\x7fELF\0EXAMKEY:EMBEDDED")
+    (tmp_path / "VERSION").write_text("1.2.3\n", encoding="utf-8")
+    monkeypatch.setattr(sys, "argv", ["build_appimage", "--student-only", "--client", str(client)])
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(build_appimage.platform, "machine", lambda: "x86_64")
+    monkeypatch.setattr(build_appimage.shutil, "which", lambda name: name)
+    monkeypatch.setattr(build_appimage, "ROOT", tmp_path)
+
+    with pytest.raises(SystemExit, match="2"):
+        build_appimage.main()
+    message = capsys.readouterr().err
+    assert "EMBEDDED" in message and "不能作为发布模板" in message
+    assert "cargo build" in message
+    assert not list((tmp_path / "dist").glob("*.AppImage")), "被拒绝的模板不能产出 AppImage"

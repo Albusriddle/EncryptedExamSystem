@@ -404,3 +404,52 @@ def test_save_restores_project_when_replace_fails(tmp_path: Path, monkeypatch) -
 
     assert p.is_file(), "替换失败后旧工程必须回到原位"
     assert ProjectState.load(p).students == [1], "回到原位的应该是上一版内容"
+
+
+def test_check_savable_rejects_non_bool_capture_guard(tmp_path: Path) -> None:
+    """`save()` 会原样写 capture_guard，而 `load()` 对非 bool 直接拒绝。
+
+    "保存成功、重开打不开"正是 `check_savable()` 要挡的场景；界面之外的赋值
+    （脚本/测试夹具）可以绕过类型校验，所以这里补上（P3 小项 5）。
+    """
+    st = ProjectState(students=[1])
+    st.capture_guard = "false"  # type: ignore[assignment]
+    problems = st.check_savable()
+    assert any("capture_guard" in p for p in problems), problems
+    with pytest.raises(ValueError, match="capture_guard"):
+        st.save(tmp_path / "bad.eesproj")
+    assert not (tmp_path / "bad.eesproj").exists()
+
+
+def test_check_savable_rejects_wrong_time_types(tmp_path: Path) -> None:
+    """time.mode / time.max_skew 类型不对时，重开工程会抛异常，必须在写盘前拦住。"""
+    st = ProjectState(students=[1])
+    st.time_mode = 123  # type: ignore[assignment]
+    st.time_max_skew = "300"  # type: ignore[assignment]
+    problems = st.check_savable()
+    assert any("time.mode" in p for p in problems), problems
+    assert any("max_skew" in p for p in problems), problems
+    with pytest.raises(ValueError, match="max_skew"):
+        st.save(tmp_path / "bad.eesproj")
+
+
+def test_load_bank_paths_skips_invalid_key_and_reports(tmp_path: Path) -> None:
+    """旧工程里的非法题库键不能把整份工程锁死，但要如实汇报（P3 小项 2）。"""
+    import json as _json
+
+    p = tmp_path / "p.eesproj"
+    p.write_text(
+        _json.dumps(
+            {
+                "version": 2,
+                "salt": "00" * 16,
+                "students": [1],
+                "bank_paths": {"第一章 选择题": "x.json", "ok-key": "ok.json"},
+                "sessions": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    st = ProjectState.load(p)
+    assert st.bank_paths == {"ok-key": "ok.json"}
+    assert st.load_warnings and "第一章 选择题" in st.load_warnings[0]

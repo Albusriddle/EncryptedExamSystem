@@ -287,12 +287,14 @@ class StudentsTab(QWidget):
         if self.current in (None, UNASSIGNED):
             return
         name = self.current
-        ret = QMessageBox.question(
+        # 删除班级不可撤销（成员保留，但班级名/编号/分组丢失）。危险方向确认
+        # 必须走 confirm_danger()：默认按钮是「否」，避免教师习惯性回车直接删班；
+        # 界面层由 tests/test_ui_widgets.py 的 AST 扫描兜住"裸 QMessageBox.question"。
+        if not confirm_danger(
             self,
             "删除班级",
             f"删除班级「{name}」？\n成员仍会保留在学生名单里，只是不再属于这个班。",
-        )
-        if ret != QMessageBox.StandardButton.Yes:
+        ):
             return
         self.state.remove_class(name)
         self.current = None

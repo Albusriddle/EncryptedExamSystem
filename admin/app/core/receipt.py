@@ -18,8 +18,8 @@ from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
 
+from app.core.fsutil import atomic_write, restrict_permissions
 from app.core.paths import settings_path
-from app.core.secure import atomic_write, restrict_permissions
 
 
 def key_path() -> Path:
@@ -71,10 +71,24 @@ VERIFY_FOREIGN = "foreign"
 VERIFY_MISSING = "missing"
 
 
+def normalize_fingerprint(value: object) -> str:
+    """指纹归一化：去首尾空白 + 统一小写；None/非字符串按空串处理。
+
+    为什么所有比较都必须走这里：界面上显示的指纹是小写十六进制，但老师们经常
+    从手册、聊天记录或别的机器复制成大写。`verification_mode()` 曾经先 `lower()`
+    再判定"是否本机签发人"，而核心的 `verify_receipt_detailed()` 却做区分大小写的
+    比较——于是同一个指纹会同时得到「模式说是本机」与「验证报 untrusted_key」，
+    收卷审计的最后一步被卡住（A-P3-2）。两处必须共用同一个归一化口径。
+    """
+    if value is None:
+        return ""
+    return str(value).strip().lower()
+
+
 def verification_mode(expected_fingerprint: str, local_fingerprint: str | None) -> str:
     """根据"教师输入的可信指纹"与"本机私钥指纹"决定验签模式。"""
-    expected = (expected_fingerprint or "").strip().lower()
-    local = (local_fingerprint or "").strip().lower()
+    expected = normalize_fingerprint(expected_fingerprint)
+    local = normalize_fingerprint(local_fingerprint)
     if not expected:
         return VERIFY_MISSING
     if local and expected == local:
@@ -212,10 +226,11 @@ def verify_receipt_detailed(
     if not isinstance(data, dict) or not data.get("signature") or not data.get("sheets"):
         return False, "malformed"
     pub = data.get("public_key")
+    recorded = normalize_fingerprint(data.get("key_fingerprint"))
     if pub:
         try:
-            fp = fingerprint(public_key=pub)
-            if data.get("key_fingerprint") and fp != data["key_fingerprint"]:
+            fp = normalize_fingerprint(fingerprint(public_key=pub))
+            if recorded and fp != recorded:
                 return False, "fingerprint_mismatch"
         except Exception:  # noqa: BLE001 - 公钥损坏
             return False, "malformed"
@@ -223,10 +238,11 @@ def verify_receipt_detailed(
         pub = public_b64(signer)
     else:
         return False, "missing_public_key"
-    if expected_fingerprint and data.get("key_fingerprint") != expected_fingerprint:
+    expected = normalize_fingerprint(expected_fingerprint)
+    if expected and recorded != expected:
         return False, "untrusted_key"
-    if signer is not None and data.get("key_fingerprint"):
-        if fingerprint(signer=signer) != data["key_fingerprint"]:
+    if signer is not None and recorded:
+        if normalize_fingerprint(fingerprint(signer=signer)) != recorded:
             return False, "wrong_key"
     try:
         Ed25519PublicKey.from_public_bytes(base64.b64decode(pub)).verify(

@@ -312,3 +312,49 @@ def test_no_bare_value_widgets_in_any_ui_module() -> None:
                 if name in banned:
                     offenders.append(f"{path.name}:{node.lineno} {name}()")
     assert not offenders, "发现裸的可调值控件：\n" + "\n".join(offenders)
+
+
+def test_all_qmessagebox_question_calls_pass_default_button() -> None:
+    """静态兜底：整个 `admin/app` 里 `QMessageBox.question` 必须显式传 defaultButton。
+
+    为什么这一层必须存在：Qt 的 4 参 `question(parent, title, text, buttons)` 默认
+    把**第一颗**按钮（Yes|No 里的 Yes）设为默认，教师习惯性回车就会执行删除/覆盖。
+    v1.13.4 把危险确认统一到 `confirm_danger()`（默认 No），但 `StudentsTab.delete_class`
+    漏网，且 `tests/test_confirm.py` 只测了 `confirm_danger` 自身、没有任何测试约束
+    调用点——这正是漏网能一直绿灯的原因（A-P2-1）。本扫描覆盖 `app/**`（含 core）。
+
+    合规写法：5 个位置参数（parent, title, text, buttons, defaultButton）或显式
+    ``defaultButton=...`` 关键字。
+    """
+    import ast
+
+    app_dir = ROOT / "admin" / "app"
+    offenders: list[str] = []
+
+    def _is_qmessagebox_question(node: ast.Call) -> bool:
+        func = node.func
+        if not isinstance(func, ast.Attribute) or func.attr != "question":
+            return False
+        owner = func.value
+        if isinstance(owner, ast.Name):
+            return owner.id == "QMessageBox"
+        # QtWidgets.QMessageBox.question(...)
+        return isinstance(owner, ast.Attribute) and owner.attr == "QMessageBox"
+
+    for path in sorted(app_dir.rglob("*.py")):
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call) or not _is_qmessagebox_question(node):
+                continue
+            has_default_kw = any(kw.arg == "defaultButton" for kw in node.keywords)
+            if has_default_kw or len(node.args) >= 5:
+                continue
+            offenders.append(
+                f"{path.relative_to(ROOT).as_posix()}:{node.lineno}（位置参数 {len(node.args)} 个）"
+            )
+    assert not offenders, (
+        "发现没有显式 defaultButton 的 QMessageBox.question：\n"
+        + "\n".join(offenders)
+        + "\n危险方向请改用 app.ui.confirm.confirm_danger()；普通确认也要显式 "
+        "defaultButton=QMessageBox.StandardButton.No。"
+    )

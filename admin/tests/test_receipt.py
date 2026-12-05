@@ -175,3 +175,40 @@ def test_receipt_key_is_created_with_0600(tmp_path: Path) -> None:
     assert not list(tmp_path.glob("*.tmp")), "创建私钥后不能残留临时文件"
     if os.name != "nt":  # Windows 的 chmod 只切只读位
         assert target.stat().st_mode & 0o777 == 0o600
+
+
+def test_uppercase_fingerprint_is_accepted(tmp_path: Path) -> None:
+    """教师把指纹粘贴成大写时，验签必须照常通过（A-P3-2）。
+
+    根因：`verification_mode()` 先 `lower()` 再判定"是否本机签发人"，而核心
+    `verify_receipt_detailed()` 的指纹比较区分大小写——同一个指纹会同时得到
+    「模式=local」与「untrusted_key / wrong_key」，收卷审计最后一步被误拦。
+    """
+    from app.core.receipt import (
+        VERIFY_LOCAL,
+        fingerprint,
+        normalize_fingerprint,
+        verification_mode,
+        verify_receipt_detailed,
+    )
+
+    sheet = tmp_path / "a.eea"
+    sheet.write_bytes(b"answer-sheet")
+    key = Ed25519PrivateKey.generate()
+    data = build_receipt([(sheet, {"student_id": 1, "session_id": 2})], signer=key)
+    fp = fingerprint(signer=key)
+    entered = f"  {fp.upper()}  "
+
+    assert normalize_fingerprint(entered) == fp
+    # 本机模式判定与核心比较必须共用同一口径
+    assert verification_mode(entered, fp) == VERIFY_LOCAL
+    ok, reason = verify_receipt_detailed(data, signer=key, expected_fingerprint=entered)
+    assert ok and reason == "ok", (ok, reason)
+
+    # 跨机验证（不传本机私钥）同样必须接受大写指纹
+    ok, reason = verify_receipt_detailed(data, expected_fingerprint=fp.upper())
+    assert ok and reason == "ok", (ok, reason)
+
+    # 真的不一致的指纹仍然必须被拒
+    ok, reason = verify_receipt_detailed(data, signer=key, expected_fingerprint="0" * 16)
+    assert not ok and reason == "untrusted_key"

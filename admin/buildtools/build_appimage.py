@@ -167,9 +167,18 @@ def _student_marker(client: Path, version: str) -> bytes:
     data = client.read_bytes()
     if not data.startswith(b"\x7fELF"):
         raise ValueError("学生模板不是 Linux ELF，请在 Linux 重新构建。")
-    marker = next((tag for tag in (b"EXAMKEY:EMBEDDED", b"EXAMKEY:PLAIN") if tag in data), None)
-    if marker is None:
+    if b"EXAMKEY:EMBEDDED" in data:
+        # 内嵌 K_manifest 的 client 是"已经打过包"的成品，不是发布模板：把它当
+        # 模板再打包会让 AppImage 自带密钥（等效泄露 master），或让学生端行为
+        # 与"未打包模板"不一致。AppImage 只接受 PLAIN 学生端（与 check-stub 同口径）。
+        raise ValueError(
+            "学生模板内嵌了密钥（EXAMKEY:EMBEDDED），不能作为发布模板。"
+            "请运行 cargo build --locked --release -p client"
+            "（默认的公共构建，不带编译期密钥）后重试。"
+        )
+    if b"EXAMKEY:PLAIN" not in data:
         raise ValueError("学生模板缺少身份标记，请使用本项目构建的 exam-client。")
+    marker = b"EXAMKEY:PLAIN"
     # 本地与带 --target 的 Cargo 产物可能同时存在。写出 AppImage 前先核对版本，
     # 不能只检查 ELF 魔数或等到成品能运行时才发现版本不对。
     rebuild = "请运行 cargo build --locked --release -p client 后重试。"

@@ -153,16 +153,26 @@ def _load_sessions(raw: object, path: Path) -> list[Session]:
     return out
 
 
-def _load_bank_paths(raw: object, path: Path) -> dict[str, str]:
-    """解析题库路径表：键必须是字符串（exam_id），值必须是字符串路径。"""
+def _load_bank_paths(raw: object, path: Path) -> tuple[dict[str, str], list[str]]:
+    """解析题库路径表：键必须是字符串（exam_id），值必须是字符串路径。
+
+    非法 `exam_id`（旧版本允许空格/中文标点，或有人手改过 JSON）**跳过而不是整份
+    拒绝**：v1.13.4 新增的 `validate_exam_id` 让这类老工程直接打不开，而界面又
+    没有修改入口，等于把教师锁死在"工程打不开、只能手改 JSON"的状态。
+    跳过后工程仍能打开，教师可在「题库」页重新导入并保存新键；真正的路径穿越
+    仍由 `banks_io.write_temp_banks` 的 `safe_bank_path` 挡住，这里只丢弃记录。
+
+    返回 `(有效路径表, 已忽略项的可读描述)`，由 `load()` 转交界面提示。
+    """
     if raw is None:
-        return {}
+        return {}, []
     if not isinstance(raw, dict):
         raise ValueError(
             f"工程文件里的题库路径表格式错误：应为对象，实际是 {type(raw).__name__}。\n"
             f"文件：{path.name}\n请检查 bank_paths 字段，或从备份恢复。"
         )
     out: dict[str, str] = {}
+    ignored: list[str] = []
     from app.core.models import validate_exam_id
 
     for key, value in raw.items():
@@ -176,12 +186,11 @@ def _load_bank_paths(raw: object, path: Path) -> dict[str, str]:
             # 写成 `../../x` 就是路径穿越（P3-16）。导入时已校验过，这里重新挡一次。
             validate_exam_id(key)
         except ValueError as e:
-            raise ValueError(
-                f"工程文件里的题库 ID 非法：{key!r}——{e}。\n"
-                f"文件：{path.name}\n请检查 bank_paths 字段，或从备份恢复。"
-            ) from e
+            # 只丢弃这一条：其它题库继续加载，工程可正常打开（P3 小项 2）。
+            ignored.append(f"{key!r}（{e}）")
+            continue
         out[key] = value
-    return out
+    return out, ignored
 
 
 def _load_roster_modes(raw: object) -> dict[int, str]:
@@ -231,6 +240,9 @@ class ProjectState:
     salt: str = ""
     #: 题库文件的原始路径（保存工程时记录，便于下次重新读取）
     bank_paths: dict[str, str] = field(default_factory=dict)
+    #: 加载时发现但**不致命**的问题（例如旧工程里非法的题库键被跳过）。
+    #: 不写盘、不参与校验：只用于 `MainWindow` 打开工程后如实提示教师。
+    load_warnings: list[str] = field(default_factory=list)
     #: 签名时间令牌（阶段 4.2）
     time_mode: str = "off"
     time_url: str = ""
@@ -733,6 +745,15 @@ class ProjectState:
         for key, value in self.bank_paths.items():
             if not isinstance(key, str) or not isinstance(value, str):
                 problems.append(f"题库路径项非法：{key!r} -> {value!r}（都必须是字符串）")
+        # `save()` 会原样写 capture_guard / time，而 `load()` 对它们的要求比内存宽松：
+        # capture_guard 必须是真 bool、time_max_skew 必须能转 int，否则重开工程直接
+        # 抛异常——但界面之外的赋值（脚本/测试夹具）可以绕过模型校验，所以补上。
+        if not isinstance(self.capture_guard, bool):
+            problems.append(f"capture_guard 必须是 true/false，实际是 {self.capture_guard!r}")
+        if not isinstance(self.time_mode, str):
+            problems.append(f"time.mode 必须是字符串，实际是 {type(self.time_mode).__name__}")
+        if isinstance(self.time_max_skew, bool) or not isinstance(self.time_max_skew, int):
+            problems.append(f"time.max_skew 必须是整数，实际是 {type(self.time_max_skew).__name__}")
         return problems
 
     def save(self, path: Path, passphrase: str | None = None) -> bool:
@@ -865,7 +886,13 @@ class ProjectState:
             classes=_load_classes(data.get("classes", []), path),
         )
         st.sessions = _load_sessions(data.get("sessions", []), path)
-        st.bank_paths = _load_bank_paths(data.get("bank_paths", {}), path)
+        st.bank_paths, ignored_paths = _load_bank_paths(data.get("bank_paths", {}), path)
+        if ignored_paths:
+            st.load_warnings.append(
+                f"已忽略 {len(ignored_paths)} 条非法题库路径："
+                + "；".join(ignored_paths)
+                + "。这些题库需要重新导入后才能打包。"
+            )
         st.session_roster_modes = _load_roster_modes(data.get("session_roster_modes"))
         t = data.get("time") or {}
         if not isinstance(t, dict):

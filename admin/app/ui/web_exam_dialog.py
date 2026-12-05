@@ -642,13 +642,22 @@ class WebExamDialog(QDialog):
         lines += [str(i) for i in ids]
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
-            from app.core.secure import atomic_write
+            from app.core.fsutil import atomic_write
 
             atomic_write(path, ("\n".join(lines) + "\n").encode("utf-8"))
-        except OSError as exc:
+        except Exception as exc:  # noqa: BLE001 - 名单写不进去不能拦住启动
             # 名单写不进去（只读盘 / 权限 / 路径是文件）不能拦住启动：服务本身还能用，
             # 只是监考页看不到「谁还没进来」。静默失败会更糟——老师会以为名单生效了。
-            self._log_gui(f"⚠ 监考名单写入失败：{path}（{exc}）→ 监考页只显示已登录的学生")
+            #
+            # 为什么连 ImportError 一起兜：v1.13.4 曾把文件写入绑到强依赖
+            # `cryptography` 的 app.core.secure，打包漏带该模块时 ImportError 会从
+            # `start_server` 槽里抛出，网页考试服务直接起不来（与"名单失败不影响启动"
+            # 的设计相反）。现在写盘已挪到零第三方依赖的 app.core.fsutil，但仍保留
+            # 兜底，避免以后再把通用写盘绑回加密模块。
+            self._log_gui(
+                f"⚠ 监考名单写入失败：{path}（{type(exc).__name__}: {exc}）"
+                "→ 监考页只显示已登录的学生"
+            )
             self._roster_path = None
             return None
         self._roster_path = path
