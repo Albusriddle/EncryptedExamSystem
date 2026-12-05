@@ -6,11 +6,50 @@
 - 命令行：`exam-builder`（打包、校验、导出 PIN、考后看原卷、校验答题卡）
 - 学生端：`exam-client`（单 exe，双击运行，按场次与网络时间解锁）
 
-> 当前版本 **1.13.5**。Release 正文由 `scripts/release_body.py` 从本文件提取
+> 当前版本 **1.13.6**。Release 正文由 `scripts/release_body.py` 从本文件提取
 > **当前版本那一节**，因此 `## 更新摘要（vX.Y.Z）` 小节必须存在且唯一。
 >
-> **记录范围**：本文件从 **v0.14.0** 起逐版本记录（共 84 个版本，最新在前）；
+> **记录范围**：本文件从 **v0.14.0** 起逐版本记录（共 85 个版本，最新在前）；
 > 更早版本（v0.13.2 及以前）未逐条整理，需要时查 `git tag` 与 `git log`。
+
+## 更新摘要（v1.13.6）
+
+**修复发布链在 tag 上误判"缺少 Rust 产物"，并把 v1.13.5 的关窗修复正式发布**
+
+> 本版**产品代码与 v1.13.5 相同**（关窗确认修复，见下一节），只修发布链自身的测试定位问题。
+> 容器格式（v8）、答题卡格式（`EESANS02` / v2）、时间门禁、抽题与判分口径均不变；
+> R-01～R-06 六条已接受风险仍然成立、没有修复。
+
+### 1. 为什么会有 v1.13.6
+
+v1.13.5 的 tag 工作流在 `build-windows` 的「管理端测试」一步失败：两条**跨语言一致性**用例
+（用真 `exam-builder` 校验 Python 端规则）在发布 runner 上被判定为"本机没有产物"而跳过，
+`skipped` 从 9 变成 11，触发 `run-admin-tests.sh` 的跳过数基线（≤9）→ 发布中断，未生成任何 Release 资产。
+
+根因：这两条用例只在 `target/release/` 找二进制，而 release 工作流用
+`cargo build --release --target x86_64-pc-windows-msvc` 构建，产物在
+`target/x86_64-pc-windows-msvc/release/`。于是"发布前最后一道检查"反而没跑。
+
+### 2. 修复
+
+- 新增 `_release_bin()`：同时识别 `target/release/` 与 `target/<triple>/release/`（与仓库各脚本同口径，
+  `target/release` 优先），找不到才跳过；
+- 新增布局回归用例 `test_release_bin_finds_triple_target_layout`：钉住"只有 triple 产物"
+  「两种布局并存」两种情形，避免以后再被发布 runner 的路径差异骗过去；
+- 因此 **v1.13.6 的发布链会真正跑这两条跨语言用例**（不再以 skip 掩盖）。
+
+### 3. 与 v1.13.5 的关系
+
+- v1.13.5 的 tag 已推送，但其自动化 Release 失败、**没有任何发布资产**；
+- **请使用 v1.13.6**：它的产品代码包含 v1.13.5 的全部内容（关窗确认修复），发布链完整通过；
+- 按仓库规则（AGENTS §1）不改写已推送 tag，故新增 v1.13.6 而不是重推 v1.13.5。
+
+### 4. 验证
+
+- `cargo test --workspace` → **661 passed**（builder 36 / client 252 / common 182 / server 191）；
+- pytest → **659 passed + 9 skipped**（JUnit tests=668、0 失败）；新增用例实跑通过；
+- 前端 **68/68**；`verify-embed` 18 项；`preflight` 非 `--full` 28 项通过 + 1 项跳过（`--full` 33 项）；
+- ruff / clippy / fmt 全绿；CI 9/9；tag 工作流 `release-gate` + `build-windows` 全绿后产出 4 件资产。
 
 ## 更新摘要（v1.13.5）
 
