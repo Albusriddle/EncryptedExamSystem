@@ -49,7 +49,13 @@ v1.13.5 的 tag 工作流在 `build-windows` 的「管理端测试」一步失�
 - `cargo test --workspace` → **661 passed**（builder 36 / client 252 / common 182 / server 191）；
 - pytest → **659 passed + 9 skipped**（JUnit tests=668、0 失败）；新增用例实跑通过；
 - 前端 **68/68**；`verify-embed` 18 项；`preflight` 非 `--full` 28 项通过 + 1 项跳过（`--full` 33 项）；
-- ruff / clippy / fmt 全绿；CI 9/9；tag 工作流 `release-gate` + `build-windows` 全绿后产出 4 件资产。
+- ruff / clippy / fmt 全绿；CI 9/9；tag 工作流 `release-gate` 与 `build-windows`（构建、全量测试、
+  管理端测试、打包、发布）全部通过并产出 4 件资产；
+- **补充说明（发布后如实记录）**：该 tag 的工作流最后一步「发布后回验资产」因脚本 bug 失败——
+  它解析 `SHA256SUMS.txt` 时没有剥掉 `sha256sum` 二进制模式的 `*` 前缀，把下载地址拼成
+  `.../*文件名` 而 404。**4 件资产本身完全正确**：维护者已按同一清单逐件下载并核对 SHA-256
+  （`ExamAdmin-v1.13.6-windows.zip` / `exam-builder.exe` / `stub-template.exe` 三件全部一致）。
+  该脚本 bug 已在 `d825eeb` 修复，后续版本的发布后回验会正常通过。
 
 ## 更新摘要（v1.13.5）
 
