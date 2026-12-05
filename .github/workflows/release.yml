@@ -319,6 +319,11 @@ jobs:
             || { echo "✗ 线上 SHA256SUMS.txt 与本地不一致"; exit 1; }
           while read -r want name; do
             [ -n "${name:-}" ] || continue
+            # `sha256sum *` 在部分 coreutils 上按二进制模式输出 `hash *file`，星号**不是**
+            # 文件名的一部分；不剥掉会把下载地址拼成 `.../*file` → 404，导致发布后回验
+            # 永远失败（v1.13.6 实踩：资产其实全部正确，只因这一步挂了整条工作流）。
+            name="${name#\*}"
+            [ -n "$name" ] || continue
             fetch "$BASE/$name" "$name"
             echo "$want  $name" | sha256sum -c - \
               || { echo "✗ $name SHA-256 与 SHA256SUMS.txt 不一致"; exit 1; }
