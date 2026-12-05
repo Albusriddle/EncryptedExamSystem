@@ -10,6 +10,12 @@
 //! 不存在"GUI 能用但 CLI 挂了"或反过来的情况。
 
 // release 构建不弹控制台窗口；debug 保留控制台便于看日志。
+//
+// **CLI 可见性（P3，文档化不修）**：发布版是 `windows_subsystem = "windows"`，
+// 没有控制台，`--reset-submission` 的每行输出默认看不见——教师必须重定向
+// stdout（教师手册 §8.7 的 `*> reset.log` 兜底）。不引入 `AttachConsole`
+// 是因为它会改变 GUI 启动行为（在资源管理器里双击时也可能附到父控制台并
+// 影响窗口生命周期），收益只是"命令行输出更显眼"，不值得动发布形态。
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod capture_guard;
@@ -21,9 +27,40 @@ mod keys;
 mod markdown;
 mod nav;
 mod paths;
+mod single_instance;
 mod submission_ledger;
 mod welcome;
 mod workflow;
+
+/// 诊断开关只存在于 debug 构建（AGENTS §5：所有 `EES_*` 必须经这里访问）。
+///
+/// 这些开关曾长期在发布版里生效：`EES_AUTOLOGIN` 可免输学号、
+/// `EES_DEBUG_*` 可把内部状态写到任意路径。它们不构成越权
+/// （时间门禁照常执行），但把测试钩子留在发给学生的二进制里不合适。
+///
+/// 集中放在 crate 根，而不是各模块各写一份：`gui` / `welcome` / `capture_guard`
+/// 三处曾经各有一段 `std::env::var`，靠人肉记住"要包 cfg"不可靠（P3）。
+#[cfg(debug_assertions)]
+pub(crate) fn diag_env<T: std::str::FromStr>(key: &str) -> Option<T> {
+    std::env::var(key)
+        .ok()
+        .and_then(|v| v.trim().parse::<T>().ok())
+}
+
+#[cfg(not(debug_assertions))]
+pub(crate) fn diag_env<T: std::str::FromStr>(_key: &str) -> Option<T> {
+    None
+}
+
+#[cfg(debug_assertions)]
+pub(crate) fn diag_path(key: &str) -> Option<std::path::PathBuf> {
+    std::env::var_os(key).map(std::path::PathBuf::from)
+}
+
+#[cfg(not(debug_assertions))]
+pub(crate) fn diag_path(_key: &str) -> Option<std::path::PathBuf> {
+    None
+}
 
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
@@ -119,6 +156,36 @@ fn wants_cli(args: &[String]) -> bool {
     args.iter().any(|a| a.starts_with('-'))
 }
 
+/// 第二个实例的提示（P1）。
+///
+/// release 是 `windows_subsystem = "windows"`、没有控制台：只 `eprintln!` 的话
+/// 学生看到的就是"双击没反应"。Windows 上必须弹系统消息框；其它平台打 stderr。
+fn show_already_running() {
+    let text = "本机已经有一个学生端窗口在运行。\n\n\
+                请回到那个窗口继续作答（不要开两个窗口，两边会互相覆盖答题卡）。\n\
+                如果找不到那个窗口，请按 Alt+Tab 切换，或先关闭本程序再重新打开。";
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            MB_ICONINFORMATION, MB_OK, MB_SETFOREGROUND, MessageBoxW,
+        };
+        let wide = |s: &str| -> Vec<u16> { s.encode_utf16().chain(std::iter::once(0)).collect() };
+        let text = wide(text);
+        let title = wide("学生端已在运行");
+        // SAFETY: 两个宽字符串都以 NUL 结尾且在调用期间存活；hwnd=null 表示无父窗口。
+        unsafe {
+            MessageBoxW(
+                std::ptr::null_mut(),
+                text.as_ptr(),
+                title.as_ptr(),
+                MB_OK | MB_ICONINFORMATION | MB_SETFOREGROUND,
+            );
+        }
+    }
+    #[cfg(not(windows))]
+    eprintln!("⚠ {text}");
+}
+
 fn main() -> Result<()> {
     install_broken_pipe_guard();
     // 触碰标记常量，确保它被链接进二进制（builder 依赖它判断 stub 状态）。
@@ -139,6 +206,24 @@ fn main() -> Result<()> {
         if !args.is_empty() {
             eprintln!("⚠ 忽略非选项参数：{args:?}（以图形界面启动）");
         }
+        // P1：单实例互斥。必须持有到进程结束（`_instance_lock` 不能提前 drop）：
+        // 两个 GUI 实例会共用同一张答题卡并互相覆盖，双击两次是真实操作。
+        // 取锁失败（用户数据目录只读等）只警告不阻断——辅助保护不能变成新的
+        // "考场打不开卷"原因。
+        let _instance_lock = match single_instance::default_lock_path() {
+            Some(path) => match single_instance::InstanceLock::acquire(&path) {
+                Ok(Some(lock)) => Some(lock),
+                Ok(None) => {
+                    show_already_running();
+                    return Ok(());
+                }
+                Err(e) => {
+                    eprintln!("⚠ 无法创建单实例锁（不影响启动）：{e}");
+                    None
+                }
+            },
+            None => None,
+        };
         let opts = UnlockOpts::default();
         return gui::run(opts).map_err(|e| anyhow::anyhow!("GUI 启动失败: {e}"));
     }
@@ -387,7 +472,8 @@ fn collect_reset_targets(
 struct ResetScanPlan {
     /// 要检查的答题卡目录（去重、保持顺序）。
     sheet_dirs: Vec<PathBuf>,
-    /// `sheet_dirs` 是否来自显式 `--answers-dir`（否则界面上必须警告「未检查答题卡目录」）。
+    /// `sheet_dirs` 是否来自显式 `--answers-dir`
+    /// （否则界面上必须警告「只检查了推断目录、可能漏清」）。
     answers_dir_explicit: bool,
 }
 
@@ -434,10 +520,14 @@ fn reset_scan_plan(
     }
 }
 
-/// 校验并归一化 `--fingerprint`：接受前 8 位（手册示例）或完整 64 位，
-/// 返回去掉空白后的原值（匹配统一走 `submission_ledger` 的短指纹比较）。
+/// 校验并归一化 `--fingerprint`：只接受前 8 位（手册示例）或完整 64 位。
+///
+/// - 统一转小写：试卷指纹是小写 hex，教师从别处复制来的大写不应静默匹配失败；
+/// - **长度只允许 8 或 64**：旧实现接受 8–64 位任意长度，9–63 位的"半截输入"
+///   会被静默当成 8 位处理（实际匹配走 `fingerprint_short` 的前 8 位），
+///   与"按完整指纹精确重置"的语义不符（P3）。
 fn normalize_fingerprint_arg(raw: &str) -> Result<String> {
-    let text = raw.trim();
+    let text = raw.trim().to_ascii_lowercase();
     anyhow::ensure!(
         !text.is_empty(),
         "--fingerprint 不能为空：请给试卷指纹前 8 位或完整 64 位"
@@ -447,16 +537,12 @@ fn normalize_fingerprint_arg(raw: &str) -> Result<String> {
         "--fingerprint 必须是十六进制字符（0-9/a-f），实际 {text:?}"
     );
     anyhow::ensure!(
-        text.len() >= 8,
-        "--fingerprint 至少给前 8 位（实际 {} 位）",
+        text.len() == 8 || text.len() == 64,
+        "--fingerprint 只接受前 8 位（例如 91d70557）或完整 64 位；实际 {} 位。\
+         完整的 64 位指纹会按完整值精确匹配，前 8 位按短指纹匹配。",
         text.len()
     );
-    anyhow::ensure!(
-        text.len() <= 64,
-        "--fingerprint 最长 64 位（实际 {} 位）",
-        text.len()
-    );
-    Ok(text.to_string())
+    Ok(text)
 }
 
 /// 逐字段合并重置结果。
@@ -476,6 +562,21 @@ fn merge_clear_report(
     dst.errors.extend(src.errors);
     dst.remaining.extend(src.remaining);
     dst.checked.extend(src.checked);
+}
+
+/// 去重且保持首次出现顺序（CLI「已检查范围」用）。
+///
+/// `clear()` 会按位置分多次调用（用户数据目录 / 注册表 / 每个答题卡目录各一次），
+/// 同一次重置里同一位置只会出现一次；但去重后打印可以防止将来合并逻辑变化
+/// 导致同一行重复出现，教师读范围时不会误以为检查了多处。
+fn dedup_labels(labels: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for label in labels {
+        if !out.contains(label) {
+            out.push(label.clone());
+        }
+    }
+    out
 }
 
 /// 教师重置本机提交账本（一机一次提交）。
@@ -556,7 +657,7 @@ fn run_reset_submission_to(cli: &Cli, out: &mut String) -> Result<()> {
         out,
         "提交账本重置（教师操作）：只删除账本，不会删除答题卡。"
     );
-    let _ = writeln!(out, "检查范围：");
+    let _ = writeln!(out, "扫描计划（按参数/推断）：");
     match crate::paths::user_data_dir() {
         Some(dir) => {
             let _ = writeln!(out, "  ① 用户数据目录：{}", dir.join("submitted").display());
@@ -597,11 +698,17 @@ fn run_reset_submission_to(cli: &Cli, out: &mut String) -> Result<()> {
             };
             let _ = writeln!(out, "  ③ 推断的答题卡目录：{}（{source}）", dir.display());
         }
-        // 显式警告：不允许让「删了 2 处 + 复查干净」的假象把教师带偏。
-        let _ = writeln!(out, "⚠ 未检查答题卡目录：未指定 --answers-dir。");
+        // P3：旧文案写「⚠ 未检查答题卡目录」——紧跟在「推断的答题卡目录：…」后面，
+        // 自相矛盾（这些目录其实都扫了），教师会误判成"目录没查"。
+        // 真正要提醒的是：**没有显式指定**，只覆盖了推断目录，可能漏掉同目录隐藏账本。
         let _ = writeln!(
             out,
-            "  答题卡同目录的隐藏账本可能漏清；若答题卡在考试包目录（例如 D:\\考试包），\
+            "⚠ 未显式指定 --answers-dir：只检查了以上推断目录，\
+             答题卡同目录的隐藏账本可能漏清。"
+        );
+        let _ = writeln!(
+            out,
+            "  若答题卡在考试包目录（例如 D:\\考试包），\
              请加 --answers-dir \"<考试包目录>\" 再执行一次。"
         );
     }
@@ -646,13 +753,24 @@ fn run_reset_submission_to(cli: &Cli, out: &mut String) -> Result<()> {
         }
 
         let _ = writeln!(out);
+        // P2：**实际**检查过的位置来自 `ClearReport.checked`（每次 clear 都会记录），
+        // 去重后打印。旧实现只在这里把配置手的目录再列一遍，`checked` 字段成了
+        // 死数据；更糟的是「复查」说法与真实扫描范围可能对不上。
+        let checked = dedup_labels(&merged.checked);
+        let _ = writeln!(out, "已检查范围（实际，共 {} 处）：", checked.len());
+        for label in &checked {
+            let _ = writeln!(out, "  · {label}");
+        }
         let _ = writeln!(
             out,
             "重置范围：学生 {} · 场次 #{}",
             target.student, target.session
         );
         if let Some(fp) = &fingerprint {
-            let _ = writeln!(out, "  试卷指纹过滤：{fp}（前 8 位或完整指纹均可）");
+            let _ = writeln!(
+                out,
+                "  试卷指纹过滤：{fp}（8 位=按短指纹匹配；64 位=按完整指纹精确匹配）"
+            );
         }
         for sheet in scanned.iter().filter(|sheet| sheet.target == *target) {
             let _ = writeln!(
@@ -710,7 +828,7 @@ fn run_reset_submission_to(cli: &Cli, out: &mut String) -> Result<()> {
                 let _ = writeln!(
                     out,
                     "  复查：已检查的位置内已无该学生/场次的提交账本\
-                     （⚠ 未检查答题卡目录，见上方警告）。"
+                     （⚠ 未显式指定 --answers-dir，见上方警告）。"
                 );
             }
         } else {
@@ -726,7 +844,7 @@ fn run_reset_submission_to(cli: &Cli, out: &mut String) -> Result<()> {
             if !plan.answers_dir_explicit {
                 let _ = writeln!(
                     out,
-                    "  注：以上仅覆盖已检查的位置；答题卡目录未检查（见上方警告）。"
+                    "  注：以上仅覆盖已检查的位置；未显式指定答题卡目录（见上方警告）。"
                 );
             }
         }
@@ -1104,6 +1222,90 @@ mod reset_submission_tests {
 
     // ------------------------------------------------ CLI stdout 回归（P1-5 / C-P2-2/6）
 
+    /// P3：`--fingerprint` 只接受 8 或 64 位十六进制，并统一小写。
+    ///
+    /// 旧实现接受 8–64 位任意长度：9–63 位的半截输入会被静默当成 8 位匹配，
+    /// 与"按完整指纹精确重置"的语义不符。
+    #[test]
+    fn fingerprint_arg_accepts_only_8_or_64_lower_hex() {
+        assert_eq!(normalize_fingerprint_arg(" 91D70557 ").unwrap(), "91d70557");
+        assert_eq!(
+            normalize_fingerprint_arg(&"AB12CD34".repeat(8)).unwrap(),
+            "ab12cd34".repeat(8),
+            "完整 64 位必须接受并转小写"
+        );
+
+        for bad in [
+            "91d7055".to_string(),                    // 7 位太短
+            "91d705571".to_string(),                  // 9 位半截
+            "91d70557".to_string() + &"a".repeat(55), // 63 位半截
+            "g1d70557".to_string(),                   // 非 hex
+            "  ".to_string(),                         // 空
+        ] {
+            let err = normalize_fingerprint_arg(&bad)
+                .expect_err("非法长度/字符必须报错")
+                .to_string();
+            assert!(err.contains("--fingerprint"), "报错要指出是哪个参数：{err}");
+        }
+        // 恰好 64 位但含非 hex：也必须拒绝。
+        assert!(normalize_fingerprint_arg(&("z".repeat(64))).is_err());
+    }
+
+    /// P2：CLI 的「已检查范围」必须来自 `ClearReport.checked`（实际检查的位置），
+    /// 而不是把配置手的目录再列一遍。
+    #[test]
+    fn reset_stdout_lists_actual_checked_scope() {
+        let root = tmp("stdout-checked-scope");
+        let answers = root.join("answers");
+        std::fs::create_dir_all(&answers).unwrap();
+        let km = write_kmanifest(&root);
+        let out = run_stdout(&[
+            "--reset-submission",
+            "--kmanifest-file",
+            km.to_str().unwrap(),
+            "--student",
+            "9999999206",
+            "--session",
+            "9",
+            "--answers-dir",
+            answers.to_str().unwrap(),
+        ]);
+        assert!(out.contains("已检查范围（实际"), "{out}");
+        assert!(
+            out.contains(&format!("· 答题卡目录：{}", answers.display())),
+            "实际范围必须含答题卡目录：\n{out}"
+        );
+        if let Some(data) = crate::paths::user_data_dir() {
+            assert!(
+                out.contains(&format!(
+                    "· 用户数据目录：{}",
+                    data.join("submitted").display()
+                )),
+                "实际范围必须含用户数据目录：\n{out}"
+            );
+        }
+        if cfg!(windows) {
+            assert!(
+                out.contains("· 注册表") && out.contains("HKCU\\Software\\EncryptedExamSystem"),
+                "Windows 上实际范围必须含注册表：\n{out}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 去重保持顺序：同一位置重复出现时只打印一次。
+    #[test]
+    fn dedup_labels_keeps_first_order() {
+        let labels = vec![
+            "a".to_string(),
+            "b".to_string(),
+            "a".to_string(),
+            "c".to_string(),
+            "b".to_string(),
+        ];
+        assert_eq!(dedup_labels(&labels), vec!["a", "b", "c"]);
+    }
+
     /// 跑一次重置并收集**用户可见 stdout**（断言输出与磁盘一致）。
     fn run_stdout(args: &[&str]) -> String {
         let parsed = cli(args);
@@ -1162,7 +1364,11 @@ mod reset_submission_tests {
         assert_eq!(plan.sheet_dirs, vec![PathBuf::from("C:/ees-reset")]);
     }
 
-    /// 没有 `--answers-dir`：必须显式警告「未检查答题卡目录」，复查不得说「本机已无账本」。
+    /// 没有 `--answers-dir`：必须显式警告「只检查了推断目录、可能漏清」，
+    /// 复查不得说「本机已无账本」。
+    ///
+    /// P3：旧文案「⚠ 未检查答题卡目录」紧跟「推断的答题卡目录：…」自相矛盾
+    /// （那些目录其实扫了），这里断言的是修正后的事实陈述。
     #[test]
     fn reset_stdout_warns_when_answers_dir_missing() {
         let root = tmp("stdout-no-answers-dir");
@@ -1177,10 +1383,21 @@ mod reset_submission_tests {
             "7",
         ]);
         assert!(
-            out.contains("未检查答题卡目录"),
-            "必须显式警告范围不完整：\n{out}"
+            out.contains("未显式指定 --answers-dir"),
+            "必须显式警告只覆盖了推断目录：\n{out}"
         );
-        assert!(out.contains("检查范围"), "必须列出真正检查的位置：\n{out}");
+        assert!(
+            out.contains("可能漏清"),
+            "警告要说明漏清风险（不能只写「未检查」）：\n{out}"
+        );
+        assert!(
+            !out.contains("未检查答题卡目录"),
+            "不能再说「未检查答题卡目录」——推断目录确实被检查了：\n{out}"
+        );
+        assert!(
+            out.contains("已检查范围（实际"),
+            "必须列出真正检查的位置（来自 ClearReport.checked）：\n{out}"
+        );
         assert!(
             !out.contains("本机已无提交账本"),
             "只检查了部分位置时不能写「本机已无」：\n{out}"
@@ -1193,7 +1410,7 @@ mod reset_submission_tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// 显式 `--answers-dir`：不再出现「未检查答题卡目录」，并列出答题卡目录。
+    /// 显式 `--answers-dir`：不再出现漏清警告，并列出答题卡目录。
     #[test]
     fn reset_stdout_explicit_answers_dir_lists_scope_without_warning() {
         let root = tmp("stdout-explicit");
@@ -1212,7 +1429,7 @@ mod reset_submission_tests {
             answers.to_str().unwrap(),
         ]);
         assert!(
-            !out.contains("未检查答题卡目录"),
+            !out.contains("未显式指定 --answers-dir"),
             "显式给了目录就不该再警告：\n{out}"
         );
         assert!(
@@ -1220,7 +1437,16 @@ mod reset_submission_tests {
                 "答题卡目录：{}（--answers-dir）",
                 answers.display()
             )),
-            "检查范围必须列出显式答题卡目录：\n{out}"
+            "扫描计划必须列出显式答题卡目录：\n{out}"
+        );
+        // P2：实际检查范围来自 ClearReport.checked，必须包含答题卡目录。
+        assert!(
+            out.contains("已检查范围（实际"),
+            "必须打印实际检查范围：\n{out}"
+        );
+        assert!(
+            out.contains(&format!("· 答题卡目录：{}", answers.display())),
+            "实际检查范围必须来自报告（含答题卡目录）：\n{out}"
         );
     }
 
@@ -1267,7 +1493,7 @@ mod reset_submission_tests {
         assert!(out.contains("已删除"), "{out}");
         assert!(out.contains("共删除 1 处"), "{out}");
         assert!(
-            out.contains("未检查答题卡目录"),
+            out.contains("未显式指定 --answers-dir"),
             "仍要提醒老师显式确认答题卡目录：\n{out}"
         );
         let _ = std::fs::remove_dir_all(&root);
@@ -1441,5 +1667,49 @@ mod reset_submission_tests {
             "必须明确重置不支持 --master-file：{err}"
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod diag_env_policy_tests {
+    /// AGENTS §5：所有 `EES_*` 环境变量 MUST 经 `diag_env` / `diag_path`
+    /// （`#[cfg(debug_assertions)]`），不能在模块里直接 `std::env::var("EES_...")`。
+    ///
+    /// 生产侧真正的闸门是 `diag_env`/`diag_path` 的 release 空实现；这里用源码扫描
+    /// 守住"又有人图省事直接读环境变量"的回归（这次审阅发现 GUI/欢迎窗/截屏防护
+    /// 三处各写了一份）。
+    #[test]
+    fn ees_env_vars_only_go_through_diag_helpers() {
+        // 只扫这三个业务模块：本次审阅发现 GUI/欢迎窗/截屏防护各写了一份直接读取。
+        // main.rs 是 diag_env/diag_path 的定义处，本身不读任何 EES_*。
+        for (name, src) in [
+            ("gui.rs", include_str!("gui.rs")),
+            ("welcome.rs", include_str!("welcome.rs")),
+            ("capture_guard.rs", include_str!("capture_guard.rs")),
+        ] {
+            for needle in [
+                "std::env::var(\"EES_",
+                "std::env::var_os(\"EES_",
+                "std::env::var (\"EES_",
+            ] {
+                assert!(
+                    !src.contains(needle),
+                    "{name} 里直接读取 EES_* 环境变量（{needle}）：必须改走 diag_env/diag_path"
+                );
+            }
+        }
+    }
+
+    /// `diag_env` 在未设置时必须返回 `None`（不会把空值当成配置）。
+    #[test]
+    fn missing_diag_env_is_none() {
+        assert!(
+            crate::diag_env::<u64>("EES_THIS_VAR_MUST_NEVER_BE_SET_IN_TESTS").is_none(),
+            "未设置的环境变量必须返回 None"
+        );
+        assert!(
+            crate::diag_path("EES_THIS_PATH_MUST_NEVER_BE_SET_IN_TESTS").is_none(),
+            "未设置的诊断路径必须返回 None"
+        );
     }
 }

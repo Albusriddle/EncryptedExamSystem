@@ -408,8 +408,15 @@ pub fn render_code_editor(
             });
     });
 
+    // 旧实现在这里 `expect("代码编辑器必须渲染一次")`：当前 egui 一定执行
+    // ScrollArea 闭包，所以不可达；但它是**渲染线程上唯一一个输入无关的 panic 路径**，
+    // egui 升级/布局提前返回就会让考场里的程序崩溃（P3）。兜底分配一个空 Response，
+    // 绝不 panic（这个 Response 只被调用方用于 `changed()`，占位不会误报修改）。
+    let response =
+        response.unwrap_or_else(|| ui.allocate_response(egui::Vec2::ZERO, egui::Sense::hover()));
+
     CodeEditorOutcome {
-        response: response.expect("代码编辑器必须渲染一次"),
+        response,
         chosen_language,
     }
 }
@@ -443,7 +450,7 @@ pub fn display_name(lang: &str) -> String {
 mod tests {
     use super::*;
 
-    fn run_ui(f: impl FnOnce(&egui::Ui)) {
+    fn run_ui(f: impl FnOnce(&mut egui::Ui)) {
         let mut f = Some(f);
         let ctx = egui::Context::default();
         let input = egui::RawInput {
@@ -599,5 +606,43 @@ mod tests {
                 "语言 {lang} 缺少界面显示名"
             );
         }
+    }
+
+    /// P3：渲染末尾曾经 `expect("代码编辑器必须渲染一次")`，是生产 panic 路径。
+    /// 三种边界输入（未限制语言 / 只读 / 超过高亮上限的超长文本）都必须安全渲染。
+    #[test]
+    fn renders_safely_for_edge_inputs() {
+        // 1) 空允许语言 + 无题干围栏：显示"未选择"，不 panic。
+        let mut text = String::new();
+        let mut response_ok = false;
+        run_ui(|ui| {
+            let outcome = render_code_editor(ui, &mut text, true, 1, &[], None, "题干没有围栏");
+            let _ = outcome.response;
+            response_ok = outcome.chosen_language.is_none();
+        });
+        assert!(response_ok, "渲染必须安全返回（不能 panic）");
+
+        // 2) 只读（已交卷/回看）：仍然渲染，不改内容。
+        let code = "def f():\n    return 1\n".to_string();
+        let mut text = code.clone();
+        run_ui(|ui| {
+            let outcome =
+                render_code_editor(ui, &mut text, false, 2, &["python".to_string()], None, "");
+            assert!(outcome.chosen_language.is_none());
+        });
+        assert_eq!(text, code, "只读渲染不能改动文本");
+
+        // 3) 超过 HIGHLIGHT_MAX_BYTES（走"不高亮、只等宽文本"分支）：不 panic。
+        let long = "x".repeat(80) + "\n";
+        let mut text = long.repeat((HIGHLIGHT_MAX_BYTES / long.len()) + 64);
+        assert!(
+            text.len() > HIGHLIGHT_MAX_BYTES,
+            "用例必须超过高亮上限：{}",
+            text.len()
+        );
+        run_ui(|ui| {
+            let outcome = render_code_editor(ui, &mut text, true, 3, &[], None, "");
+            assert!(outcome.chosen_language.is_none());
+        });
     }
 }

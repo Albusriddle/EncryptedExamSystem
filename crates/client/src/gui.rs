@@ -19,32 +19,9 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 
-/// 诊断开关只存在于 debug 构建。
-///
-/// 这些开关曾长期在发布版里生效：`EES_AUTOLOGIN` 可免输学号、
-/// `EES_DEBUG_*` 可把内部状态写到任意路径。它们不构成越权
-/// （时间门禁照常执行），但把测试钩子留在发给学生的二进制里不合适。
-#[cfg(debug_assertions)]
-fn diag_env<T: std::str::FromStr>(key: &str) -> Option<T> {
-    std::env::var(key)
-        .ok()
-        .and_then(|v| v.trim().parse::<T>().ok())
-}
-
-#[cfg(not(debug_assertions))]
-fn diag_env<T: std::str::FromStr>(_key: &str) -> Option<T> {
-    None
-}
-
-#[cfg(debug_assertions)]
-fn diag_path(key: &str) -> Option<std::path::PathBuf> {
-    std::env::var_os(key).map(std::path::PathBuf::from)
-}
-
-#[cfg(not(debug_assertions))]
-fn diag_path(_key: &str) -> Option<std::path::PathBuf> {
-    None
-}
+// 诊断开关统一在 crate 根定义（`main.rs` 的 `diag_env` / `diag_path`）：AGENTS §5 要求
+// 所有 `EES_*` 都经它们访问，模块内再各写一份 `std::env::var` 容易漏掉 cfg 闸门（P3）。
+use crate::{diag_env, diag_path};
 
 use crate::nav::NavState;
 use crate::welcome::Welcome;
@@ -207,6 +184,16 @@ pub struct ExamApp {
     reveal_rx: Option<Receiver<Result<(), String>>>,
     /// 在途请求的启动时刻（用于超时提示，不再用锁）。
     reveal_started: Option<Instant>,
+    /// 在途「打开文件夹」后台线程的句柄：线程结束后 join 回收（P2）。
+    ///
+    /// 旧实现只丢 `reveal_rx`，线程线程/句柄只增不减；Shell 卡死时每次点击
+    /// 都会再起一个永不返回的线程。现在最多只有一个在途线程，且完成即回收。
+    reveal_handle: Option<std::thread::JoinHandle<()>>,
+    /// 「打开文件夹」已进入**终态**（超时或后台线程异常退出，P2）。
+    ///
+    /// 终态后不再自动重试（每张卡仍只尝试一次）、不再每 100ms 请求重绘；
+    /// 学生改用「复制路径」手动打开（按钮仍可用，只给可行动提示）。
+    reveal_abandoned: bool,
     /// 交卷/到点收卷已冻结、但还没成功写提交账本（#4）。
     ///
     /// 只在**交卷成功落盘后**写账本：账本用来拦住"删卡重考"，若卡都没写成功就
@@ -224,6 +211,12 @@ pub struct ExamApp {
     /// （v1.13.3 C-P2-1）。学生根本来不及看到旧答案被备份到了哪里。
     /// 只在学生点「知道了」或换卷（重新解锁）时清空。
     startup_notice: Option<String>,
+    /// 找不到可写答题卡目录：**常驻**红色横幅（不可点掉，P2）。
+    ///
+    /// v1.13.4 把该提示放进可关闭的 `startup_notice`：学生点「知道了」后整场
+    /// 再没有任何「答案不会落盘」的标识，只有交卷/到点页才再次提示（可能已经来不及）。
+    /// 独立布尔字段 + 常驻横幅：直到重新解锁时真的找到可写路径才清除。
+    sheet_dir_missing: bool,
     /// 「复制路径」成功后的确认反馈（P3-10）。
     ///
     /// 旧实现点了没有任何反馈，学生无法确认剪贴板里是路径而不是旧内容。
@@ -311,9 +304,12 @@ impl ExamApp {
             post_submit_revealed: false,
             reveal_rx: None,
             reveal_started: None,
+            reveal_handle: None,
+            reveal_abandoned: false,
             ledger_pending: false,
             ledger_error: None,
             startup_notice: None,
+            sheet_dir_missing: false,
             copy_notice: None,
             auto_reveal_missing: false,
             close_guard: CloseGuard::default(),
@@ -401,88 +397,35 @@ impl ExamApp {
                         ));
                         migrate_legacy_sheet(path, &legacy);
 
-                        let mut chosen = path.clone();
-                        // 读文件本身可能瞬时失败（杀软扫描/网络共享抖动）：先重试 1–2 次，
-                        // 一次失败就当「损坏」改名备份并新建空卡会把好卡变成空卷（C-P3-1）。
-                        let mut read_failed = false;
-                        let mut restored = match read_file_with_retry(path) {
-                            Ok(bytes) => common::answer_sheet::open(&unlocked.k_manifest, &bytes)
-                                .ok()
-                                .filter(|s| {
-                                    s.paper_fingerprint == paper_fp
-                                        && s.student_id == unlocked.student_id
-                                        && s.session_id == unlocked.session_id
-                                        && s.qids == expected_qids
-                                }),
-                            Err(_) => {
-                                read_failed = true;
-                                None
-                            }
-                        };
-                        if restored.is_none()
-                            && let Some(rec) = find_recovered_sheet(path)
-                        {
-                            let candidate = read_file_with_retry(&rec)
-                                .ok()
-                                .and_then(|b| {
-                                    common::answer_sheet::open(&unlocked.k_manifest, &b).ok()
-                                })
-                                .filter(|s| {
-                                    s.paper_fingerprint == paper_fp
-                                        && s.student_id == unlocked.student_id
-                                        && s.session_id == unlocked.session_id
-                                        && s.qids == expected_qids
-                                });
-                            if candidate.is_some() {
-                                // 继续写回 recovered 文件，避免覆盖仍损坏的原卡。
-                                chosen = rec;
-                                restored = candidate;
-                            }
-                        }
-                        if restored.is_none() && path.exists() {
-                            // 换卷/换包/损坏时旧卡不能默默丢掉：备份名唯一，绝不覆盖已有备份。
-                            let mut bak = path.with_extension("eea.bak");
-                            let mut n = 0u32;
-                            while bak.exists() {
-                                n += 1;
-                                bak = path.with_extension(format!("eea.bak.{n}"));
-                            }
-                            if let Err(e) = std::fs::rename(path, &bak) {
-                                // 备份失败时不能再写回原路径，改用新文件保留原卡；
-                                // recovered 也必须递增，不能覆盖上次留下的文件。
-                                let mut recovered = path.with_extension("eea.recovered");
-                                let mut r = 0u32;
-                                while recovered.exists() {
-                                    r += 1;
-                                    recovered = path.with_extension(format!("eea.recovered.{r}"));
-                                }
-                                chosen = recovered;
-                                self.startup_notice = Some(format!(
-                                    "原有答题卡无法读取，且备份失败：{e}\n原文件保持不动：{}",
-                                    path.display()
-                                ));
-                            } else {
-                                // 区分「读不了」与「解密/校验不过」：两种情况下一步不同
-                                // （前者可重开程序或稍后再试，后者要监考人工处理）。
-                                let reason = if read_failed {
-                                    "原有答题卡读取失败（已重试多次，可能被安全软件或共享目录占用）"
-                                } else {
-                                    "原有答题卡无法解密（可能来自别的试卷、或文件已损坏）"
-                                };
-                                self.startup_notice =
-                                    Some(format!("{reason}，已备份到：{}", bak.display()));
-                            }
-                        }
-                        save_path = Some(chosen);
+                        // 读文件本身可能瞬时失败（杀软扫描/网络共享抖动）：重试 1–2 次
+                        // 再判"损坏"（C-P3-1）。恢复来源与写回路径的一致性由
+                        // `restore_sheet_with` 统一保证（P0：曾经把恢复结果写进内层
+                        // 同名变量，答案被静默丢弃，首帧空卡覆盖 `.recovered`）。
+                        let outcome = restore_sheet_with(
+                            path,
+                            &unlocked.k_manifest,
+                            unlocked.student_id,
+                            unlocked.session_id,
+                            &paper_fp,
+                            &expected_qids,
+                            read_file_with_retry,
+                            |from: &Path, to: &Path| std::fs::rename(from, to),
+                        );
+                        restored = outcome.sheet;
+                        save_path = outcome.save_path;
+                        self.startup_notice = outcome.notice;
+                        // 这次真的拿到了可写路径：常驻「不会落盘」横幅必须消失
+                        // （只有重新解锁且找到可写路径才可能走到这里）。
+                        self.sheet_dir_missing = false;
                     }
                     None => {
                         // 没有可写目录：**不要**偷偷写到当前目录（开始菜单启动时那是
                         // System32，写不进去），更不要静默——学生必须知道答案不会落盘。
-                        self.startup_notice = Some(
-                            "找不到可写的答题卡目录，本次作答不会落盘；\
-                             请把客户端放到可写目录，或设置 LOCALAPPDATA / XDG_DATA_HOME。"
-                                .to_string(),
-                        );
+                        //
+                        // P2：用独立字段 + 常驻横幅，**不能**放进可点掉的
+                        // `startup_notice`（学生点「知道了」后整场就再也看不到）。
+                        self.sheet_dir_missing = true;
+                        self.startup_notice = None;
                     }
                 };
                 // #8 换目录恢复：学生把 exe 挪到别处（重新下载到桌面/换机器目录）后，
@@ -508,6 +451,11 @@ impl ExamApp {
                         save_path = Some(found_path);
                     }
                     restored = Some(sheet);
+                }
+                // 有任何可写落点（期望路径，或从其它目录找回的卡路径）就不该再喊
+                // 「不会落盘」：学生之后每次保存都会写进这个路径。
+                if save_path.is_some() {
+                    self.sheet_dir_missing = false;
                 }
                 // #4「一机一次提交」：必须在创建新空卡之前查账本。
                 // **恢复出的卡也会被查**（submitted=false 时）：学生删掉已交卷的卡后，
@@ -566,9 +514,10 @@ impl ExamApp {
                         now,
                     ),
                 });
-                // 诊断用：EES_ANSWER="0=B,1=AC" 预填答案，仅供自动化验证（release 不含）
+                // 诊断用：EES_ANSWER="0=B,1=AC" 预填答案，仅供自动化验证（release 不含）。
+                // 统一经 crate::diag_env（debug 构建才生效），见 main.rs 的注释。
                 #[cfg(debug_assertions)]
-                if let Ok(spec) = std::env::var("EES_ANSWER")
+                if let Some(spec) = crate::diag_env::<String>("EES_ANSWER")
                     && let Some(sh) = self.sheet.as_mut()
                 {
                     {
@@ -582,9 +531,10 @@ impl ExamApp {
                     }
                 }
                 // 新建/恢复后立即落盘：万一学生答了两题就断电，磁盘上也有一份
-                // 诊断用：EES_SUBMIT=1 直接冻结，验证"交卷后页面"（release 不含）
+                // 诊断用：EES_SUBMIT=1 直接冻结，验证"交卷后页面"（release 不含）。
+                // 经 crate::diag_env 访问：只要变量存在就算设置（与旧行为一致）。
                 #[cfg(debug_assertions)]
-                if std::env::var("EES_SUBMIT").is_ok()
+                if crate::diag_env::<String>("EES_SUBMIT").is_some()
                     && let Some(sh) = self.sheet.as_mut()
                 {
                     sh.freeze(now_or_wall_clock(Some(now)));
@@ -616,6 +566,9 @@ impl ExamApp {
                 self.auto_reveal_missing = false;
                 self.reveal_rx = None;
                 self.reveal_started = None;
+                // 换卷/重登：上一张卡的「已放弃」终态不再适用于新卡（P2）。
+                // 旧线程的句柄留着由 reap_reveal_thread 在完成时回收，不阻塞这里。
+                self.reveal_abandoned = false;
                 // C-P3-2：恢复出**已交卷**卡时补写一次账本（幂等）：上次运行可能只写进了
                 // 隐藏文件（用户目录/注册表失败），不补写的话学生删卡后重启仍能重考。
                 // 放在 ledger_pending 上由 save_sheet_now 成功后 flush，失败会常驻告警。
@@ -679,7 +632,19 @@ impl eframe::App for ExamApp {
         // 否则自动定位的失败原因要等下一次输入事件才显示得出来。
         self.poll_reveal(ctx);
 
-        // 欢迎弹窗置顶绘制；关闭时把焦点还给学号输入框
+        // 题干图片超过解析缓存预算时只给**一次**明确降级说明（P2）：
+        // 不缓存只会变卡，但学生看到"卡"会以为程序坏了。放进可关闭的 startup_notice：
+        // 它是一条信息，不是需要整场盯着的状态。
+        if let Some(msg) = crate::markdown::take_cache_degraded_notice() {
+            self.startup_notice = Some(msg.to_string());
+        }
+
+        // 欢迎弹窗置顶绘制；关闭时把焦点还给学号输入框。
+        //
+        // P3：必须在 show 之前记下"本帧开始时是否开着"——show 会消费本帧 Enter/Esc
+        // 并在同一帧把弹窗关掉；用 show 之后的 `is_open()` 做守卫恒为 false，
+        // 防穿透守卫等于没有（学生按 Enter 关弹窗时会顺手发起登录）。
+        let welcome_was_open = self.welcome.is_open();
         if self.welcome.show(ctx) {
             self.focus_pending = true;
         }
@@ -720,14 +685,22 @@ impl eframe::App for ExamApp {
         // Esc = 继续考试：对话框必须有键盘退路（退出是危险动作，不绑回车）。
         self.close_guard.cancel_on_escape(ctx);
         if self.close_guard.asking {
-            match render_close_confirm(ctx) {
-                Some(true) => {
-                    // 先确认再保存：确认框关掉后本帧就会发 Close，下一帧窗口已关闭。
+            let choice = render_close_confirm(ctx, self.close_guard.exit_failure.as_deref());
+            match choice {
+                Some(CloseConfirmChoice::Continue) => self.close_guard.cancel(),
+                // P1：先保存；只有真的保存成功才关窗。失败时**不关窗**，确认框
+                // 转入失败态显示原因，并给出「重试保存 / 仍然退出（可能丢失）」。
+                Some(CloseConfirmChoice::Exit | CloseConfirmChoice::RetrySave) => {
+                    if self.try_save_before_exit() {
+                        self.close_guard.confirm_exit();
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                }
+                // 学生看过失败原因后明确选择承担丢失风险：不再保存，直接关窗。
+                Some(CloseConfirmChoice::ExitAnyway) => {
                     self.close_guard.confirm_exit();
-                    self.save_sheet_now();
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
-                Some(false) => self.close_guard.cancel(),
                 None => {}
             }
         }
@@ -749,6 +722,13 @@ impl eframe::App for ExamApp {
             if keep {
                 self.startup_notice = Some(text);
             }
+        }
+        // 找不到可写答题卡目录：**常驻**红色横幅（P2、不可点掉）。
+        // 放在 startup_notice 之后：即使旧卡备份告警也在，这条也永远在。
+        if self.sheet_dir_missing {
+            egui::TopBottomPanel::top("sheet_dir_missing").show(ctx, |ui| {
+                render_sheet_dir_missing_banner(ui);
+            });
         }
         // 切屏审计告警是独立面板：与答题卡保存成功/失败互不影响（见字段注释）。
         if let Some(err) = &self.focus_audit_error {
@@ -904,9 +884,11 @@ impl eframe::App for ExamApp {
                     let enter_student = resp.lost_focus() && pressed_enter;
                     let enter_pin = pin_resp.lost_focus() && pressed_enter;
 
-                    if (clicked || enter_student || enter_pin) && !self.welcome.is_open() {
+                    if should_submit_login(clicked, enter_student || enter_pin, welcome_was_open) {
                         // 欢迎弹窗打开时，Enter/Esc 由弹窗消费；不能让登录框同时收到
                         // 回车提交（否则学生"关弹窗"会顺手发起登录，见 UX P3）。
+                        // 守卫用的是**本帧开始前**的弹窗状态（welcome_was_open），
+                        // 不能用 show 之后的 is_open()：那一帧弹窗已经被 Enter 关掉了。
                         submit = Some((input.clone(), pin.clone()));
                     }
 
@@ -1123,7 +1105,10 @@ impl eframe::App for ExamApp {
                 // 到点收卷：直接关掉试卷与题号卡，避免"时间到了还能看题"。
                 let mut card_rect = egui::Rect::NOTHING;
                 let mut panel_rect = egui::Rect::NOTHING;
-                let mut no_review = false;
+                // 到点收卷页不提供回看（review_available=false）：这个出参只是
+                // `render_locked` 的统一签名占位，**不读取**。叫 `_` 开头避免
+                // 读者误以为到点页支持回看（P3：旧变量名 `no_review` 是死变量）。
+                let mut review_request_ignored = false;
                 // 答题卡路径与冻结后的切屏次数都要在收卷页醒目展示（#2/#3）。
                 // 路径用 clone：闭包里还要 `&mut self.folder_error`，避免和 `self` 的
                 // 其它字段借用打架。
@@ -1150,7 +1135,7 @@ impl eframe::App for ExamApp {
                         now,
                         LockedMode::Expired,
                         false,
-                        &mut no_review,
+                        &mut review_request_ignored,
                         sheet_path.as_deref(),
                         focus_lost,
                         frozen,
@@ -1442,6 +1427,15 @@ impl eframe::App for ExamApp {
     }
 }
 
+/// 登录提交守卫（P3，纯函数便于单测）。
+///
+/// 欢迎弹窗打开时，Enter/Esc 由弹窗消费（关弹窗），**同一帧不能同时发起登录**。
+/// 判据必须是"本帧开始前弹窗是否开着"，不是 `welcome.show()` 之后的 `is_open()`：
+/// show 会在同一帧把弹窗关掉，旧守卫因此恒为真（防穿透实际无效）。
+fn should_submit_login(clicked: bool, enter: bool, welcome_was_open: bool) -> bool {
+    (clicked || enter) && !welcome_was_open
+}
+
 /// 登录学号输入 → 学号（或**可行动**的错误文案）。
 ///
 /// 旧实现把空输入、超长数字、非数字全报成「学号必须是纯数字」，学生不知道
@@ -1600,20 +1594,37 @@ const COPY_PATH_OK: &str = "✓ 已复制路径（可粘贴到提交页）";
 /// 启动诊断告警的确认按钮（学生点掉后才清空，见 `startup_notice` 字段注释）。
 const STARTUP_NOTICE_ACK: &str = "知道了";
 
+/// 读答题卡文件的重试总次数（首次 + 2 次重试，P1）。
+///
+/// 杀软扫描/共享目录抖动的瞬时占用通常在 100ms 内消失；只试一次就判"损坏"会
+/// 触发改名备份 + 新建空卡，把好卡变成空卷。抽成常量便于单测守住"至少 3 次"。
+const READ_ATTEMPTS: usize = 3;
+
 /// 读答题卡文件；瞬时失败重试 1–2 次（C-P3-1）。
 ///
 /// 杀软扫描、网络共享目录抖动、U 盘短暂占用都会让一次 `std::fs::read` 失败。
 /// 旧实现直接把它当「损坏」→ 改名备份 + 新建空卡，学生当场看到的是空卷
 /// （数据虽在 `.bak`，但考场里没人会去找）。
 fn read_file_with_retry(path: &Path) -> std::io::Result<Vec<u8>> {
-    const ATTEMPTS: usize = 3;
+    read_with_retry(READ_ATTEMPTS, || std::fs::read(path))
+}
+
+/// 重试框架：读取动作由调用方注入，便于单测「第 2 次成功」「3 次全失败」。
+///
+/// 单独抽出来是因为真实文件系统没法稳定制造"第一次失败、第二次成功"，
+/// 而这条保护最容易写成"永远只试一次"却测不出来。
+fn read_with_retry<F>(attempts: usize, mut read: F) -> std::io::Result<Vec<u8>>
+where
+    F: FnMut() -> std::io::Result<Vec<u8>>,
+{
+    let attempts = attempts.max(1);
     let mut last: Option<std::io::Error> = None;
-    for attempt in 0..ATTEMPTS {
-        match std::fs::read(path) {
+    for attempt in 0..attempts {
+        match read() {
             Ok(bytes) => return Ok(bytes),
             Err(e) => {
                 last = Some(e);
-                if attempt + 1 < ATTEMPTS {
+                if attempt + 1 < attempts {
                     std::thread::sleep(Duration::from_millis(40));
                 }
             }
@@ -1673,6 +1684,29 @@ fn render_startup_notice(ui: &mut egui::Ui, notice: &str) -> bool {
     ack
 }
 
+/// 找不到可写答题卡目录时的**常驻**横幅文案（P2）。
+const SHEET_DIR_MISSING_BANNER: &str = "⚠ 本次作答不会落盘：找不到可写的答题卡目录。\
+     请立即举手联系监考；在解决之前不要关闭窗口（关闭后答案会丢失）。";
+
+/// 常驻「不会落盘」红色横幅（P2）。
+///
+/// 与 [`render_startup_notice`] 的区别：这里**没有「知道了」按钮**——"答案不落盘"
+/// 是整场考试都必须可见的状态，不是一次性通知。旧实现放进可点掉的 `startup_notice`，
+/// 学生点「知道了」后整场再没有任何标识（交卷/到点页才再次提示，往往已经来不及）。
+fn render_sheet_dir_missing_banner(ui: &mut egui::Ui) {
+    egui::Frame::none()
+        .fill(egui::Color32::from_rgb(255, 228, 228))
+        .inner_margin(egui::Margin::symmetric(10.0, 8.0))
+        .show(ui, |ui| {
+            ui.add(egui::Label::new(
+                egui::RichText::new(SHEET_DIR_MISSING_BANNER)
+                    .size(14.0)
+                    .strong()
+                    .color(egui::Color32::from_rgb(200, 40, 40)),
+            ));
+        });
+}
+
 /// 考试进行中关窗是否需要二次确认（U-P2-4，纯函数便于单测）。
 ///
 /// 只有「试卷阶段 + 未到结束时间 + 未交卷」才拦：已交卷/到点收卷后关窗不影响考试，
@@ -1706,13 +1740,36 @@ enum CloseFrame {
 /// （真实用户报障："弹窗里的确认退出按钮点击无效"）。
 ///
 /// `allowed` 一旦置位就放行：自己发出的 Close 不会再被自己取消。
+///
+/// ## 为什么还要 `exit_failure`（P1）
+///
+/// 「退出考试」承诺"本次作答会保存到答题卡"，但磁盘满/目录只读/U 盘拔出时
+/// 保存会失败。旧实现仍无条件关窗：学生以为交上了，实际丢掉最近一段作答。
+/// 现在保存失败不关窗，确认框转入失败态（显示原因 + 「重试保存」/「仍然退出」），
+/// 失败原因放在这里由渲染层显示——`save_error` 红条在面板层，会被确认框遮罩盖住。
+///
+/// ## 为什么 `allowed` 需要复位（P3）
+///
+/// 正常情况下放行后窗口立刻关闭；但平台/eframe 异常时可能没关成。旧实现
+/// `allowed=true` 永不复位，之后学生再按 Alt+F4 就不再确认（直接退出、丢作答）。
+/// 放行后连续若干帧都**没有**关闭请求，说明窗口没关，复位闩锁重新要求确认。
 #[derive(Debug, Default)]
 struct CloseGuard {
     /// 学生已确认退出：后续任何关闭请求都直接放行。
     allowed: bool,
     /// 确认框正在显示。
     asking: bool,
+    /// 已确认退出但保存失败的原因；`Some` 时确认框渲染失败态（P1）。
+    exit_failure: Option<String>,
+    /// 放行后连续没有关闭请求的帧数（用于复位闩锁，P3）。
+    allow_frames: u8,
 }
+
+/// 放行后多少帧都没有关闭请求，就认为"窗口没关成"，复位闩锁重新要求确认。
+///
+/// 取 3 帧：eframe 把 `ViewportCommand::Close` 变成下一帧的 `ViewportEvent::Close`
+/// 只需 1 帧，留 2 帧余量避免把正常关闭误判成"没关成"。
+const CLOSE_ALLOW_GRACE_FRAMES: u8 = 3;
 
 impl CloseGuard {
     /// 处理一帧的关窗请求。`need_confirm` = 当前是否属于"考试进行中"。
@@ -1720,49 +1777,114 @@ impl CloseGuard {
         // 弹窗期间学生交卷/到点：确认框必须自动收起，不能留一个骗人的对话框。
         if self.asking && !need_confirm {
             self.asking = false;
+            self.exit_failure = None;
         }
         if !close_requested {
+            // 放行之后窗口却没关（平台/eframe 异常）：复位闩锁，否则之后
+            // Alt+F4 会直接退出、不再要求确认（P3）。
+            if self.allowed {
+                self.allow_frames = self.allow_frames.saturating_add(1);
+                if self.allow_frames >= CLOSE_ALLOW_GRACE_FRAMES {
+                    self.allowed = false;
+                    self.allow_frames = 0;
+                }
+            }
             return CloseFrame::None;
         }
         // 已确认退出（或本来就不需要确认）→ 放行，不再取消。
         if self.allowed || !need_confirm {
+            self.allow_frames = 0;
             return CloseFrame::AllowClose;
         }
         self.asking = true;
         CloseFrame::AskToConfirm
     }
 
-    /// 学生点了「退出考试」。
+    /// 学生点了「退出考试」（或「仍然退出（可能丢失）」）。
     fn confirm_exit(&mut self) {
         self.allowed = true;
         self.asking = false;
+        self.exit_failure = None;
+        self.allow_frames = 0;
     }
 
     /// 学生点了「继续考试」/ 按了 Esc。
     fn cancel(&mut self) {
         self.asking = false;
+        self.exit_failure = None;
+    }
+
+    /// 学生点了「退出考试」但保存失败：留在本页，确认框转入失败态（P1）。
+    fn block_exit(&mut self, reason: String) {
+        self.asking = true;
+        self.exit_failure = Some(reason);
     }
 
     /// 确认框里按 Esc = 继续考试（退出是危险动作，不绑回车，但必须有键盘退路）。
     fn cancel_on_escape(&mut self, ctx: &egui::Context) -> bool {
         if self.asking && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             self.asking = false;
+            self.exit_failure = None;
             return true;
         }
         false
     }
 }
 
+/// 点「退出考试」后的判定（P1，纯函数便于单测）：`Ok(())` = 可以关窗；
+/// `Err(原因)` = 不关窗，确认框显示原因并给出「重试保存 / 仍然退出」。
+///
+/// 判据必须是**保存结果**，而不是"尝试过保存"：
+/// - 没有答题卡路径（无可写目录）：答案只在内存里，关窗就是丢；
+/// - `sheet_dirty` 仍为 true：防抖窗口内的作答还没落盘；
+/// - `save_error` 非空：写盘明确失败（磁盘满/只读/U 盘拔出）。
+fn exit_after_save_decision(
+    sheet_path_present: bool,
+    dirty: bool,
+    save_error: Option<&str>,
+) -> Result<(), String> {
+    if sheet_path_present && !dirty && save_error.is_none() {
+        return Ok(());
+    }
+    Err(save_error.map(str::to_string).unwrap_or_else(|| {
+        if sheet_path_present {
+            "最近一次作答还没有写入答题卡（写入被占用或中断）。".to_string()
+        } else {
+            "找不到可写的答题卡目录：本次作答没有落盘。".to_string()
+        }
+    }))
+}
+
 /// 关窗确认框的标题与正文（测试与界面共用同一份文案，避免只测纯函数、界面漏接）。
 const CLOSE_CONFIRM_TITLE: &str = "确认退出考试？";
-const CLOSE_CONFIRM_BODY: &str = "退出后本次作答会保存到答题卡，但考试时间不会暂停，\
+const CLOSE_CONFIRM_BODY: &str = "退出前会先保存本次作答到答题卡；保存成功才会关闭窗口。考试时间不会暂停，\
                                  重新打开需要再输入学号（剩余时间照常计算）。";
 
-/// 关窗二次确认框。返回 `Some(true)` = 学生确认退出，`Some(false)` = 取消，`None` = 还在选。
+/// 保存失败后「仍然退出」按钮的文案：必须把后果写出来。
+const EXIT_ANYWAY_LABEL: &str = "仍然退出（可能丢失）";
+
+/// 关窗确认框返回的学生选择（P1）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CloseConfirmChoice {
+    /// 继续考试（留在本页）。
+    Continue,
+    /// 正常退出：先保存，成功才关窗。
+    Exit,
+    /// 上次保存失败后点「重试保存」：再保存一次，成功才关窗。
+    RetrySave,
+    /// 学生明确接受丢失：不再保存，直接关窗。
+    ExitAnyway,
+}
+
+/// 关窗二次确认框。返回 `None` = 还在选。
 ///
 /// 先铺一层全屏遮罩：确认期间必须把弹窗背后的点击吸掉，否则学生可能点到「交卷」
 /// 之类的按钮（旧实现没有遮罩，弹窗只是"浮在上面"）。
-fn render_close_confirm(ctx: &egui::Context) -> Option<bool> {
+///
+/// `blocked` 非空 = 上一次「退出考试」保存失败，确认框切换为失败态：
+/// 显示失败原因 + 「重试保存」/「仍然退出（可能丢失）」/「继续考试」。
+/// 失败原因必须显示在这里——顶部 `save_error` 红条在面板层，会被本遮罩盖住。
+fn render_close_confirm(ctx: &egui::Context, blocked: Option<&str>) -> Option<CloseConfirmChoice> {
     let screen = ctx.screen_rect();
     egui::Area::new(egui::Id::new("close_confirm_scrim"))
         .order(egui::Order::Middle)
@@ -1781,22 +1903,51 @@ fn render_close_confirm(ctx: &egui::Context) -> Option<bool> {
         .resizable(false)
         .order(egui::Order::Foreground)
         .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
-        .show(ctx, |ui| {
-            ui.label(CLOSE_CONFIRM_BODY);
-            ui.add_space(10.0);
-            ui.horizontal(|ui| {
-                if ui.button("继续考试").clicked() {
-                    result = Some(false);
-                }
-                if ui
-                    .button(
-                        egui::RichText::new("退出考试").color(egui::Color32::from_rgb(200, 60, 60)),
-                    )
-                    .clicked()
-                {
-                    result = Some(true);
-                }
-            });
+        .show(ctx, |ui| match blocked {
+            None => {
+                ui.label(CLOSE_CONFIRM_BODY);
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if ui.button("继续考试").clicked() {
+                        result = Some(CloseConfirmChoice::Continue);
+                    }
+                    if ui
+                        .button(
+                            egui::RichText::new("退出考试")
+                                .color(egui::Color32::from_rgb(200, 60, 60)),
+                        )
+                        .clicked()
+                    {
+                        result = Some(CloseConfirmChoice::Exit);
+                    }
+                });
+            }
+            Some(reason) => {
+                ui.colored_label(
+                    egui::Color32::from_rgb(200, 60, 60),
+                    egui::RichText::new("保存失败：现在退出会丢失最近一段作答。").strong(),
+                );
+                ui.add_space(4.0);
+                ui.add(egui::Label::new(egui::RichText::new(reason).monospace().size(12.0)).wrap());
+                ui.add_space(10.0);
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button("继续考试").clicked() {
+                        result = Some(CloseConfirmChoice::Continue);
+                    }
+                    if ui.button(RETRY_SAVE_LABEL).clicked() {
+                        result = Some(CloseConfirmChoice::RetrySave);
+                    }
+                    if ui
+                        .button(
+                            egui::RichText::new(EXIT_ANYWAY_LABEL)
+                                .color(egui::Color32::from_rgb(200, 60, 60)),
+                        )
+                        .clicked()
+                    {
+                        result = Some(CloseConfirmChoice::ExitAnyway);
+                    }
+                });
+            }
         });
     result
 }
@@ -1815,7 +1966,9 @@ enum AutoRevealDecision {
 /// 纯函数：决定进入锁定页时是否自动复制路径 / 打开答题卡文件夹。
 ///
 /// 门禁顺序很重要：
-/// - **未冻结**（例如超限拒绝冻结的到点页）不能自动复制/弹窗——页面上连路径区块都没有；
+/// - **未冻结**（例如超限拒绝冻结的到点页）不能自动复制/弹窗：C-P3-3 起这类页面
+///   会显示「答题卡位置（供监考处理）」路径，但那只是给人看的现场信息，不是交卷结果；
+///   自动复制/弹资源管理器会让学生误以为"已经交上了"；
 /// - **未 durable 落盘**不能动作：路径只是"打算写到这里"，复制出去会误导监考；
 ///   等学生点「重试保存」成功后的下一帧再自然触发；
 /// - **平台不支持**（macOS 等）直接 Wait：自动定位只是加分项，把"不支持"当错误弹出来
@@ -1868,13 +2021,42 @@ const REVEAL_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// 当前是否可以发起「打开所在文件夹」请求（纯函数便于单测）。
 ///
-/// 没有在途请求 → 可以；有在途请求但已超过 `REVEAL_TIMEOUT` → 可以（放弃卡住的那次）；
+/// 没有在途请求 → 可以；有在途请求但已超过 `REVEAL_TIMEOUT` → 可以（用于决定
+/// 提示文案：此时 `poll_reveal` 下一帧会把它置为「已放弃」终态，不再重发）。
 /// 否则不可以（给出「正在打开」反馈，不能静默吞点击）。
 fn reveal_request_allowed(busy: bool, waited: Option<Duration>) -> bool {
     if !busy {
         return true;
     }
     waited.is_some_and(|d| d >= REVEAL_TIMEOUT)
+}
+
+/// 在途等待的下一步动作（P2，纯函数便于单测）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RevealWait {
+    /// 继续每 100ms 轮询（等后台线程完成）。
+    Poll,
+    /// 超时：进入「已放弃」终态，停止高频重绘、不再自动重试。
+    Abandon,
+}
+
+/// 在途超过 [`REVEAL_TIMEOUT`] 就放弃（Shell/资源管理器卡死时不能永远 10Hz 重绘）。
+fn reveal_wait_action(waited: Option<Duration>) -> RevealWait {
+    match waited {
+        Some(d) if d >= REVEAL_TIMEOUT => RevealWait::Abandon,
+        _ => RevealWait::Poll,
+    }
+}
+
+/// 回收已结束的后台线程句柄（P2；纯函数便于单测）。
+///
+/// 只在 `is_finished()` 为真时 join：对仍在运行的线程 join 会把渲染线程卡死。
+fn reap_finished_thread(handle: &mut Option<std::thread::JoinHandle<()>>) {
+    if handle.as_ref().is_some_and(|h| h.is_finished())
+        && let Some(handle) = handle.take()
+    {
+        let _ = handle.join();
+    }
 }
 
 /// 锁定页的答题卡路径区块：大字标题 + 等宽可换行完整路径 + 操作按钮。
@@ -2567,8 +2749,13 @@ fn render_answer_inputs(
                     sense,
                 );
                 // 键盘可用性（P2-9 / UX P3）：`Sense::click()` 的控件在 egui 里可聚焦，
-                // Tab 能到达；再用 Space/Enter 激活，并画一个焦点环，键盘用户才看得出
-                // 当前选中的是哪一个选项。鼠标故障/无鼠标考生否则只能干瞪眼。
+                // Tab 能到达；再画一个焦点环，键盘用户才看得出当前聚焦的是哪一个选项。
+                //
+                // 关于 `activated_by_key`：egui 0.29 在 `context.rs` 里已经会把
+                // 「有焦点 + Space/Enter」转成 `fake_primary_click`，`Response::clicked()`
+                // 本身就包含它（已对照 egui 0.29.1 源码核实）。这里保留显式分支是
+                // **防御性冗余**：若 egui 升级后改变该行为，键盘作答仍然可用；
+                // 不要因为"看起来重复"就删掉，除非同时补一条真实键盘事件的行为测试。
                 let activated_by_key = resp.has_focus()
                     && ui.input(|i| {
                         i.key_pressed(egui::Key::Space) || i.key_pressed(egui::Key::Enter)
@@ -2668,6 +2855,8 @@ fn render_answer_inputs(
             if item.qtype == "essay" || item.qtype == "code" {
                 let is_code = item.qtype == "code";
                 let mut text = sheet.answers[idx].clone().unwrap_or_default();
+                // 粘贴截断提示要拿"输入框处理本帧事件之前"的字数（P3）。
+                let chars_before = text.chars().count();
                 let mut chosen_language = None;
                 let resp = if is_code {
                     // 学生已选语言（若有）要在渲染前取出，避免与后面的可变借用冲突。
@@ -2707,6 +2896,16 @@ fn render_answer_inputs(
                     && sheet.set_chosen_language(&qid, &lang, now_unix)
                 {
                     changed = true;
+                }
+                // P3：char_limit 对粘贴是**静默截断**——学生看不到后半段没进去。
+                // 只在本输入框有焦点时提示（本帧的粘贴事件才会落到它身上）。
+                if resp.has_focus() {
+                    let events = ui.input(|i| i.events.clone());
+                    if let Some(notice) =
+                        paste_notice_for_frame(is_code, true, &events, chars_before)
+                    {
+                        ui.colored_label(egui::Color32::from_rgb(190, 120, 0), notice);
+                    }
                 }
                 let value = if is_code {
                     code_value(&text)
@@ -2761,20 +2960,75 @@ fn render_answer_inputs(
 /// 问答题答案上限：防止单题把答题卡撑爆；与网页端、README/教师手册口径一致。
 const ESSAY_MAX_CHARS: usize = 5000;
 
-/// 是否已达问答题字符上限（计数变红 + 显示「超出部分不会保存」，C-P2-5）。
+/// 是否已达问答题字符上限（计数变红，C-P2-5）。
+///
+/// 注意边界语义：`== 5000` 是**刚好达到**上限、内容完整保存，不是"超出"。
+/// 文案由 [`essay_counter_text`] 分 `==` 与 `>` 两种说法（P3）。
 fn essay_at_limit(chars: usize) -> bool {
     chars >= ESSAY_MAX_CHARS
 }
 
-/// 问答题的计数文案：`N/5000 字符`；到上限时明确说明超出部分不会被保存。
+/// 问答题的计数文案：`N/5000 字符`；到上限时明确说明后续输入不会被保存。
 ///
 /// 旧实现只显示 `N 字符`，学生粘贴 6000 字后界面看不出问题，保存时却被静默截断。
+/// 旧文案在**恰好 5000** 时说「超出部分不会保存」——此时并没有超出，属措辞错误（P3）。
 fn essay_counter_text(chars: usize) -> String {
-    if essay_at_limit(chars) {
-        format!("{chars}/{ESSAY_MAX_CHARS} 字符（已达上限：超出部分不会保存，请自行删减）")
+    if chars > ESSAY_MAX_CHARS {
+        format!("{chars}/{ESSAY_MAX_CHARS} 字符（已超过上限：超出部分不会保存，请先删减）")
+    } else if chars == ESSAY_MAX_CHARS {
+        format!("{chars}/{ESSAY_MAX_CHARS} 字符（已达上限：再输入的内容不会保存）")
     } else {
         format!("{chars}/{ESSAY_MAX_CHARS} 字符")
     }
+}
+
+/// 本帧粘贴事件里的总字符数。
+fn pasted_char_count(events: &[egui::Event]) -> usize {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            egui::Event::Paste(text) => Some(text.chars().count()),
+            _ => None,
+        })
+        .sum()
+}
+
+/// 粘贴超限时的一次性提示（纯函数，便于单测）。
+///
+/// egui 的 `char_limit` 会**静默**截断粘贴内容：学生看到"粘进去了一部分"，
+/// 却不知道后半段没进去。这里在粘贴当帧说明被截断了多少字（P3）。
+fn paste_truncation_notice(
+    before_chars: usize,
+    pasted_chars: usize,
+    limit: usize,
+) -> Option<String> {
+    if pasted_chars == 0 {
+        return None;
+    }
+    let would_be = before_chars.saturating_add(pasted_chars);
+    if would_be <= limit {
+        return None;
+    }
+    Some(format!(
+        "粘贴内容较长：输入框上限 {limit} 字符，已截断 {} 字符（只保留前 {limit} 字符）",
+        would_be - limit
+    ))
+}
+
+/// 本帧是否需要给「粘贴被截断」的一次性提示（纯函数，便于单测）。
+///
+/// 只对问答输入框生效：代码编辑器有自己的（更宽的）字节上限与提示；
+/// 未聚焦的输入框不会收到本帧粘贴事件，不能误报。
+fn paste_notice_for_frame(
+    is_code: bool,
+    focused: bool,
+    events: &[egui::Event],
+    before_chars: usize,
+) -> Option<String> {
+    if is_code || !focused {
+        return None;
+    }
+    paste_truncation_notice(before_chars, pasted_char_count(events), ESSAY_MAX_CHARS)
 }
 
 /// 把多行文本规整成答题卡值：空白视为未作答；**超过 5000 字符拒绝保存**而不是截断。
@@ -2961,6 +3215,127 @@ fn candidate_sheet_dirs(expected_path: Option<&Path>) -> Vec<std::path::PathBuf>
     dirs
 }
 
+/// 「从磁盘恢复一张答题卡」的结果（纯数据，不碰 GUI 状态）。
+///
+/// `save_path` 是**接下来应当写回**的路径：正常是期望路径；原卡损坏且备份失败时
+/// 是 `.eea.recovered*`（保住幸存的作答）；从 `.recovered` 恢复出内容时也必须
+/// 继续写它——否则首帧自动保存会把空卡写到原路径，而下一次启动再也不会读 recovered。
+#[derive(Debug)]
+struct RestoreOutcome {
+    /// 解密且校验通过的答题卡；`None` = 没有可恢复的卡，需要新建空卡。
+    sheet: Option<common::answer_sheet::AnswerSheet>,
+    /// 本次应写回的路径（`None` 只在调用方也拿不到期望路径时出现）。
+    save_path: Option<std::path::PathBuf>,
+    /// 启动诊断告警（旧卡已备份 / 原卡无法读取 / 备份失败）。
+    notice: Option<String>,
+}
+
+/// 从期望路径（及其 `.eea.recovered*` 备份）恢复答题卡。
+///
+/// ## 为什么读取/改名都要可注入
+///
+/// "瞬时读失败"与"备份改名失败"只在杀软扫描/共享目录占用时真实出现；
+/// 纯文件系统测试无法稳定复现，而 P0 的数据丢失恰好就发生在"读失败 → 改名失败
+/// → 空卡覆盖 recovered"这条组合路径上。注入 IO 才能写出确定性的回归用例。
+///
+/// ## 顺序不可调换
+///
+/// 1. 先读期望路径；读失败只记 `read_failed`，不能立刻当"损坏"；
+/// 2. 期望路径没有可恢复的卡时，优先尝试 `.eea.recovered*`（序号最大的最新备份）；
+/// 3. 只有前两步都没恢复出卡、且期望路径存在时，才把原卡改名备份；改名失败时
+///    改写下一条 `recovered`，**绝不覆盖原文件与已有 recovered**；
+/// 4. `save_path` 必须与恢复来源一致：从 `.recovered` 恢复就继续写 `.recovered`，
+///    否则首帧自动保存会用空卡覆盖唯一幸存答案（P0 的根本原因）。
+// 8 个参数都是恢复判定必需的输入（路径/密钥/身份/试卷指纹/题目列表/两个注入 IO），
+// 拆成结构体只会让调用点更难对照——与 `code_editor::render_code_editor` 同一取舍。
+#[allow(clippy::too_many_arguments)]
+fn restore_sheet_with<P, R>(
+    path: &Path,
+    k_manifest: &[u8; 32],
+    student_id: u64,
+    session_id: u32,
+    paper_fingerprint: &str,
+    expected_qids: &[String],
+    mut read: R,
+    mut rename: P,
+) -> RestoreOutcome
+where
+    R: FnMut(&Path) -> std::io::Result<Vec<u8>>,
+    P: FnMut(&Path, &Path) -> std::io::Result<()>,
+{
+    let matches = |sheet: &common::answer_sheet::AnswerSheet| {
+        sheet.paper_fingerprint == paper_fingerprint
+            && sheet.student_id == student_id
+            && sheet.session_id == session_id
+            && sheet.qids == expected_qids
+    };
+    let mut chosen = path.to_path_buf();
+    let mut read_failed = false;
+    // 外层 `restored` 是**唯一**的结果出口：v1.13.4 曾在这里内层再 `let` 一次，
+    // 恢复结果只写进内层变量、被静默丢弃（P0）。
+    let mut restored = match read(path) {
+        Ok(bytes) => common::answer_sheet::open(k_manifest, &bytes)
+            .ok()
+            .filter(|s| matches(s)),
+        Err(_) => {
+            read_failed = true;
+            None
+        }
+    };
+    if restored.is_none()
+        && let Some(rec) = find_recovered_sheet(path)
+    {
+        let candidate = read(&rec)
+            .ok()
+            .and_then(|b| common::answer_sheet::open(k_manifest, &b).ok())
+            .filter(|s| matches(s));
+        if candidate.is_some() {
+            // 继续写回 recovered 文件，避免覆盖仍损坏的原卡。
+            chosen = rec;
+            restored = candidate;
+        }
+    }
+    let mut notice = None;
+    if restored.is_none() && path.exists() {
+        // 换卷/换包/损坏时旧卡不能默默丢掉：备份名唯一，绝不覆盖已有备份。
+        let mut bak = path.with_extension("eea.bak");
+        let mut n = 0u32;
+        while bak.exists() {
+            n += 1;
+            bak = path.with_extension(format!("eea.bak.{n}"));
+        }
+        if let Err(e) = rename(path, &bak) {
+            // 备份失败时不能再写回原路径，改用新文件保留原卡；
+            // recovered 也必须递增，不能覆盖上次留下的文件。
+            let mut recovered = path.with_extension("eea.recovered");
+            let mut r = 0u32;
+            while recovered.exists() {
+                r += 1;
+                recovered = path.with_extension(format!("eea.recovered.{r}"));
+            }
+            chosen = recovered;
+            notice = Some(format!(
+                "原有答题卡无法读取，且备份失败：{e}\n原文件保持不动：{}",
+                path.display()
+            ));
+        } else {
+            // 区分「读不了」与「解密/校验不过」：两种情况下一步不同
+            // （前者可重开程序或稍后再试，后者要监考人工处理）。
+            let reason = if read_failed {
+                "原有答题卡读取失败（已重试多次，可能被安全软件或共享目录占用）"
+            } else {
+                "原有答题卡无法解密（可能来自别的试卷、或文件已损坏）"
+            };
+            notice = Some(format!("{reason}，已备份到：{}", bak.display()));
+        }
+    }
+    RestoreOutcome {
+        sheet: restored,
+        save_path: Some(chosen),
+        notice,
+    }
+}
+
 /// 在候选目录里按 `(学生, 场次, 试卷指纹, 题目列表)` 精确找回可恢复的答题卡。
 ///
 /// 只读、不改盘（是否搬回期望路径由调用方决定）。文件名先按当前命名
@@ -2978,22 +3353,28 @@ fn find_restorable_sheet(
     let legacy_name = format!("answers-{student_id}-{session_id}.eea");
     for dir in dirs {
         for name in [file_name, legacy_name.as_str()] {
-            let path = dir.join(name);
-            if !path.is_file() {
-                continue;
-            }
-            let Ok(bytes) = std::fs::read(&path) else {
-                continue;
-            };
-            let Ok(sheet) = common::answer_sheet::open(k_manifest, &bytes) else {
-                continue;
-            };
-            if sheet.student_id == student_id
-                && sheet.session_id == session_id
-                && sheet.paper_fingerprint == paper_fingerprint
-                && sheet.qids == expected_qids
-            {
-                return Some((path, sheet));
+            let direct = dir.join(name);
+            // 直接文件 + 该名字的最新 `.recovered` 备份：备份失败时那次作答只留在
+            // `.recovered` 里，换目录恢复（#8）也必须能找到它，否则学生会拿到空卡（P0）。
+            for path in std::iter::once(direct.clone()).chain(find_recovered_sheet(&direct)) {
+                if !path.is_file() {
+                    continue;
+                }
+                let Ok(bytes) = read_file_with_retry(&path) else {
+                    // 杀软扫描/共享目录抖动会让一次读失败；先重试（与恢复路径同一口径），
+                    // 仍失败才跳过这个候选，避免把"瞬时占用"当"没有这张卡"。
+                    continue;
+                };
+                let Ok(sheet) = common::answer_sheet::open(k_manifest, &bytes) else {
+                    continue;
+                };
+                if sheet.student_id == student_id
+                    && sheet.session_id == session_id
+                    && sheet.paper_fingerprint == paper_fingerprint
+                    && sheet.qids == expected_qids
+                {
+                    return Some((path, sheet));
+                }
             }
         }
     }
@@ -4182,20 +4563,30 @@ impl ExamApp {
 
     /// 启动后台线程「打开答题卡所在文件夹并选中文件」。
     ///
-    /// 已有在途请求时直接返回：连点按钮不该起来一堆线程/资源管理器窗口。
+    /// 同一时刻只允许一个在途请求：连点按钮不该起来一堆线程/资源管理器窗口，
+    /// 更不能在 Shell 卡死时每点一次就再起一个永不返回的线程（P2）。
     /// 用 mpsc 回传结果（和登录/解锁同一模式），不要为了一行错误加锁。
     fn start_reveal(&mut self, path: std::path::PathBuf) {
+        // 已进入终态（超时/后台线程异常退出）：不再自动重试，也不再起新线程。
+        // 每张卡只尝试一次；学生改用「复制路径」手动打开（按钮本身仍可用）。
+        if self.reveal_abandoned {
+            self.folder_error = Some(format!(
+                "「打开文件夹」上次已超时放弃（资源管理器可能无响应）；\
+                 请点「复制路径」后手动打开：{}",
+                path.display()
+            ));
+            return;
+        }
         if self.reveal_rx.is_some() {
             let waited = self.reveal_started.map(|t| t.elapsed());
-            if !reveal_request_allowed(true, waited) {
-                // C-P3-5：旧实现只吞掉点击，学生不知道点了有没有生效。
-                self.folder_error =
-                    Some("正在打开文件夹，请稍候；若长时间无响应可稍后再点一次".to_string());
-                return;
-            }
-            // 超时：放弃卡住的那次请求，允许重新发起（Shell/资源管理器可能卡死）。
-            self.reveal_rx = None;
-            self.reveal_started = None;
+            self.folder_error = Some(if reveal_request_allowed(true, waited) {
+                // 已超过超时阈值：poll_reveal 下一帧会把它置为"已放弃"。
+                "打开文件夹仍在等待资源管理器响应；可点「复制路径」后手动打开".to_string()
+            } else {
+                // 旧实现只吞掉点击，学生不知道点了有没有生效（C-P3-5）。
+                "正在打开文件夹，请稍候".to_string()
+            });
+            return;
         }
         self.folder_error = None;
         let (tx, rx) = mpsc::channel();
@@ -4210,9 +4601,11 @@ impl ExamApp {
                 let _ = tx.send(result);
             });
         match spawned {
-            Ok(_handle) => {
+            Ok(handle) => {
                 self.reveal_started = Some(started);
                 self.reveal_rx = Some(rx);
+                // 保存句柄：线程结束后 join 回收（on_frame 的 poll_reveal 会做）。
+                self.reveal_handle = Some(handle);
             }
             Err(e) => {
                 // 起线程都失败（极端资源不足）：直接给可行动文案，别让按钮看起来没反应。
@@ -4224,8 +4617,17 @@ impl ExamApp {
         }
     }
 
+    /// 回收已经结束的后台线程句柄（不阻塞：`is_finished()` 为真才 join）。
+    ///
+    /// 旧实现直接丢掉 `reveal_rx`，线程句柄无人回收；Shell 卡死时每 5 秒可再起
+    /// 一个永不返回的线程（P2）。现在完成即 join，卡死的最多每张卡一个。
+    fn reap_reveal_thread(&mut self) {
+        reap_finished_thread(&mut self.reveal_handle);
+    }
+
     /// 每帧轮询后台「打开文件夹」的结果（渲染前调用）。
     fn poll_reveal(&mut self, ctx: &egui::Context) {
+        self.reap_reveal_thread();
         let Some(rx) = &self.reveal_rx else {
             return;
         };
@@ -4237,29 +4639,42 @@ impl ExamApp {
                 self.reveal_started = None;
             }
             Ok(Err(e)) => {
+                // 一次明确的失败结果（不是卡死）：如实显示，允许学生再点一次。
                 self.folder_error = Some(e);
                 self.reveal_rx = None;
                 self.reveal_started = None;
             }
             Err(TryRecvError::Empty) => {
-                // 后台线程完成时没有输入事件：不主动请求重绘会一直停在旧状态。
-                if self
-                    .reveal_started
-                    .is_some_and(|t| t.elapsed() > Duration::from_secs(5))
-                {
-                    // Shell 被资源管理器卡住时给个出口：按钮语义是打开文件夹，
-                    // 学生可以改成手动复制路径，不必一直等。
-                    self.folder_error = Some(
-                        "打开文件夹仍在等待资源管理器响应；可点「复制路径」后手动打开".to_string(),
-                    );
+                match reveal_wait_action(self.reveal_started.map(|t| t.elapsed())) {
+                    RevealWait::Poll => {
+                        // 后台线程完成时没有输入事件：不主动请求重绘会一直停在旧状态。
+                        ctx.request_repaint_after(Duration::from_millis(100));
+                    }
+                    RevealWait::Abandon => {
+                        // P2：进入「已放弃」终态——丢弃 receiver（线程完成时 send 失败不影响），
+                        // **停止 100ms 重绘**、不再自动重试。线程句柄保留，完成时由
+                        // reap_reveal_thread 回收（不再产生新的高频重绘）。
+                        self.reveal_rx = None;
+                        self.reveal_started = None;
+                        self.reveal_abandoned = true;
+                        self.folder_error = Some(
+                            "打开文件夹已超时，已放弃自动定位；请点「复制路径」后手动打开"
+                                .to_string(),
+                        );
+                        // 让这条终态提示立刻画上一帧，之后不再请求重绘。
+                        ctx.request_repaint();
+                    }
                 }
-                ctx.request_repaint_after(Duration::from_millis(100));
             }
             Err(TryRecvError::Disconnected) => {
+                // 后台线程没送回结果就退出了（panic/被系统终止）：同样进入终态，
+                // 避免反复重试一个已经死掉的路径。
                 self.folder_error =
                     Some("打开文件夹的后台任务异常退出；请点「复制路径」后手动打开".to_string());
                 self.reveal_rx = None;
                 self.reveal_started = None;
+                self.reveal_abandoned = true;
+                ctx.request_repaint();
             }
         }
     }
@@ -4274,6 +4689,23 @@ impl ExamApp {
             return;
         }
         self.save_sheet_now();
+    }
+
+    /// 点「退出考试」：尝试保存；返回 `true` = 已 durable 落盘，允许关窗（P1）。
+    ///
+    /// 失败时**不关窗**，把原因写进 `CloseGuard.exit_failure` 供确认框显示。
+    /// 旧实现只 `save_sheet_now()` 就无条件 `Close`：磁盘满/目录只读/U 盘拔出时，
+    /// 对话框承诺的"会保存到答题卡"没有兑现，学生却已经关了窗口。
+    fn try_save_before_exit(&mut self) -> bool {
+        self.save_sheet_now();
+        let path_present = matches!(self.stage, Stage::Paper(_)) && self.sheet_path.is_some();
+        match exit_after_save_decision(path_present, self.sheet_dirty, self.save_error.as_deref()) {
+            Ok(()) => true,
+            Err(reason) => {
+                self.close_guard.block_exit(reason);
+                false
+            }
+        }
     }
 
     /// 立即把答题卡加密写盘。
@@ -4457,7 +4889,8 @@ mod tests {
         );
     }
 
-    /// C-P2-5：计数必须显示 `N/5000`，到上限时明确说「超出部分不会保存」并变红。
+    /// C-P2-5 / P3：计数必须显示 `N/5000`；恰好 5000 说「已达上限」（不是"超出"），
+    /// 只有真的超过才说「超出部分不会保存」。
     #[test]
     fn essay_counter_shows_limit_and_warns_at_cap() {
         let below = essay_counter_text(12);
@@ -4467,8 +4900,39 @@ mod tests {
         let at = essay_counter_text(ESSAY_MAX_CHARS);
         assert!(at.starts_with("5000/5000 字符"), "{at}");
         assert!(at.contains("已达上限"), "{at}");
-        assert!(at.contains("超出部分不会保存"), "{at}");
+        assert!(
+            !at.contains("超出部分不会保存"),
+            "恰好 5000 并没有超出，措辞不能误导：{at}"
+        );
         assert!(essay_at_limit(ESSAY_MAX_CHARS));
+
+        let over = essay_counter_text(ESSAY_MAX_CHARS + 10);
+        assert!(over.starts_with("5010/5000 字符"), "{over}");
+        assert!(over.contains("已超过上限"), "{over}");
+        assert!(over.contains("超出部分不会保存"), "{over}");
+    }
+
+    /// P3：`char_limit` 对粘贴是静默截断，必须在粘贴当帧说明被截断了多少。
+    #[test]
+    fn essay_paste_over_limit_reports_truncation() {
+        let paste = |n: usize| vec![egui::Event::Paste("字".repeat(n))];
+        // 4000 + 6000 > 5000：截断 5000 字（只保留前 5000）。
+        let notice =
+            paste_notice_for_frame(false, true, &paste(6000), 4000).expect("超限粘贴必须给提示");
+        assert!(notice.contains("已截断 5000 字符"), "{notice}");
+        assert!(notice.contains("5000 字符"), "{notice}");
+
+        // 空白粘贴不提示；预算内不提示。
+        assert!(paste_notice_for_frame(false, true, &[], 100).is_none());
+        assert!(paste_notice_for_frame(false, true, &paste(2000), 1000).is_none());
+        // 未聚焦 / 代码编辑器：不提示（粘贴不一定落在这个输入框）。
+        assert!(paste_notice_for_frame(false, false, &paste(6000), 0).is_none());
+        assert!(paste_notice_for_frame(true, true, &paste(6000), 0).is_none());
+
+        // 纯函数边界：0 粘贴、恰好到上限都不算截断。
+        assert!(paste_truncation_notice(0, 0, ESSAY_MAX_CHARS).is_none());
+        assert!(paste_truncation_notice(4000, 1000, ESSAY_MAX_CHARS).is_none());
+        assert!(paste_truncation_notice(5000, 1, ESSAY_MAX_CHARS).is_some());
     }
 
     /// C-P2-5：输入框本身要设 `char_limit`（防止粘贴超长内容"看起来都在、实际只存前 5000"）。
@@ -5629,6 +6093,401 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// P0/P1：换目录恢复也必须能读到 `.eea.recovered*` 备份（原卡损坏且备份失败时，
+    /// 唯一的作答就在这个文件里；不扫它 → 学生会拿到空卡）。
+    #[test]
+    fn find_restorable_sheet_searches_recovered_backups() {
+        use common::answer_sheet::AnswerSheet;
+        let root = std::path::Path::new("target").join("restore-recovered-dirs");
+        let _ = std::fs::remove_dir_all(&root);
+        let dir = root.join("other");
+        std::fs::create_dir_all(&dir).unwrap();
+        let k_manifest = [0x33u8; 32];
+        let student = 2021007u64;
+        let session = 4u32;
+        let paper_fp = "cd34ef56".repeat(8);
+        let qids = vec!["q1".to_string()];
+        let sheet = AnswerSheet {
+            version: common::answer_sheet::VERSION,
+            student_id: student,
+            session_id: session,
+            paper_fingerprint: paper_fp.clone(),
+            qids: qids.clone(),
+            answers: vec![Some("C".into())],
+            updated_unix: 9,
+            submitted: false,
+            submitted_unix: None,
+            chosen_code_languages: Default::default(),
+            focus_lost: 0,
+        };
+        let name = answer_sheet_file_name(student, session, &paper_fp);
+        // 只有 .recovered 备份（主卡已经不存在），且序号 1 比 0 新。
+        let rec0 = dir.join(format!("{name}.recovered"));
+        let rec1 = dir.join(format!("{name}.recovered.1"));
+        let mut older = sheet.clone();
+        older.answers = vec![Some("OLD".into())];
+        std::fs::write(
+            &rec0,
+            common::answer_sheet::seal(&k_manifest, &older).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            &rec1,
+            common::answer_sheet::seal(&k_manifest, &sheet).unwrap(),
+        )
+        .unwrap();
+
+        let found = find_restorable_sheet(
+            std::slice::from_ref(&dir),
+            &name,
+            &k_manifest,
+            student,
+            session,
+            &paper_fp,
+            &qids,
+        )
+        .expect("换目录恢复必须能找到 .recovered 备份");
+        assert_eq!(found.0, rec1, "必须取序号最大的（最新）备份");
+        assert_eq!(
+            found.1.answers[0].as_deref(),
+            Some("C"),
+            "必须是新备份里的作答"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // ------------------------------------------------ P0 / P1 / P2 回归
+
+    /// P0 回归：原卡损坏、`.eea.recovered` 内有作答时，必须恢复出答案，
+    /// 且恢复后的首次落盘不能把唯一幸存的 `.recovered` 覆盖成空卡。
+    ///
+    /// 两种真实触发条件都覆盖：
+    /// - 原卡能改名备份（P0 实际丢数据的路径：chosen 指向 recovered 但答案被丢弃）；
+    /// - 改名失败（杀软/共享占用，chosen 走 `.recovered.N`）。
+    #[test]
+    fn recovered_sheet_restores_answers_and_is_not_overwritten() {
+        use common::answer_sheet::AnswerSheet;
+        let root = std::path::Path::new("target").join("restore-recovered-regression");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let k_manifest = [0x5Au8; 32];
+        let student = 2021001u64;
+        let session = 3u32;
+        let paper_fp = "ab12cd34".repeat(8);
+        let qids = vec!["q1".to_string(), "q2".to_string()];
+        let good = AnswerSheet {
+            version: common::answer_sheet::VERSION,
+            student_id: student,
+            session_id: session,
+            paper_fingerprint: paper_fp.clone(),
+            qids: qids.clone(),
+            answers: vec![Some("A".into()), Some("BD".into())],
+            updated_unix: 1,
+            submitted: false,
+            submitted_unix: None,
+            chosen_code_languages: Default::default(),
+            focus_lost: 0,
+        };
+        let sealed = common::answer_sheet::seal(&k_manifest, &good).unwrap();
+        let name = answer_sheet_file_name(student, session, &paper_fp);
+        let path = root.join(&name);
+        let rec = path.with_extension("eea.recovered");
+
+        let rename_ok = |a: &Path, b: &Path| std::fs::rename(a, b);
+        let rename_fail = |_a: &Path, _b: &Path| {
+            Err::<(), std::io::Error>(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "被占用",
+            ))
+        };
+        type RenameFn = dyn Fn(&Path, &Path) -> std::io::Result<()>;
+        let cases: [(&str, &RenameFn); 2] = [("改名成功", &rename_ok), ("改名失败", &rename_fail)];
+
+        for (label, rename) in cases {
+            // 每个用例重置磁盘：原卡损坏 + 唯一的 .recovered 里有作答。
+            let _ = std::fs::remove_file(&path);
+            let _ = std::fs::remove_file(path.with_extension("eea.bak"));
+            let _ = std::fs::remove_file(path.with_extension("eea.recovered.1"));
+            std::fs::write(&path, b"corrupted-not-an-answer-sheet").unwrap();
+            std::fs::write(&rec, &sealed).unwrap();
+
+            let outcome = restore_sheet_with(
+                &path,
+                &k_manifest,
+                student,
+                session,
+                &paper_fp,
+                &qids,
+                |p| std::fs::read(p),
+                rename,
+            );
+            let sheet = outcome.sheet.unwrap_or_else(|| {
+                panic!("{label}：必须从 .eea.recovered 恢复出作答（P0 丢答案回归）")
+            });
+            assert_eq!(
+                sheet.answers[0].as_deref(),
+                Some("A"),
+                "{label}：恢复出的答案必须完整"
+            );
+            assert_eq!(
+                outcome.save_path.as_deref(),
+                Some(rec.as_path()),
+                "{label}：必须继续写回 .recovered，不能改回主路径"
+            );
+
+            // 模拟首帧 `maybe_save_sheet`：把恢复出的卡写回 save_path。
+            let sealed_back = common::answer_sheet::seal(&k_manifest, &sheet).unwrap();
+            common::answer_sheet::write_atomic(
+                outcome.save_path.as_deref().unwrap(),
+                &sealed_back,
+                false,
+            )
+            .expect("恢复后落盘应成功");
+            // 用户可见结果：磁盘上的 .recovered 仍是含作答的有效答题卡。
+            let reread = common::answer_sheet::open(&k_manifest, &std::fs::read(&rec).unwrap())
+                .unwrap_or_else(|e| panic!("{label}：.recovered 被覆盖成无效文件：{e}"));
+            assert_eq!(
+                reread.answers[0].as_deref(),
+                Some("A"),
+                "{label}：恢复后的作答不能被空卡覆盖（P0）"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// P1：`read_file_with_retry` 必须真的重试——第 2 次成功要返回内容，
+    /// 连续 3 次失败要把最后一个错误原样上报（不能 panic）。
+    #[test]
+    fn read_with_retry_recovers_on_second_attempt() {
+        let mut attempts = 0;
+        let bytes = read_with_retry(3, || {
+            attempts += 1;
+            if attempts == 1 {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "瞬时占用",
+                ))
+            } else {
+                Ok(vec![7u8, 8, 9])
+            }
+        })
+        .expect("第 2 次成功必须返回 Ok");
+        assert_eq!(bytes, vec![7, 8, 9]);
+        assert_eq!(attempts, 2, "第 1 次失败后必须再试一次");
+    }
+
+    /// P1：瞬时读失败保护不能退化成"只试一次"——读一次失败会被当损坏，
+    /// 触发改名备份 + 新建空卡，把好卡变成空卷（P0 的温床）。
+    #[test]
+    fn read_file_with_retry_keeps_at_least_three_attempts() {
+        assert_eq!(
+            READ_ATTEMPTS, 3,
+            "读答题卡必须至少尝试 3 次（首次 + 2 次重试）；调大/调小时同步更新本断言"
+        );
+    }
+
+    /// P1：3 次全失败返回可展示错误（不 panic、不无限重试）。
+    #[test]
+    fn read_with_retry_reports_after_all_attempts_fail() {
+        let mut attempts = 0;
+        let err = read_with_retry(3, || {
+            attempts += 1;
+            Err::<Vec<u8>, _>(std::io::Error::new(std::io::ErrorKind::NotFound, "gone"))
+        })
+        .expect_err("全失败必须返回 Err");
+        assert_eq!(attempts, 3, "必须试满 3 次");
+        assert_eq!(
+            err.kind(),
+            std::io::ErrorKind::NotFound,
+            "最后一个错误要原样返回"
+        );
+    }
+
+    /// P1：关窗判定必须是"保存结果"而不是"尝试过保存"。
+    #[test]
+    fn close_allowed_only_when_save_is_durable() {
+        assert_eq!(exit_after_save_decision(true, false, None), Ok(()));
+        assert!(
+            exit_after_save_decision(true, true, None).is_err(),
+            "仍有未落盘内容不能关窗"
+        );
+        let err = exit_after_save_decision(true, false, Some("磁盘已满")).unwrap_err();
+        assert_eq!(err, "磁盘已满", "必须把保存失败原因带进确认框");
+        assert!(
+            exit_after_save_decision(false, false, None).is_err(),
+            "没有可写路径（答案只在内存）不能关窗"
+        );
+        let err = exit_after_save_decision(false, false, None).unwrap_err();
+        assert!(
+            err.contains("没有落盘"),
+            "无路径时原因必须说清答案没落盘：{err}"
+        );
+    }
+
+    /// P1：保存失败的确认框状态机——不关窗，且「继续考试」能清掉失败态。
+    #[test]
+    fn close_guard_blocks_exit_until_user_decides() {
+        let mut g = CloseGuard::default();
+        assert_eq!(g.on_frame(true, true), CloseFrame::AskToConfirm);
+        g.block_exit("保存答题卡失败：磁盘已满".into());
+        assert!(g.asking, "失败后确认框必须继续显示");
+        assert!(g.exit_failure.is_some(), "必须记住失败原因");
+        assert!(!g.allowed, "保存失败绝不能放行关窗");
+        g.cancel();
+        assert!(!g.asking);
+        assert!(g.exit_failure.is_none(), "继续考试后失败态必须清空");
+    }
+
+    /// P3：放行后窗口没关成时 `allowed` 必须复位，否则之后 Alt+F4 直接退出。
+    #[test]
+    fn close_guard_rearms_when_window_does_not_close() {
+        let mut g = CloseGuard::default();
+        assert_eq!(g.on_frame(true, true), CloseFrame::AskToConfirm);
+        g.confirm_exit();
+        // 正常路径：下一帧看到自己发出的 Close → 放行。
+        assert_eq!(g.on_frame(true, true), CloseFrame::AllowClose);
+        assert!(g.allowed);
+        // 异常：窗口没有关（之后连续无关闭请求）→ 闩锁复位，再按 X 重新确认。
+        for _ in 0..CLOSE_ALLOW_GRACE_FRAMES {
+            assert_eq!(g.on_frame(false, true), CloseFrame::None);
+        }
+        assert!(!g.allowed, "窗口没关成时必须复位闩锁，否则之后关窗不再确认");
+        assert_eq!(
+            g.on_frame(true, true),
+            CloseFrame::AskToConfirm,
+            "复位后必须重新要求确认"
+        );
+    }
+
+    /// P3：欢迎弹窗打开时按 Enter 只能关弹窗，不能同一帧发起登录。
+    #[test]
+    fn welcome_enter_does_not_leak_into_login_submit() {
+        // 纯函数矩阵：本帧开始时弹窗开着 → 任何提交动作都被拦下。
+        assert!(
+            !should_submit_login(false, true, true),
+            "弹窗开着按 Enter 不得登录"
+        );
+        assert!(
+            !should_submit_login(true, false, true),
+            "弹窗开着点按钮不得登录"
+        );
+        assert!(should_submit_login(false, true, false));
+        assert!(should_submit_login(true, false, false));
+
+        // 真实接线：Enter 帧内弹窗被关闭，而守卫用的是帧前的 was_open。
+        let ctx = egui::Context::default();
+        let mut w = crate::welcome::Welcome::open_for_test();
+        let was_open = w.is_open();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1024.0, 768.0),
+            )),
+            events: vec![egui::Event::Key {
+                key: egui::Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::default(),
+            }],
+            ..Default::default()
+        };
+        let mut guard = None;
+        let _ = ctx.run(input, |ctx| {
+            let _ = w.show(ctx);
+            guard = Some(should_submit_login(false, true, was_open));
+        });
+        assert!(!w.is_open(), "Enter 应关闭欢迎弹窗");
+        assert_eq!(guard, Some(false), "同一帧不能把 Enter 透传给登录提交");
+    }
+
+    /// P2：无写目录告警必须是**不可点掉**的常驻横幅（多帧都在、没有「知道了」）。
+    #[test]
+    fn no_writable_dir_banner_is_persistent_and_not_dismissible() {
+        let ctx = egui::Context::default();
+        let run = || {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1000.0, 700.0),
+                )),
+                ..Default::default()
+            };
+            let output = ctx.run(input, |ctx| {
+                egui::TopBottomPanel::top("sheet_dir_missing").show(ctx, |ui| {
+                    render_sheet_dir_missing_banner(ui);
+                });
+            });
+            collect_text(&output)
+        };
+        for frame in 0..3 {
+            let text = run();
+            assert!(
+                text.contains("本次作答不会落盘"),
+                "第 {frame} 帧必须仍显示「不会落盘」横幅：{text}"
+            );
+            assert!(
+                !text.contains(STARTUP_NOTICE_ACK),
+                "常驻横幅不能有「知道了」按钮（点掉后整场就看不到）：{text}"
+            );
+            assert!(
+                text.contains("不要关闭窗口"),
+                "横幅必须给出可行动指引：{text}"
+            );
+        }
+    }
+
+    /// P2：自动定位的在途等待 5 秒进入「已放弃」终态（不再 10Hz 重绘）。
+    #[test]
+    fn reveal_wait_enters_abandon_terminal_state() {
+        assert_eq!(reveal_wait_action(None), RevealWait::Poll);
+        assert_eq!(
+            reveal_wait_action(Some(Duration::from_secs(1))),
+            RevealWait::Poll,
+            "未超时必须继续轮询"
+        );
+        assert_eq!(
+            reveal_wait_action(Some(REVEAL_TIMEOUT)),
+            RevealWait::Abandon,
+            "到超时阈值必须放弃（边界含等号）"
+        );
+        assert_eq!(
+            reveal_wait_action(Some(REVEAL_TIMEOUT + Duration::from_secs(30))),
+            RevealWait::Abandon
+        );
+    }
+
+    /// P2：已结束的后台线程句柄必须被回收；仍在运行的绝不能 join（会卡渲染线程）。
+    #[test]
+    fn finished_reveal_thread_is_reaped() {
+        let (done_tx, done_rx) = mpsc::channel::<()>();
+        let mut finished = Some(std::thread::spawn(move || {
+            let _ = done_tx.send(());
+        }));
+        done_rx.recv().expect("线程应已执行");
+        // send 之后线程可能还没完全退出：等到 is_finished 再回收。
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !finished.as_ref().is_some_and(|h| h.is_finished()) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        reap_finished_thread(&mut finished);
+        assert!(finished.is_none(), "已结束的线程句柄必须被回收（P2）");
+
+        // 仍在运行的线程：不能回收/join，否则渲染线程会被卡死。
+        let (block_tx, block_rx) = mpsc::channel::<()>();
+        let mut live = Some(std::thread::spawn(move || {
+            let _ = block_rx.recv();
+        }));
+        reap_finished_thread(&mut live);
+        assert!(live.is_some(), "仍在运行的线程不能被回收");
+        drop(block_tx);
+        if let Some(handle) = live.take() {
+            let _ = handle.join();
+        }
+    }
+
     /// 拦截页要显示「期望路径」：有期望路径显示它；没有就列出候选目录下的文件名。
     #[test]
     fn blocked_page_shows_expected_paths() {
@@ -6642,14 +7501,14 @@ mod tests {
         assert!(!g.allowed);
     }
 
-    /// 真点击回归（用户报障的直接对象）：确认框里的「退出考试」必须真的收到点击。
+    /// 真点击回归（用户报障的直接对象）：确认框里的按钮必须真的收到点击。
     ///
     /// v1.13.4 的按钮其实能收到点击，但点完又被自己的 CancelClose 取消（见
-    /// `close_guard_confirm_exit_is_not_cancelled_again`）。这里补上"按钮本身可点"的行为断言，
-    /// 避免以后改布局/换控件把点击接丢了却没人发现。
+    /// `close_guard_confirm_exit_is_not_cancelled_again`）。这里补上"按钮本身可点"的
+    /// 行为断言，覆盖正常态与保存失败态（P1 的「重试保存 / 仍然退出」）。
     #[test]
     fn close_confirm_buttons_receive_real_clicks() {
-        fn run_click(needle: &str) -> Option<bool> {
+        fn run_click(needle: &str, blocked: Option<&str>) -> Option<CloseConfirmChoice> {
             let ctx = egui::Context::default();
             let step = |events: Vec<egui::Event>| {
                 let input = egui::RawInput {
@@ -6662,7 +7521,7 @@ mod tests {
                 };
                 let mut got = None;
                 let out = ctx.run(input, |ctx| {
-                    got = render_close_confirm(ctx);
+                    got = render_close_confirm(ctx, blocked);
                 });
                 (out, got)
             };
@@ -6688,8 +7547,61 @@ mod tests {
             }]);
             got
         }
-        assert_eq!(run_click("退出考试"), Some(true), "「退出考试」必须可点");
-        assert_eq!(run_click("继续考试"), Some(false), "「继续考试」必须可点");
+        assert_eq!(
+            run_click("退出考试", None),
+            Some(CloseConfirmChoice::Exit),
+            "「退出考试」必须可点"
+        );
+        assert_eq!(
+            run_click("继续考试", None),
+            Some(CloseConfirmChoice::Continue),
+            "「继续考试」必须可点"
+        );
+        // P1 保存失败态：两个二次出口都必须可点（否则学生只能强杀进程）。
+        assert_eq!(
+            run_click(RETRY_SAVE_LABEL, Some("保存答题卡失败：磁盘已满")),
+            Some(CloseConfirmChoice::RetrySave),
+            "「重试保存」必须可点"
+        );
+        assert_eq!(
+            run_click(EXIT_ANYWAY_LABEL, Some("保存答题卡失败：磁盘已满")),
+            Some(CloseConfirmChoice::ExitAnyway),
+            "「仍然退出（可能丢失）」必须可点"
+        );
+    }
+
+    /// P1：保存失败时确认框必须显示失败原因与两个二次出口，不能只承诺"会保存"。
+    #[test]
+    fn close_confirm_blocked_state_shows_reason_and_choices() {
+        let reason = "保存答题卡失败：磁盘已满\n路径：D:/考试/answers-1-1-ab12cd34.eea";
+        let ctx = egui::Context::default();
+        let input = || egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1000.0, 800.0),
+            )),
+            ..Default::default()
+        };
+        let _ = ctx.run(input(), |ctx| {
+            let _ = render_close_confirm(ctx, Some(reason));
+        });
+        let output = ctx.run(input(), |ctx| {
+            let _ = render_close_confirm(ctx, Some(reason));
+        });
+        let text = collect_text(&output);
+        assert!(text.contains("保存失败"), "必须亮明保存失败：{text}");
+        assert!(
+            text.contains("磁盘已满"),
+            "必须显示失败原因（顶部红条会被遮罩盖住）：{text}"
+        );
+        assert!(text.contains(RETRY_SAVE_LABEL), "{text}");
+        assert!(text.contains(EXIT_ANYWAY_LABEL), "{text}");
+        assert!(text.contains("继续考试"), "{text}");
+        // 失败态不能再只说"会保存"——那是已被证伪的承诺。
+        assert!(
+            !text.contains("保存成功才会关闭窗口"),
+            "失败态不能重复正常态承诺：{text}"
+        );
     }
 
     /// 遮罩回归：确认框弹出时，弹窗背后的按钮不能被点到
@@ -6714,7 +7626,7 @@ mod tests {
                         bg_clicked = true;
                     }
                 });
-                let _ = render_close_confirm(ctx);
+                let _ = render_close_confirm(ctx, None);
             })
         };
         let _ = step(vec![]);
@@ -6803,10 +7715,10 @@ mod tests {
         };
         // 窗口首帧只做布局测量，第二帧才画出标题栏/正文（egui Window 的常规行为）。
         let _ = ctx.run(input(), |ctx| {
-            let _ = render_close_confirm(ctx);
+            let _ = render_close_confirm(ctx, None);
         });
         let output = ctx.run(input(), |ctx| {
-            let _ = render_close_confirm(ctx);
+            let _ = render_close_confirm(ctx, None);
         });
         let text = collect_text(&output);
         assert!(!text.is_empty(), "确认框必须真的画出来（{text:?}）");
@@ -7006,7 +7918,8 @@ mod tests {
         assert!(!reveal_marker_exists(&sheet), "新卡必须能清掉旧标记");
         let _ = std::fs::remove_dir_all(&dir);
 
-        // 后台请求超时前后：未超时吞掉并给反馈，超时后允许重发。
+        // 后台请求超时前后：未超时吞掉并给反馈；到超时阈值后进入「已放弃」
+        // 终态（不再重发、不再 10Hz 重绘，见 reveal_wait_action 的用例）。
         assert!(reveal_request_allowed(false, None));
         assert!(!reveal_request_allowed(true, Some(Duration::from_secs(1))));
         assert!(reveal_request_allowed(true, Some(REVEAL_TIMEOUT)));
@@ -7225,12 +8138,6 @@ mod markdown_render_tests {
     #[test]
     fn renders_table() {
         run_frame("| 列1 | 列2 |\n|:--|--:|\n| a | b |");
-    }
-
-    #[test]
-    fn renders_every_block_kind_in_one_frame() {
-        let stem = "# 标题\n\n普通段落，含 `行内代码` 与 **加粗**。\n\n- 甲\n- 乙\n\n1. 一\n2. 二\n\n> 引用一行\n\n| 列1 | 列2 |\n|:--|--:|\n| a | b |\n\n```c\nint x = 1;\n```\n\n![图](data:image/png;base64,AAAA)";
-        run_frame(stem);
     }
 
     #[test]

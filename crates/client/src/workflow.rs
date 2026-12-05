@@ -417,6 +417,27 @@ pub struct KeyCandidate {
     pub label: String,
 }
 
+/// master 的来源：决定「与包内嵌 K_manifest 不一致」时是硬失败还是忽略。
+///
+/// 只有显式 `--master-file` 才是教师的明确意图；环境变量可能是机房镜像、
+/// 上一位考生或 CI 残留（P2：考场里学生双击打不开的常见原因之一）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MasterOrigin {
+    /// 显式 `--master-file`：意图明确，不一致必须硬失败。
+    ExplicitFile,
+    /// 环境变量 `EXAM_MASTER`：可能是残留值；包内已内嵌密钥时不一致只警告并忽略。
+    Environment,
+}
+
+/// 一个已派生好的 master 候选（不是 master 本身，见 [`KeyMaterial`]）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MasterCandidate {
+    pub key: [u8; 32],
+    /// 给人看的来源描述（会进错误信息，不含密钥内容）。
+    pub label: &'static str,
+    pub origin: MasterOrigin,
+}
+
 /// 决定用哪把密钥所需的全部材料（纯数据，便于单测）。
 ///
 /// `master` 是**已经派生好的 K_manifest**（`HKDF(master, "", "manifest")`），
@@ -433,8 +454,8 @@ pub struct KeyMaterial {
     pub same_dir: Option<KeyCandidate>,
     /// 编译期嵌入的 K_manifest（自定义构建）。
     pub compiled: Option<[u8; 32]>,
-    /// 已派生好的 master 路径（开发调试），以及它的描述（用于一致性报错）。
-    pub master: Option<([u8; 32], &'static str)>,
+    /// 已派生好的 master 候选（开发调试），带来源信息。
+    pub master: Option<MasterCandidate>,
 }
 
 /// 缺密钥时的可操作提示。
@@ -483,12 +504,29 @@ pub fn resolve_from_material(m: &KeyMaterial) -> Result<([u8; 32], KeySource)> {
                     .into(),
             )?;
         }
-        if let Some((master_k, label)) = m.master {
-            ensure_same(
-                master_k,
-                package,
-                format!("{label} 与包内嵌的 K_manifest 不匹配（可能拿错了包或密钥）"),
-            )?;
+        if let Some(master) = m.master {
+            match master.origin {
+                MasterOrigin::ExplicitFile => ensure_same(
+                    master.key,
+                    package,
+                    format!(
+                        "{} 与包内嵌的 K_manifest 不匹配（可能拿错了包或密钥）",
+                        master.label
+                    ),
+                )?,
+                MasterOrigin::Environment => {
+                    // P2：包内已内嵌密钥时，学生根本不需要 EXAM_MASTER。机房镜像/上一位
+                    // 考生/CI 留下来的环境变量可能指向另一把 master——为此硬失败等于
+                    // 「考场里双击打不开卷」。只警告一次并忽略；显式 --master-file
+                    // 仍然保持硬错（那是教师的明确意图）。
+                    if master.key != package {
+                        eprintln!(
+                            "⚠ 已忽略与包内嵌 K_manifest 不一致的 EXAM_MASTER\
+                             （环境变量可能是残留值；本次解锁使用包内密钥）"
+                        );
+                    }
+                }
+            }
         }
         return Ok((package, KeySource::Package));
     }
@@ -523,11 +561,14 @@ pub fn resolve_from_material(m: &KeyMaterial) -> Result<([u8; 32], KeySource)> {
                 ),
             )?;
         }
-        if let Some((master_k, label)) = m.master {
+        if let Some(master) = m.master {
             ensure_same(
-                master_k,
+                master.key,
                 cand.key,
-                format!("{label} 与 {} 不匹配（可能拿错了包或密钥）", cand.label),
+                format!(
+                    "{} 与 {} 不匹配（可能拿错了包或密钥）",
+                    master.label, cand.label
+                ),
             )?;
         }
         return Ok((cand.key, KeySource::KeyFile));
@@ -535,19 +576,22 @@ pub fn resolve_from_material(m: &KeyMaterial) -> Result<([u8; 32], KeySource)> {
 
     // 3) 编译期嵌入（自定义构建）。
     if let Some(compiled) = m.compiled {
-        if let Some((master_k, label)) = m.master {
+        if let Some(master) = m.master {
             ensure_same(
-                master_k,
+                master.key,
                 compiled,
-                format!("{label} 与编译期嵌入的 K_manifest 不匹配（可能拿错了包或密钥）"),
+                format!(
+                    "{} 与编译期嵌入的 K_manifest 不匹配（可能拿错了包或密钥）",
+                    master.label
+                ),
             )?;
         }
         return Ok((compiled, KeySource::Binary));
     }
 
     // 4) master（开发调试）。
-    if let Some((master_k, _label)) = m.master {
-        return Ok((master_k, KeySource::Master));
+    if let Some(master) = m.master {
+        return Ok((master.key, KeySource::Master));
     }
     Err(missing_key_hint())
 }
@@ -637,13 +681,21 @@ pub fn resolve_manifest_key(payload: &[u8], opts: &UnlockOpts) -> Result<([u8; 3
     // master 只作开发调试/一致性核对；解析失败时按既有语义处理：
     // 显式 --master-file 失败 → 硬错误（意图失败必须暴露）；
     // 环境变量 EXAM_MASTER 失败 → 警告后忽略（机房可能残留上一位考生的垃圾值）。
-    let master: Option<([u8; 32], &'static str)> = if let Some(path) = opts.master_file.as_deref() {
+    let master: Option<MasterCandidate> = if let Some(path) = opts.master_file.as_deref() {
         let given = read_master_arg(Some(path))
             .with_context(|| format!("--master-file 无法使用（{path}）"))?;
-        Some((container::manifest_key(&given), "显式传入的 master"))
+        Some(MasterCandidate {
+            key: container::manifest_key(&given),
+            label: "显式传入的 master",
+            origin: MasterOrigin::ExplicitFile,
+        })
     } else if std::env::var("EXAM_MASTER").is_ok() {
         match read_master_arg(None) {
-            Ok(given) => Some((container::manifest_key(&given), "环境变量 EXAM_MASTER")),
+            Ok(given) => Some(MasterCandidate {
+                key: container::manifest_key(&given),
+                label: "环境变量 EXAM_MASTER",
+                origin: MasterOrigin::Environment,
+            }),
             Err(e) => {
                 eprintln!("⚠ 已忽略无法解析的 EXAM_MASTER（不影响本次解锁）：{e:#}");
                 None
@@ -789,6 +841,24 @@ mod tests {
         KeyCandidate {
             key: kb(byte),
             label: label.to_string(),
+        }
+    }
+
+    /// 显式 `--master-file` 来源的 master 候选（不一致时硬错）。
+    fn explicit_master(byte: u8) -> MasterCandidate {
+        MasterCandidate {
+            key: kb(byte),
+            label: "显式传入的 master",
+            origin: MasterOrigin::ExplicitFile,
+        }
+    }
+
+    /// 环境变量 `EXAM_MASTER` 来源的 master 候选（包内嵌密钥时不一致只警告）。
+    fn env_master(byte: u8) -> MasterCandidate {
+        MasterCandidate {
+            key: kb(byte),
+            label: "环境变量 EXAM_MASTER",
+            origin: MasterOrigin::Environment,
         }
     }
 
@@ -979,7 +1049,7 @@ mod tests {
     #[test]
     fn master_falls_back_last() {
         let m = KeyMaterial {
-            master: Some((kb(11), "显式传入的 master")),
+            master: Some(explicit_master(11)),
             ..KeyMaterial::default()
         };
         let (k, src) = resolve_from_material(&m).unwrap();
@@ -991,11 +1061,51 @@ mod tests {
     fn master_must_match_package() {
         let m = KeyMaterial {
             package: Some(kb(1)),
-            master: Some((kb(2), "显式传入的 master")),
+            master: Some(explicit_master(2)),
             ..KeyMaterial::default()
         };
         let err = resolve_from_material(&m).unwrap_err().to_string();
         assert!(err.contains("不匹配"), "master 拿错包要报清楚：{err}");
+    }
+
+    /// P2：**环境变量** EXAM_MASTER 与包内嵌密钥不一致时只警告并忽略，
+    /// 不能让学生双击打不开卷（机房镜像/上一位考生/CI 残留是真实场景）。
+    #[test]
+    fn env_master_mismatch_is_ignored_when_package_has_key() {
+        let m = KeyMaterial {
+            package: Some(kb(1)),
+            master: Some(env_master(2)),
+            ..KeyMaterial::default()
+        };
+        let (k, src) = resolve_from_material(&m).expect("EXAM_MASTER 残留不能阻止开考");
+        assert_eq!(k, kb(1), "必须用包内嵌密钥，忽略环境变量");
+        assert_eq!(src, KeySource::Package);
+    }
+
+    /// 环境变量与包内嵌密钥一致时也不应误报/不影响结果。
+    #[test]
+    fn env_master_match_is_harmless() {
+        let m = KeyMaterial {
+            package: Some(kb(1)),
+            master: Some(env_master(1)),
+            ..KeyMaterial::default()
+        };
+        let (k, src) = resolve_from_material(&m).unwrap();
+        assert_eq!(k, kb(1));
+        assert_eq!(src, KeySource::Package);
+    }
+
+    /// 显式 `--master-file` 与包内嵌密钥不一致仍是硬错：那是教师的明确意图。
+    #[test]
+    fn explicit_master_mismatch_still_fails_with_package() {
+        let m = KeyMaterial {
+            package: Some(kb(1)),
+            master: Some(explicit_master(2)),
+            ..KeyMaterial::default()
+        };
+        let err = resolve_from_material(&m).unwrap_err().to_string();
+        assert!(err.contains("显式传入的 master"), "{err}");
+        assert!(err.contains("不匹配"), "{err}");
     }
 
     /// 全部缺失时的文案是学生可见的：必须同时给出 `kmanifest.txt` 与 `--kmanifest-file`。

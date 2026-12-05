@@ -557,7 +557,11 @@ impl NavState {
         );
         self.button_rects.push((idx, rect));
         // 键盘可用性（P2-9）：题号也是 `Sense::click()` 的可聚焦控件，Tab 能到达；
-        // 用 Space/Enter 激活跳转，并画焦点环。
+        // 画焦点环，并用 Space/Enter 跳转。
+        //
+        // `activated_by_key` 与 egui 0.29 内置的 `fake_primary_click` 功能重复
+        // （`Response::clicked()` 已经包含它，见 gui.rs 同位置注释）；保留它是
+        // **防御性冗余**：egui 升级改变该行为时键盘跳转不会静默失效。
         let activated_by_key = resp.has_focus()
             && ui.input(|i| i.key_pressed(egui::Key::Space) || i.key_pressed(egui::Key::Enter));
         if resp.has_focus() {

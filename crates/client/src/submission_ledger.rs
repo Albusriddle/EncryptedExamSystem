@@ -156,10 +156,11 @@ impl WriteReport {
 pub struct ResetScope<'a> {
     pub student: u64,
     pub session: u32,
-    /// 可选：只重置这份试卷指纹。**前 8 位或完整 64 位都接受**——手册示例给的是
-    /// 前 8 位（用于匹配文件名），但教师也可能贴完整指纹；两种输入归一化成前 8 位
-    /// 后比较，否则 FP8 对可解密账本会永远匹配不上（v1.13.3 的 C-P2-2）。
-    /// `None` = 该学生该场次的所有试卷指纹都重置。
+    /// 可选：只重置这份试卷指纹。**前 8 位或完整 64 位都接受**，但匹配口径不同：
+    /// - 前 8 位（手册示例）：与记录/文件名的前 8 位比较（v1.13.3 C-P2-2 的修复）；
+    /// - 完整 64 位：与**可解密记录里的完整指纹**精确比较；文件名只有前 8 位，
+    ///   因此完整指纹不给「文件名授权删除损坏记录」，避免第 9 位打错也误删。
+    ///   `None` = 该学生该场次的所有试卷指纹都重置。
     pub fingerprint: Option<&'a str>,
     /// 从 `--answers-dir` 扫到的**当前答题卡**指纹（明文头部）。
     ///
@@ -268,7 +269,10 @@ fn decode_record(
 ///
 /// **必须消毒**：指纹可能来自包内 header 或教师命令行参数，直接拼进文件名
 /// 会变成路径穿越（仓库里 `exam_id` 拼路径已踩过一次）。只保留 ASCII 字母数字。
-fn fingerprint_short(fingerprint: &str) -> String {
+///
+/// 抽成 `pub(crate)` 供 `capture_guard` 的切屏日志文件名复用：两处曾经各写一份
+/// 同样的消毒规则，改一处漏一处会让切屏日志与账本文件名口径分叉（P3）。
+pub(crate) fn fingerprint_short(fingerprint: &str) -> String {
     let out: String = fingerprint
         .chars()
         .filter(|c| c.is_ascii_alphanumeric())
@@ -278,6 +282,24 @@ fn fingerprint_short(fingerprint: &str) -> String {
         "unknown".to_string()
     } else {
         out
+    }
+}
+
+/// 完整指纹比较是否启用：`--fingerprint` 给 64 位时按完整指纹精确匹配，
+/// 只给 8 位（手册示例）时退回短指纹比较（文件名里只有 8 位）。
+///
+/// 旧实现一律按前 8 位比较：教师粘贴的 64 位指纹第 9 位打错也照样删账本，
+/// 「按完整指纹精确重置」的语义形同虚设（P3）。
+fn fingerprint_filter_is_full(filter: &str) -> bool {
+    filter.len() == 64
+}
+
+/// 把 `--fingerprint` 与记录里的完整指纹按口径比较。
+fn record_matches_filter(record_fingerprint: &str, filter: &str) -> bool {
+    if fingerprint_filter_is_full(filter) {
+        record_fingerprint.eq_ignore_ascii_case(filter)
+    } else {
+        fingerprint_short(record_fingerprint) == fingerprint_short(filter)
     }
 }
 
@@ -593,10 +615,16 @@ pub fn clear(k_manifest: &[u8; 32], scope: &ResetScope<'_>, paths: &LedgerPaths)
             .checked
             .push(format!("答题卡目录：{}", dir.display()));
     }
-    let filter_short = scope.fingerprint.map(fingerprint_short);
     // 允许「按文件名授权删除」的指纹前 8 位集合。
+    let filter_short = scope.fingerprint.map(fingerprint_short);
+    let full_filter = scope.fingerprint.is_some_and(fingerprint_filter_is_full);
     let mut authorized_shorts: Vec<String> = Vec::new();
-    if let Some(short) = &filter_short {
+    // `--fingerprint` 只给前 8 位时，文件名匹配即可证明残骸属于这份卷；
+    // 给完整 64 位时文件名里只有前 8 位、无法核对完整值，不能拿它给损坏记录
+    // 授权（否则第 9 位起打错也会删）。完整指纹只用来精确匹配**可解密**记录。
+    if let Some(short) = &filter_short
+        && !full_filter
+    {
         authorized_shorts.push(short.clone());
     }
     for fp in scope.current_card_fingerprints {
@@ -618,12 +646,12 @@ pub fn clear(k_manifest: &[u8; 32], scope: &ResetScope<'_>, paths: &LedgerPaths)
             Ok(record) => {
                 // 能解密但指纹不是「这次要重置的那份卷」：不删，如实报告。
                 //
-                // **比较必须统一口径**：用户可能给完整 64 位，也可能按手册给前 8 位
-                // （`--fingerprint 91d70557`）。旧实现拿完整记录指纹与用户输入做字符串
-                // 全等，FP8 必然不等 → 可解密账本被静默归入 skipped，学生重启仍被拦。
-                let matches_filter = scope.fingerprint.is_none_or(|want| {
-                    fingerprint_short(&record.fingerprint) == fingerprint_short(want)
-                });
+                // **比较口径**：用户可能给完整 64 位，也可能按手册给前 8 位
+                // （`--fingerprint 91d70557`）。完整指纹按完整值精确比较（第 9 位
+                // 起打错不能被误删）；前 8 位才退回短指纹比较。
+                let matches_filter = scope
+                    .fingerprint
+                    .is_none_or(|want| record_matches_filter(&record.fingerprint, want));
                 if !matches_filter {
                     report.skipped_other_fingerprint.push(cand.label.clone());
                     continue;
@@ -1394,6 +1422,52 @@ mod tests {
             2,
             "别的指纹的账本必须保留：{report:?}"
         );
+    }
+
+    /// P3：完整 64 位 `--fingerprint` 必须按完整值精确匹配：
+    /// 前 8 位相同、第 9 位打错时**不能**删账本（旧实现统一按前 8 位比较，会误删）。
+    #[test]
+    fn clear_full_fingerprint_requires_full_match() {
+        let (paths, _data, _sheets) = file_only_paths("clear-fp64-typo");
+        let rec = record_with(2021001, 1, &fp(0xAB), 1);
+        write_record(&K, &rec, &paths);
+
+        // 构造「前 8 位相同、第 9 位不同」的 64 位输入。
+        let mut typo = rec.fingerprint.clone();
+        let replacement = if typo.as_bytes()[8] == b'0' { '1' } else { '0' };
+        typo.replace_range(8..9, &replacement.to_string());
+        assert_eq!(&typo[..8], &rec.fingerprint[..8], "前提：前 8 位相同");
+        assert_ne!(typo, rec.fingerprint, "前提：完整值不同");
+
+        let scope = ResetScope {
+            student: 2021001,
+            session: 1,
+            fingerprint: Some(&typo),
+            current_card_fingerprints: &[],
+            force_clear_corrupted: false,
+        };
+        let report = clear(&K, &scope, &paths);
+        assert!(
+            report.deleted.is_empty(),
+            "打错一位的完整指纹不能删账本：{report:?}"
+        );
+        assert!(
+            !report.skipped_other_fingerprint.is_empty(),
+            "必须如实报告「指纹不一致、未删」：{report:?}"
+        );
+        assert_eq!(report.remaining.len(), 2, "两处账本都必须还在：{report:?}");
+
+        // 正向对照：正确的完整指纹仍然能删（不能因为口径变严就删不掉）。
+        let scope = ResetScope {
+            student: 2021001,
+            session: 1,
+            fingerprint: Some(&rec.fingerprint),
+            current_card_fingerprints: &[],
+            force_clear_corrupted: false,
+        };
+        let report = clear(&K, &scope, &paths);
+        assert!(!report.deleted.is_empty(), "正确指纹应删除：{report:?}");
+        assert!(report.remaining.is_empty(), "{report:?}");
     }
 
     /// `ClearReport.checked` 必须如实列出本次检查的位置：CLI 的「复查」靠它说明范围。

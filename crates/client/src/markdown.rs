@@ -81,6 +81,36 @@ thread_local! {
     pub(crate) static PARSE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+thread_local! {
+    /// 解析缓存降级提示（单题题干超过字节预算、不缓存）是否待展示。
+    /// 用 thread_local：GUI 渲染线程与测试线程互不影响；取值即清除，保证只说明一次。
+    static CACHE_DEGRADED_PENDING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// 解析缓存降级的一次性说明（P2）。
+///
+/// 单题题干超过缓存预算时仍会正确解析（只是不缓存），但滚动重绘会变卡；
+/// 学生/监考看到一次明确说明才知道"卡"不是程序坏了。取走即清空。
+pub fn take_cache_degraded_notice() -> Option<&'static str> {
+    let pending = CACHE_DEGRADED_PENDING.with(|c| c.replace(false));
+    pending.then_some(
+        "⚠ 本题题干图片数据过大，超出解析缓存预算：内容仍会显示，但滚动/重绘可能变卡。\
+         如影响作答请立即举手，由监考处理。",
+    )
+}
+
+/// 解析缓存的总字节预算（P2）。
+///
+/// 图片题干的 data URI 本来就大：`docs/图片使用教程.md` 建议单张 ≤1.5MB，
+/// base64 后约 2MB；20 张图的整卷约 40–60MB。旧预算 64MiB 在真实图片卷上会
+/// 被单题/整卷挤爆，退回"每帧重新解析+复制整段 base64"。取其 4 倍（256MiB）：
+/// 仍远小于图片纹理缓存（128MB）+ 字体（约 40MB）后的考场机可接受水位，
+/// 同时给 20 张 1.5MB 图片留足余量。
+///
+/// 注意：预算按**输入字节**记账，实际驻留约为 2 倍（`Block::Image.src` 保留
+/// 整条 URI 副本 + 段落拼接副本），见 [`parse_cached_with_budget`] 的注释。
+pub(crate) const CACHE_BUDGET_BYTES: usize = 256 * 1024 * 1024;
+
 /// 缓存条目类型：`(题干哈希, 解析结果, 占用的字节数)`。
 type ParseCache = std::collections::VecDeque<(u64, std::rc::Rc<Vec<Block>>, usize)>;
 
@@ -93,8 +123,22 @@ type ParseCache = std::collections::VecDeque<(u64, std::rc::Rc<Vec<Block>>, usiz
 /// 一道图片题每帧都要重新解析并复制整段 base64，鼠标移动时整帧几十 MB 的复制
 /// （C-P2-3）。现在按总字节预算淘汰：正常试卷（含 20 张图）能全部命中缓存。
 ///
-/// 键用 blake3(题干) 的前 8 字节；单条超过预算的极长题干不缓存（防一条撑爆）。
+/// 键用 blake3(题干) 的前 8 字节；单条超过预算的极长题干不缓存（防一条撑爆），
+/// 并置位一次性的降级说明（[`take_cache_degraded_notice`]）。
 pub fn parse_cached(input: &str) -> std::rc::Rc<Vec<Block>> {
+    parse_cached_with_budget(input, CACHE_BUDGET_BYTES)
+}
+
+/// 带预算参数的解析缓存（预算可注入：测试用小预算覆盖"超限降级"分支，
+/// 不必真的构造 256MiB 字符串）。
+///
+/// 记账口径：`bytes = input.len()` 是**输入**字节，不是实际驻留。解析结果
+/// （`Rc<Vec<Block>>`）里 `Block::Image.src` 保留整条 data URI 副本、段落拼接
+/// 也会复制，所以稳态内存约为记账值的 2 倍。预算按输入字节算而不是按估算
+/// 驻留算：估算不可能准确，而按输入记账至少保证"题面越大越先被淘汰"，
+/// 且同一份输入两次渲染的记账值稳定。256MiB 输入预算对应约 512MiB 驻留上限，
+/// 与图片纹理缓存（128MB）+ 字体（~40MB）合计仍在 8GB 考场机的可接受范围。
+fn parse_cached_with_budget(input: &str, budget: usize) -> std::rc::Rc<Vec<Block>> {
     use std::cell::RefCell;
     use std::collections::VecDeque;
 
@@ -103,11 +147,9 @@ pub fn parse_cached(input: &str) -> std::rc::Rc<Vec<Block>> {
         static CACHE: RefCell<ParseCache> = const { RefCell::new(VecDeque::new()) };
     }
     const LIMIT: usize = 128;
-    /// 缓存总字节预算：图片题干 base64 通常 0.5–3 MB，20 题约 40MB，取 64MiB。
-    /// 与图片纹理缓存（128MB 字节预算）同一量级，考场机可接受。
-    const CACHE_BUDGET_BYTES: usize = 64 * 1024 * 1024;
 
-    if input.len() > CACHE_BUDGET_BYTES {
+    if input.len() > budget {
+        CACHE_DEGRADED_PENDING.with(|c| c.set(true));
         return std::rc::Rc::new(parse(input));
     }
 
@@ -128,7 +170,7 @@ pub fn parse_cached(input: &str) -> std::rc::Rc<Vec<Block>> {
         let mut c = c.borrow_mut();
         c.push_back((key, blocks.clone(), bytes));
         let mut total: usize = c.iter().map(|(_, _, b)| *b).sum();
-        while c.len() > LIMIT || total > CACHE_BUDGET_BYTES {
+        while c.len() > LIMIT || total > budget {
             if let Some((_, _, freed)) = c.pop_front() {
                 total = total.saturating_sub(freed);
             } else {
@@ -730,6 +772,74 @@ mod parse_edge_tests {
         assert!(
             matches!(&a[1], Block::Image { key, .. } if *key != [0u8; 16]),
             "图片块要带缓存键，渲染时不必再对整条 URI 做 blake3"
+        );
+    }
+
+    /// P2：预算必须够真实图片卷（20 张 × 1.5MB 原图 ≈ 40–60MB base64）。
+    /// 这里守住常量本身，防止以后又按单题 64KiB/整卷 64MiB 的老口径改回去。
+    #[test]
+    fn cache_budget_holds_a_realistic_image_paper() {
+        assert_eq!(
+            CACHE_BUDGET_BYTES,
+            256 * 1024 * 1024,
+            "解析缓存预算必须是 256MiB（或按可用内存自适应的更新口径），不能退回 64MiB"
+        );
+    }
+
+    /// P2：真实的 2MB 级图片题干（单张 1.5MB 原图的 base64 量级）连续两次渲染
+    /// 只能真实解析一次——预算放大后必须仍然命中缓存。
+    #[test]
+    fn realistic_image_stem_is_parsed_once() {
+        let payload = "A".repeat(2 * 1024 * 1024);
+        let stem = format!("题干说明\n![示意图](data:image/png;base64,{payload})");
+        assert!(stem.len() > 2 * 1024 * 1024, "用例必须是真正的 MB 级题干");
+
+        let before = PARSE_CALLS.with(|c| c.get());
+        let a = parse_cached(&stem);
+        let b = parse_cached(&stem);
+        let calls = PARSE_CALLS.with(|c| c.get()) - before;
+        assert_eq!(calls, 1, "MB 级题干两次渲染只能真实解析一次（P2 预算）");
+        assert!(
+            std::rc::Rc::ptr_eq(&a, &b),
+            "MB 级题干也必须命中同一缓存条目"
+        );
+    }
+
+    /// P2：超过预算的题干不缓存，但**必须**给出一次性降级说明（不能静默变卡）。
+    ///
+    /// 用小预算注入覆盖分支，避免真的构造 256MiB 字符串。
+    #[test]
+    fn over_budget_stem_degrades_with_notice_once() {
+        // 先清掉可能残留的一次性标记（同一测试线程内）。
+        let _ = take_cache_degraded_notice();
+        let stem = format!("题干\n![图](data:image/png;base64,{})", "A".repeat(4096));
+        let before = PARSE_CALLS.with(|c| c.get());
+        let a = parse_cached_with_budget(&stem, 1024);
+        let b = parse_cached_with_budget(&stem, 1024);
+        let calls = PARSE_CALLS.with(|c| c.get()) - before;
+        assert_eq!(calls, 2, "超预算的题干不缓存：两次都必须真实解析");
+        assert!(
+            !std::rc::Rc::ptr_eq(&a, &b),
+            "不缓存时每次返回新的 Rc（不共享）"
+        );
+
+        let notice = take_cache_degraded_notice().expect("超预算必须给一次降级说明");
+        assert!(notice.contains("缓存预算"), "说明要讲清原因：{notice}");
+        assert!(
+            take_cache_degraded_notice().is_none(),
+            "降级说明只给一次（取走即清空）"
+        );
+    }
+
+    /// P2：预算内的题干不会误触发降级说明。
+    #[test]
+    fn in_budget_stem_does_not_degrade() {
+        let _ = take_cache_degraded_notice();
+        let stem = format!("题干\n![图](data:image/png;base64,{})", "A".repeat(128));
+        let _ = parse_cached_with_budget(&stem, 1024 * 1024);
+        assert!(
+            take_cache_degraded_notice().is_none(),
+            "预算内的题干不能报降级"
         );
     }
 }

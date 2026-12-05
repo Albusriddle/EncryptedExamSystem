@@ -10,15 +10,23 @@ use eframe::egui;
 
 use common::branding;
 
+/// 标记文件名（放在用户数据目录下）。
+const MARKER_FILE_NAME: &str = "skip_welcome";
+
 /// 「不再提示」标记文件路径。取不到用户目录时返回 `None`（每次都弹）。
 ///
 /// 目录口径统一走 [`crate::paths::user_data_dir`]：以前这里用
 /// `LOCALAPPDATA` / `HOME`（得到 `$HOME/ExamSystem`），而答题卡用
 /// `$HOME/.local/share/ExamSystem`，Linux 上会出现两个 `ExamSystem` 目录。
 fn marker_path() -> Option<PathBuf> {
-    let path = crate::paths::user_data_dir()?.join("skip_welcome");
+    let path = marker_path_at(&crate::paths::user_data_dir()?);
     migrate_legacy_marker(&path);
     Some(path)
+}
+
+/// 在给定数据根目录下取标记路径（测试注入用；生产路径 = 用户数据目录）。
+fn marker_path_at(data_root: &std::path::Path) -> PathBuf {
+    data_root.join(MARKER_FILE_NAME)
 }
 
 /// 把旧版 Linux 上的标记搬到统一目录（一次性，失败忽略）。
@@ -66,21 +74,41 @@ const MARKER_CONTENT: &[u8] = b"dismissed-v1";
 /// 只认**内容匹配**的标记文件：空文件、写入中断留下的残片都不算。
 /// 这样即使文件系统出问题，最坏情况是"再弹一次"，而不是永久静默。
 pub fn is_dismissed() -> bool {
-    marker_path().is_some_and(|p| {
-        std::fs::read(p)
-            .map(|b| b == MARKER_CONTENT)
-            .unwrap_or(false)
-    })
+    marker_path().is_some_and(|p| marker_reads_dismissed(&p))
+}
+
+/// 读一个标记文件是否代表"已选择不再提示"（生产与测试共用同一判据）。
+fn marker_reads_dismissed(path: &std::path::Path) -> bool {
+    std::fs::read(path)
+        .map(|b| b == MARKER_CONTENT)
+        .unwrap_or(false)
+}
+
+/// 写标记文件（生产与测试共用同一实现；写失败不影响使用，只是下次还会弹）。
+fn write_dismissed_marker(path: &std::path::Path) {
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = std::fs::write(path, MARKER_CONTENT);
 }
 
 /// 记住「不再提示」。写失败不影响使用，只是下次还会弹。
 fn remember_dismissed() {
     if let Some(p) = marker_path() {
-        if let Some(dir) = p.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        let _ = std::fs::write(p, MARKER_CONTENT);
+        write_dismissed_marker(&p);
     }
+}
+
+/// 测试注入：在给定数据根目录下读「是否已选择不再提示」。
+#[cfg(test)]
+fn is_dismissed_at(data_root: &std::path::Path) -> bool {
+    marker_reads_dismissed(&marker_path_at(data_root))
+}
+
+/// 测试注入：在给定数据根目录下写「不再提示」标记。
+#[cfg(test)]
+fn remember_dismissed_at(data_root: &std::path::Path) {
+    write_dismissed_marker(&marker_path_at(data_root));
 }
 
 /// 欢迎弹窗状态。
@@ -217,8 +245,9 @@ impl Welcome {
 
         // 诊断：设置 EES_DEBUG_LAYOUT=<文件> 可把弹窗与视口的实际矩形写出来。
         // 截图在 DPI/多显示器下不可靠，让程序自己报告才可信。
+        // 统一经 crate 级 `diag_path`（debug 构建才生效），不在 release 里留调试开关。
         #[cfg(debug_assertions)]
-        if let Some(path) = std::env::var_os("EES_DEBUG_LAYOUT") {
+        if let Some(path) = crate::diag_path("EES_DEBUG_LAYOUT") {
             let dx = popup_rect.center().x - screen.center().x;
             let dy = popup_rect.center().y - screen.center().y;
             let font_source = ctx.data(|data| {
@@ -323,12 +352,17 @@ mod tests {
     #[test]
     fn dismiss_flag_roundtrip() {
         let base = tmp("roundtrip");
-        let mark = base.join("skip_welcome");
-        assert!(!mark.is_file(), "初始不应存在标记");
-        // 模拟用户勾选「不再提示」
-        std::fs::create_dir_all(mark.parent().unwrap()).unwrap();
-        std::fs::write(&mark, MARKER_CONTENT).unwrap();
-        assert_eq!(std::fs::read(&mark).unwrap(), MARKER_CONTENT);
+        assert!(!is_dismissed_at(&base), "初始不应存在标记");
+        // 走生产函数的真实写入口（不再自己 fs::write 一份再读回来证明文件系统会工作）。
+        remember_dismissed_at(&base);
+        assert!(
+            marker_path_at(&base).is_file(),
+            "「不再提示」必须写出标记文件"
+        );
+        assert!(
+            is_dismissed_at(&base),
+            "写过标记后 is_dismissed 必须为真（下次启动不再弹）"
+        );
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -337,20 +371,18 @@ mod tests {
     #[test]
     fn empty_or_corrupt_marker_is_not_dismissed() {
         let base = tmp("corrupt");
-        let mark = base.join("skip_welcome");
+        let mark = marker_path_at(&base);
         std::fs::create_dir_all(mark.parent().unwrap()).unwrap();
 
         std::fs::write(&mark, b"").unwrap();
-        let empty_ok = std::fs::read(&mark)
-            .map(|b| b == MARKER_CONTENT)
-            .unwrap_or(false);
-        assert!(!empty_ok, "空文件不应被视为已选择不再提示");
+        assert!(!is_dismissed_at(&base), "空文件不应被视为已选择不再提示");
 
         std::fs::write(&mark, b"1").unwrap();
-        let junk_ok = std::fs::read(&mark)
-            .map(|b| b == MARKER_CONTENT)
-            .unwrap_or(false);
-        assert!(!junk_ok, "内容不符不应被视为已选择不再提示");
+        assert!(!is_dismissed_at(&base), "内容不符不应被视为已选择不再提示");
+
+        // 正向对照：同一路径写入合法内容后必须立刻为真（防止判据恒假）。
+        std::fs::write(&mark, MARKER_CONTENT).unwrap();
+        assert!(is_dismissed_at(&base), "合法标记必须被识别");
 
         let _ = std::fs::remove_dir_all(&base);
     }

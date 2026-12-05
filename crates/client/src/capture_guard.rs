@@ -85,12 +85,13 @@ pub fn apply_with(mut set: impl FnMut(u32) -> bool) -> AffinityOutcome {
 
 /// 包策略与 debug 逃生阀的合并结果。
 ///
-/// `EES_CAPTURE_GUARD=0/1` 只在 debug 构建存在（与其它 `EES_*` 诊断变量同口径），
-/// release 里整段不编译——否则等于给考生留了一个关掉防护的开关。
+/// `EES_CAPTURE_GUARD=0/1` 只在 debug 构建存在（与其它 `EES_*` 诊断变量同口径，
+/// 统一经 crate 级 `diag_env` 访问），release 里整段不编译——否则等于给考生
+/// 留了一个关掉防护的开关。
 pub fn guard_enabled(package_policy: bool) -> bool {
     #[cfg(debug_assertions)]
     {
-        if let Ok(raw) = std::env::var("EES_CAPTURE_GUARD") {
+        if let Some(raw) = crate::diag_env::<String>("EES_CAPTURE_GUARD") {
             match raw.trim() {
                 "0" => return false,
                 "1" => return true,
@@ -244,19 +245,13 @@ pub fn now_hhmmss() -> String {
     hhmmss_from_datetime(&text)
 }
 
-/// 审计日志文件名里的指纹段：只保留 ASCII 字母数字前 8 位（与账本同一套消毒规则，
-/// 防止来自包内 header 的指纹字符串拼进文件名造成路径穿越）。
+/// 审计日志文件名里的指纹段：**复用账本的消毒规则**（只保留 ASCII 字母数字
+/// 前 8 位，防止来自包内 header 的指纹字符串拼进文件名造成路径穿越）。
+///
+/// 以前这里有一份与 `submission_ledger::fingerprint_short` 完全相同的实现，
+/// 改一处漏一处会让切屏日志与账本文件名口径分叉（P3）。现在只有一个来源。
 fn fingerprint_short(fingerprint: &str) -> String {
-    let out: String = fingerprint
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric())
-        .take(8)
-        .collect();
-    if out.is_empty() {
-        "unknown".to_string()
-    } else {
-        out
-    }
+    crate::submission_ledger::fingerprint_short(fingerprint)
 }
 
 /// 切屏审计日志路径：与答题卡同目录，`focus-<学号>-<场次>-<试卷指纹前 8 位>.jsonl`。
@@ -404,5 +399,24 @@ mod tests {
         let weird = focus_log_path(&sheet, 2021001, 1, "../../etc/passwd");
         assert_eq!(weird, PathBuf::from("dir/focus-2021001-1-etcpassw.jsonl"));
         assert!(!weird.to_string_lossy().contains(".."));
+    }
+
+    /// P3：切屏日志与账本必须共用**同一份**指纹消毒规则（以前是两份拷贝）。
+    #[test]
+    fn fingerprint_short_is_shared_with_submission_ledger() {
+        for raw in [
+            "91d7055714f35f87",
+            "../../etc/passwd",
+            "",
+            "中文-ASCII_1234",
+        ] {
+            assert_eq!(
+                fingerprint_short(raw),
+                crate::submission_ledger::fingerprint_short(raw),
+                "切屏日志与账本取指纹段的口径必须一致（{raw:?}）"
+            );
+        }
+        assert_eq!(fingerprint_short("91d7055714f35f87"), "91d70557");
+        assert_eq!(fingerprint_short(""), "unknown", "空指纹要有稳定兜底");
     }
 }
