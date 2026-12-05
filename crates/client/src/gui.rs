@@ -233,8 +233,12 @@ pub struct ExamApp {
     /// 一次性闸门置位后，学生点「重试保存」把文件补出来也不会再自动定位；
     /// 这个标志用来在补写成功后重新触发一次。
     auto_reveal_missing: bool,
-    /// 考试进行中关窗的二次确认框（U-P2-4）。`true` = 正在问。
-    close_confirm: bool,
+    /// 考试进行中关窗的二次确认状态机（U-P2-4）。
+    ///
+    /// 不能用一个裸 `bool`：确认后必须记住"已放行"，否则我们自己发出的
+    /// `ViewportCommand::Close` 会在下一帧变回 `close_requested()` 并被再次取消，
+    /// 造成「退出考试按钮点了没反应」（v1.13.4 真实缺陷，见 `CloseGuard` 注释）。
+    close_guard: CloseGuard,
     /// 上一次尝试登录的学号：登录失败返回 Idle 时保留（P3-7）。
     ///
     /// 旧实现 `Stage::Idle { input: String::new(), … }` 把学号与 PIN 一起清空，
@@ -312,7 +316,7 @@ impl ExamApp {
             startup_notice: None,
             copy_notice: None,
             auto_reveal_missing: false,
-            close_confirm: false,
+            close_guard: CloseGuard::default(),
             last_student_input: None,
             last_save_durable: false,
             review_mode: false,
@@ -694,24 +698,36 @@ impl eframe::App for ExamApp {
         // U-P2-4：考试进行中关窗必须二次确认。
         // 网页端有 beforeunload，桌面端旧实现直接退出（只落盘），学生误触 Alt+F4
         // 就会中断本次考试界面且剩余时间不暂停。已交卷/到点收卷后不再拦。
-        if ctx.input(|i| i.viewport().close_requested())
-            && should_confirm_close(
-                matches!(self.stage, Stage::Paper(_)),
-                self.expired,
-                self.sheet.as_ref().is_some_and(|s| s.submitted),
-            )
+        //
+        // 判定走 `CloseGuard`：确认后置位 `allowed`，**不再取消**我们自己发出的
+        // `ViewportCommand::Close`（它会在下一帧变回 close_requested）。
+        let need_close_confirm = should_confirm_close(
+            matches!(self.stage, Stage::Paper(_)),
+            self.expired,
+            self.sheet.as_ref().is_some_and(|s| s.submitted),
+        );
+        let close_requested = ctx.input(|i| i.viewport().close_requested());
+        match self
+            .close_guard
+            .on_frame(close_requested, need_close_confirm)
         {
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            self.close_confirm = true;
+            CloseFrame::AskToConfirm => {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            }
+            // AllowClose：不发 CancelClose，eframe 会在本帧结束时关窗。
+            CloseFrame::AllowClose | CloseFrame::None => {}
         }
-        if self.close_confirm {
+        // Esc = 继续考试：对话框必须有键盘退路（退出是危险动作，不绑回车）。
+        self.close_guard.cancel_on_escape(ctx);
+        if self.close_guard.asking {
             match render_close_confirm(ctx) {
                 Some(true) => {
-                    self.close_confirm = false;
+                    // 先确认再保存：确认框关掉后本帧就会发 Close，下一帧窗口已关闭。
+                    self.close_guard.confirm_exit();
                     self.save_sheet_now();
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
-                Some(false) => self.close_confirm = false,
+                Some(false) => self.close_guard.cancel(),
                 None => {}
             }
         }
@@ -1665,17 +1681,105 @@ fn should_confirm_close(stage_is_paper: bool, expired: bool, submitted: bool) ->
     stage_is_paper && !expired && !submitted
 }
 
+/// 一帧关窗请求该做什么（U-P2-4 的帧状态机，纯函数便于单测）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CloseFrame {
+    /// 本帧没有关窗请求：什么都不做。
+    None,
+    /// 考试进行中：取消本次关闭并弹确认框。
+    AskToConfirm,
+    /// 放行：**不发** `CancelClose`，让 eframe 把窗口关掉。
+    AllowClose,
+}
+
+/// 关窗确认的状态机。
+///
+/// ## 为什么需要 `allowed` 闩锁（v1.13.5 修复真实缺陷）
+///
+/// 学生点「退出考试」后我们发送 `ViewportCommand::Close`；egui/eframe 会把它变成
+/// **下一帧**的 `ViewportEvent::Close`（`egui-winit/src/lib.rs` 的
+/// `ViewportCommand::Close => info.events.push(ViewportEvent::Close)`，且 eframe 每帧把
+/// `viewport.info` 原样塞进下一帧 `RawInput`）。于是下一帧 `close_requested()` 又为真。
+///
+/// 旧实现只看 `close_requested()`、没有"已经确认过"的状态，于是又发 `CancelClose`
+/// 把这次关闭取消掉 → 确认框重新出现 → 学生**无论点多少次「退出考试」都退不出去**
+/// （真实用户报障："弹窗里的确认退出按钮点击无效"）。
+///
+/// `allowed` 一旦置位就放行：自己发出的 Close 不会再被自己取消。
+#[derive(Debug, Default)]
+struct CloseGuard {
+    /// 学生已确认退出：后续任何关闭请求都直接放行。
+    allowed: bool,
+    /// 确认框正在显示。
+    asking: bool,
+}
+
+impl CloseGuard {
+    /// 处理一帧的关窗请求。`need_confirm` = 当前是否属于"考试进行中"。
+    fn on_frame(&mut self, close_requested: bool, need_confirm: bool) -> CloseFrame {
+        // 弹窗期间学生交卷/到点：确认框必须自动收起，不能留一个骗人的对话框。
+        if self.asking && !need_confirm {
+            self.asking = false;
+        }
+        if !close_requested {
+            return CloseFrame::None;
+        }
+        // 已确认退出（或本来就不需要确认）→ 放行，不再取消。
+        if self.allowed || !need_confirm {
+            return CloseFrame::AllowClose;
+        }
+        self.asking = true;
+        CloseFrame::AskToConfirm
+    }
+
+    /// 学生点了「退出考试」。
+    fn confirm_exit(&mut self) {
+        self.allowed = true;
+        self.asking = false;
+    }
+
+    /// 学生点了「继续考试」/ 按了 Esc。
+    fn cancel(&mut self) {
+        self.asking = false;
+    }
+
+    /// 确认框里按 Esc = 继续考试（退出是危险动作，不绑回车，但必须有键盘退路）。
+    fn cancel_on_escape(&mut self, ctx: &egui::Context) -> bool {
+        if self.asking && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.asking = false;
+            return true;
+        }
+        false
+    }
+}
+
 /// 关窗确认框的标题与正文（测试与界面共用同一份文案，避免只测纯函数、界面漏接）。
 const CLOSE_CONFIRM_TITLE: &str = "确认退出考试？";
 const CLOSE_CONFIRM_BODY: &str = "退出后本次作答会保存到答题卡，但考试时间不会暂停，\
                                  重新打开需要再输入学号（剩余时间照常计算）。";
 
 /// 关窗二次确认框。返回 `Some(true)` = 学生确认退出，`Some(false)` = 取消，`None` = 还在选。
+///
+/// 先铺一层全屏遮罩：确认期间必须把弹窗背后的点击吸掉，否则学生可能点到「交卷」
+/// 之类的按钮（旧实现没有遮罩，弹窗只是"浮在上面"）。
 fn render_close_confirm(ctx: &egui::Context) -> Option<bool> {
+    let screen = ctx.screen_rect();
+    egui::Area::new(egui::Id::new("close_confirm_scrim"))
+        .order(egui::Order::Middle)
+        .fixed_pos(screen.min)
+        .interactable(true)
+        .show(ctx, |ui| {
+            let (rect, _resp) =
+                ui.allocate_exact_size(screen.size(), egui::Sense::click_and_drag());
+            ui.painter()
+                .rect_filled(rect, 0.0, egui::Color32::from_black_alpha(140));
+        });
+
     let mut result = None;
     egui::Window::new(CLOSE_CONFIRM_TITLE)
         .collapsible(false)
         .resizable(false)
+        .order(egui::Order::Foreground)
         .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
         .show(ctx, |ui| {
             ui.label(CLOSE_CONFIRM_BODY);
@@ -6473,6 +6577,203 @@ mod tests {
         let _ = run_frame(&mut notice, vec![egui::Event::PointerMoved(pos), press]);
         let _ = run_frame(&mut notice, vec![release]);
         assert!(notice.is_none(), "点「知道了」后告警应清空");
+    }
+
+    /// U-P2-4 回归（v1.13.4 真实缺陷）：确认退出后，我们自己发出的 Close 会变成
+    /// 下一帧的 `close_requested`；必须**放行**而不是再次取消，否则窗口永远关不掉。
+    #[test]
+    fn close_guard_confirm_exit_is_not_cancelled_again() {
+        let mut g = CloseGuard::default();
+        // 帧 1：学生点窗口 X → 取消并弹框。
+        assert_eq!(g.on_frame(true, true), CloseFrame::AskToConfirm);
+        assert!(g.asking, "必须真的显示确认框");
+        // 学生点「退出考试」。
+        g.confirm_exit();
+        assert!(!g.asking);
+        // 帧 2：eframe 把 ViewportCommand::Close 转成 ViewportEvent::Close，
+        // close_requested 再次为真。这里必须放行（旧实现在此又发 CancelClose → 死循环）。
+        assert_eq!(
+            g.on_frame(true, true),
+            CloseFrame::AllowClose,
+            "确认退出后不得再取消自己的关闭请求（否则按钮无效）"
+        );
+        // 之后的帧也不会再把它拦回来。
+        assert_eq!(g.on_frame(true, true), CloseFrame::AllowClose);
+    }
+
+    /// 取消（继续考试）不改变后续行为：再点 X 仍要重新确认，且不会残留弹窗。
+    #[test]
+    fn close_guard_cancel_keeps_app_open_and_reasks() {
+        let mut g = CloseGuard::default();
+        assert_eq!(g.on_frame(true, true), CloseFrame::AskToConfirm);
+        g.cancel();
+        assert!(!g.asking, "取消后弹窗必须收起");
+        assert_eq!(g.on_frame(false, true), CloseFrame::None);
+        assert!(!g.asking);
+        assert_eq!(
+            g.on_frame(true, true),
+            CloseFrame::AskToConfirm,
+            "再点 X 仍要确认"
+        );
+    }
+
+    /// 已交卷 / 到点：不拦；弹窗期间状态变化要自动收起，不能留一个骗人的确认框。
+    #[test]
+    fn close_guard_auto_dismisses_when_confirm_no_longer_needed() {
+        let mut g = CloseGuard::default();
+        assert_eq!(
+            g.on_frame(true, false),
+            CloseFrame::AllowClose,
+            "已交卷/到点放行"
+        );
+        let mut g = CloseGuard::default();
+        assert_eq!(g.on_frame(true, true), CloseFrame::AskToConfirm);
+        // 弹窗期间学生交卷成功（或到点）→ 下一帧不再需要确认。
+        assert_eq!(g.on_frame(false, false), CloseFrame::None);
+        assert!(!g.asking, "不再需要确认时必须自动收起");
+    }
+
+    /// 没有关窗请求时不能弹框、不能自放行。
+    #[test]
+    fn close_guard_idle_frame_does_nothing() {
+        let mut g = CloseGuard::default();
+        assert_eq!(g.on_frame(false, true), CloseFrame::None);
+        assert!(!g.asking);
+        assert!(!g.allowed);
+    }
+
+    /// 真点击回归（用户报障的直接对象）：确认框里的「退出考试」必须真的收到点击。
+    ///
+    /// v1.13.4 的按钮其实能收到点击，但点完又被自己的 CancelClose 取消（见
+    /// `close_guard_confirm_exit_is_not_cancelled_again`）。这里补上"按钮本身可点"的行为断言，
+    /// 避免以后改布局/换控件把点击接丢了却没人发现。
+    #[test]
+    fn close_confirm_buttons_receive_real_clicks() {
+        fn run_click(needle: &str) -> Option<bool> {
+            let ctx = egui::Context::default();
+            let step = |events: Vec<egui::Event>| {
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1000.0, 800.0),
+                    )),
+                    events,
+                    ..Default::default()
+                };
+                let mut got = None;
+                let out = ctx.run(input, |ctx| {
+                    got = render_close_confirm(ctx);
+                });
+                (out, got)
+            };
+            // egui 的 Window 首帧只做布局测量，第二帧才画出来。
+            let _ = step(vec![]);
+            let (out, _) = step(vec![]);
+            let pos = find_text_rect(&out, needle).center();
+            let modifiers = egui::Modifiers::default();
+            let _ = step(vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers,
+                },
+            ]);
+            let (_, got) = step(vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers,
+            }]);
+            got
+        }
+        assert_eq!(run_click("退出考试"), Some(true), "「退出考试」必须可点");
+        assert_eq!(run_click("继续考试"), Some(false), "「继续考试」必须可点");
+    }
+
+    /// 遮罩回归：确认框弹出时，弹窗背后的按钮不能被点到
+    /// （否则学生可能一边"确认退出"一边误触「交卷」）。
+    #[test]
+    fn close_confirm_scrim_absorbs_background_clicks() {
+        let ctx = egui::Context::default();
+        let mut bg_clicked = false;
+        let mut step = |events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1000.0, 800.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    // 放在左上角，明显在居中对话框之外。
+                    if ui.button("背景按钮").clicked() {
+                        bg_clicked = true;
+                    }
+                });
+                let _ = render_close_confirm(ctx);
+            })
+        };
+        let _ = step(vec![]);
+        let out = step(vec![]);
+        let pos = find_text_rect(&out, "背景按钮").center();
+        let modifiers = egui::Modifiers::default();
+        let _ = step(vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers,
+            },
+        ]);
+        let _ = step(vec![egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers,
+        }]);
+        assert!(
+            !bg_clicked,
+            "确认框弹出时背景按钮必须点不动（遮罩要吸掉点击）"
+        );
+    }
+
+    /// 真实 egui 输入链路：`ViewportEvent::Close` 必须能被 `close_requested()` 读到
+    /// （防止我们误用 API 导致"守卫永远不触发"或"永远触发"）。
+    #[test]
+    fn close_requested_is_visible_from_real_raw_input() {
+        let ctx = egui::Context::default();
+        let mut seen = None;
+        let mut viewports = egui::ViewportIdMap::default();
+        viewports.insert(
+            egui::ViewportId::ROOT,
+            egui::ViewportInfo {
+                events: vec![egui::ViewportEvent::Close],
+                ..Default::default()
+            },
+        );
+        let with_close = egui::RawInput {
+            viewports,
+            ..Default::default()
+        };
+        let _ = ctx.run(with_close, |ctx| {
+            seen = Some(ctx.input(|i| i.viewport().close_requested()));
+        });
+        assert_eq!(
+            seen,
+            Some(true),
+            "带 ViewportEvent::Close 的帧必须判定为关闭请求"
+        );
+
+        let mut seen_after = None;
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            seen_after = Some(ctx.input(|i| i.viewport().close_requested()));
+        });
+        assert_eq!(seen_after, Some(false), "没有事件时不能误判为关闭请求");
     }
 
     /// U-P2-4：只有「试卷阶段 + 未到点 + 未交卷」才拦关窗；确认框必须画选项文案。
