@@ -9,7 +9,7 @@
 > **不要把它宣传成「防作弊系统」**：本系统失效的正是作弊面（同场题干可解），不是机密性。
 > 需要**题干保密 / 防伪造答题卡 / 可举证提交**时请用**网页模式**（学生不拿考试包，服务端封存答题卡并写收据）；坚持离线模式则按 R-01～R-04 接受相应边界。
 >
-> 当前版本：**1.13.4**（已发布；`VERSION` / `Cargo.toml` / `admin/pyproject.toml` 三处一致；锁文件与各文档
+> 当前版本：**1.13.5**（已发布；`VERSION` / `Cargo.toml` / `admin/pyproject.toml` 三处一致；锁文件与各文档
 > 「适用版本」标记由 `scripts/bump-version.sh` 派生）。
 
 | 组件 | 技术形态 | 职责 |
@@ -348,12 +348,12 @@ worker/              Cloudflare Worker 时间服务（只有空的 `worker/src`�
 
 ---
 
-## 8. 测试与验证基线（v1.13.4）
+## 8. 测试与验证基线（v1.13.5）
 
 | 项 | 基线 |
 |---|---|
-| Rust | 数量以当次 `cargo test` 输出为准；v1.13.4 基线：Windows **654 passed**（本机实测；builder 36（28+8）/ client 245 / common 182 / server 191），Linux 以 CI 输出为准 |
-| Python | 数量以当次 `pytest` / `run-admin-tests.sh` 输出为准；v1.13.4 基线：Windows **658 passed + 9 skipped**（JUnit tests=667、0 failed；PySide6 offscreen；跳过项为 Linux 专属/权限语义用例）。`run-admin-tests.sh` 按 JUnit 断言「tests ≥ 576、skipped ≤ 9」，依赖回退导致整批 skip 会变红 |
+| Rust | 数量以当次 `cargo test` 输出为准；v1.13.5 基线：Windows **661 passed**（本机实测；builder 36（28+8）/ client 252 / common 182 / server 191），Linux 以 CI 输出为准 |
+| Python | 数量以当次 `pytest` / `run-admin-tests.sh` 输出为准；v1.13.5 基线：Windows **658 passed + 9 skipped**（JUnit tests=667、0 failed；PySide6 offscreen；跳过项为 Linux 专属/权限语义用例）。`run-admin-tests.sh` 按 JUnit 断言「tests ≥ 576、skipped ≤ 9」，依赖回退导致整批 skip 会变红 |
 | 密钥嵌入端到端 | `scripts/verify-embed.sh`：v1.13.4 基线 **18 项**（新增「发布用 client 必须是 PLAIN 模板、未内嵌 `K_MANIFEST`」断言），以脚本末行为准 |
 | 发布预检 | `scripts/preflight-release.sh`：v1.13.4 起：非 `--full` **28 项通过 + 1 项跳过**（跳过 = 管理端 PySide6 打包，汇总行显式打印；发布门禁要求 0 跳过）；`--full` **33 项**、0 跳过。脚本内有预期项数断言（PASS+SKIP 必须等于预期），跳过项单独计数；发布门禁（CI `release-preflight` / release `release-gate`）要求 **0 跳过** |
 | 前端自测 | `node scripts/test-frontend.mjs`：v1.13.4 基线 **68 项**（含 `node --check`、全仓 marker scan、复制范围/终态/登录时间窗/填空改错结构/`<dialog>` 降级等行为断言；以脚本末行为准） |
