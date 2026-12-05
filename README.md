@@ -112,9 +112,10 @@
 
 **不支持**：链接、斜体、删除线、嵌套列表、HTML。`![x](https://…)` 不会联网加载，只按文字显示。
 
-> **图片题性能（v1.13.4 起）**：题干解析缓存改为按**总字节预算**（64 MiB），含大图 data URI 的题干也能命中；
-> 同一张图的 BLAKE3 键在解析时只算一次，滚动/重绘不再每帧重新解析整段 base64。纹理缓存仍为 128 MB / 32 张，
-> 图片硬上限仍为 4 MB / 4096 px；详见 [图片使用教程](docs/图片使用教程.md)。
+> **图片题性能（v1.13.4 起）**：题干解析缓存改为按**总字节预算**（v1.13.4 为 64 MiB，2026-12 审阅实测
+> 20 张大图卷会被挤爆后上调为 **256 MiB**），含大图 data URI 的题干也能命中；单题超过预算时内容仍正常显示，
+> 只是不缓存（重绘时重新解析）。同一张图的 BLAKE3 键在解析时只算一次，滚动/重绘不再每帧
+> 重新解析整段 base64。纹理缓存仍为 128 MB / 32 张，图片硬上限仍为 4 MB / 4096 px；详见 [图片使用教程](docs/图片使用教程.md)。
 
 > **加粗不跨行**是为输出示例服务的：一整行只有 `*` / `**` / `***` 的「星号三角形」不会再被下一行
 > 吃掉（v1.9.0 修的正是这个 bug）。
@@ -163,7 +164,7 @@
 ### 1.8 收卷、判分、审计
 
 - 答题卡 `.eea` 加密落盘，文件名 `answers-<学号>-<场次>-<试卷指纹前8位>.eea`；
-- **桌面端交卷 / 结束页显示答题卡路径**（路径显示 v1.13.0 起；交卡指引 v1.13.3 起，v1.13.4 改中性文案）：大字显示 `答题卡已保存到：<完整路径>` 与 `branding.json` 的 `answer_submit_hint`：「**交卷后请按监考要求提交答题卡：①如监考提供了群里的答题卡提交链接，请打开链接，在页面里上传这份 `.eea` 文件（在自动打开的文件夹或下方路径里）；②看到页面提示上传成功再离开考场（有疑问举手找监考老师）；③如监考要求现场交卡，请按监考要求把这份 `.eea` 交给监考老师。不要用 QQ 直接发文件；删除它会导致无法再次提交。**」（**不把 QQ 写成必经路径**，第①步是条件句、第③步是现场交卡），并提供「复制路径」「打开所在文件夹」按钮（复制成功显示绿字「✓ 已复制路径（可粘贴到提交页）」，v1.13.4 起）；**首次进入锁定页且已冻结、已落盘时自动打开答题卡文件夹并复制完整路径（每张答题卡只自动定位一次：成功后写入与答题卡同目录的持久标记 `.revealed`，换卷/新卡才会再次触发；失败时显示原因）**——剪贴板会被这条完整路径覆盖；答题卡未落盘 / 文件被删除 / 整卡超限未能自动交卷时红字告警（后两者给「重试保存」/ 现场处理提示与卡路径），监考需逐台核对文件已交。**高风险考试按现场收卡流程执行**（学生按监考要求把 `.eea` 交给监考，不依赖群链接），见教师手册 6.4 / 8.1；
+- **桌面端交卷 / 结束页显示答题卡路径**（路径显示 v1.13.0 起；交卡指引 v1.13.3 起，v1.13.4 改中性文案）：大字显示 `答题卡已保存到：<完整路径>` 与 `branding.json` 的 `answer_submit_hint`：「**交卷后请按监考要求提交答题卡：①如监考提供了群里的答题卡提交链接，请打开链接，在页面里上传这份 `.eea` 文件（在自动打开的文件夹或下方路径里）；②看到页面提示上传成功再离开考场（有疑问举手找监考老师）；③如监考要求现场交卡，请按监考要求把这份 `.eea` 交给监考老师。不要用 QQ 直接发文件；删除它会导致无法再次提交。**」（**不把 QQ 写成必经路径**，第①步是条件句、第③步是现场交卡），并提供「复制路径」「打开所在文件夹」按钮（复制成功显示绿字「✓ 已复制路径（可粘贴到提交页）」，v1.13.4 起）；**首次进入锁定页且已冻结、已落盘时自动打开答题卡文件夹并复制完整路径（每张答题卡只自动定位一次：成功后写入与答题卡同目录的持久标记 `.<答题卡文件名>.revealed`（如 `.answers-2021001-1-ab12cd34.eea.revealed`），换卷/新卡才会再次触发；失败时显示原因）**——剪贴板会被这条完整路径覆盖；答题卡未落盘 / 文件被删除 / 整卡超限未能自动交卷时红字告警（后两者给「重试保存」/ 现场处理提示与卡路径），监考需逐台核对文件已交。**高风险考试按现场收卡流程执行**（学生按监考要求把 `.eea` 交给监考，不依赖群链接），见教师手册 6.4 / 8.1；
 - 教师端批量校验，**必须选择学生端包**（否则无法证明答题卡绑定了本包原卷；v1.13.4 起输入框标签即「学生端包（必选，用于绑定校验）」，主密钥必须是 64 位十六进制，校验中可取消；判分按答题卡所属场次解析题库，不同场次可用相同题目 ID，同场次跨库重复会被拒绝）；
 - 管理端健壮性（v1.13.4 起）：所有危险确认默认「否」（回车不执行危险操作）；保存前先校验、坏工程可从 `.bak` 恢复；外部题库逐条错误、畸形文件不再整批崩；收据验签原因中文化并支持跨机验签；损坏卡交卷时间显示「交卷时间异常」；大题库难度 DP 超上限时用近似校验并提示；导出 CSV 防公式注入；监考令牌默认遮罩；`--dump-ui` 缺参给可行动报错；
 - 缺考名单（已交卷 / 未交卷 / 缺考 / 校验失败 / 名单外）、**五份成绩 CSV + `说明.txt`** （明细 / 汇总 / 未判分 / 全量 / 考生成绩表；`说明.txt` 为 `utf-8-sig`）；
@@ -183,7 +184,7 @@
 - 答题卡不是明文；
 - 工程文件默认口令加密（`EESPROJ3`，兼容读取 `EESPROJ2`；Argon2id + AES-256-GCM）；主密钥可导出 `.eekey` 加密备份；
 - 时间门禁失败即拒绝；
-- 发布链闸门（v1.13.4 起）：打包前扫描学生端模板不得内嵌 `K_manifest`（`EXAMKEY:EMBEDDED`）、三个 exe 版本必须与 `VERSION` 一致、全仓不得有未解决合并冲突标记；`builder` 的 manifest `file` 只允许 `--banks` 下相对子路径（拒绝绝对路径 / `..` / 符号链接逃逸）；
+- 发布链闸门（v1.13.4 起）：打包前扫描学生端模板不得内嵌 `K_manifest`（`EXAMKEY:EMBEDDED`）、三个 exe 版本必须与 `VERSION` 一致、全仓不得有未解决合并冲突标记；`builder` 的 manifest `file` 只允许 `--banks` 下相对子路径（拒绝绝对路径 / `..` / 符号链接逃逸）；发布链的 `check-stub` 还会要求模板带 `EES-CAPABILITY:capture-guard-v1`（v1.11+ 截屏防护）能力标记（新 builder 自动加 `--require-capture-guard`）；
 - 网页服务端加固（v1.13.4 起）：请求头 5 s / 单请求 10 s 总时限、并发连接 512、每 IP 并发默认 64（可调）、按学生保存限速（60 次/5 秒，按学号+场次）、单题 1 MiB / 整卡 16 MiB 上限前移；交卷（默认策略）后会话 token 即时吊销；
 - 网页状态文件权限收紧：Windows 受保护 DACL（仅当前用户）、Unix `0600`；答题卡 `.eea` 落盘后同样收紧 ACL，状态文件中的导出文件名按白名单校验（v1.13.4 起）；
 - 网页登录限速按**真实对端 IP** 分桶（默认 60 次/分钟，可配置）；监听地址可只绑局域网网卡；
@@ -249,7 +250,7 @@
 - 双击学生端 `.exe`（Windows）或 `.AppImage`（Linux；先允许执行），输入学号（启用 PIN 时再输入 6 位 PIN）；题号旁会显示 `#题库ID`——它是**题目**的 `id`（如 `#q16`），不是导入时填的**题库 ID**（`exam_id`，用作文件名）；
 - 等待网络时间校验（至少 2 个时间源成功）；作答 → 交卷（**再点一次确认，5 秒内有效**；另有「取消」按钮）；
 - 答题卡自动加密保存在学生包同目录；不可写时 Windows 回退 `%LOCALAPPDATA%\ExamSystem\answers\`， Linux 回退 `${XDG_DATA_HOME:-~/.local/share}/ExamSystem/answers/`；
-- 交卷 / 到点冻结后，页面会**大字显示答题卡的完整路径**（路径显示 v1.13.0 起）与 `branding.json` 的同一条中性交卡指引（v1.13.4 起）：**交卷后请按监考要求提交答题卡**（①有群链接才按链接上传 `.eea`；②看到上传成功再离开；③现场交卡按监考要求交给老师；不要用 QQ 直接发文件；删除它会导致无法再次提交）；**首次进入锁定页且已冻结、已落盘时自动打开答题卡文件夹并复制完整路径（每张答题卡只自动定位一次：成功后写入与答题卡同目录的持久标记 `.revealed`，换卷/新卡才会再次触发；失败时显示原因）**，剪贴板会被这条完整路径覆盖；按监考要求把 `.eea` 交走（**高风险考试为现场收卡**）；答题卡未落盘时页面是红字告警；
+- 交卷 / 到点冻结后，页面会**大字显示答题卡的完整路径**（路径显示 v1.13.0 起）与 `branding.json` 的同一条中性交卡指引（v1.13.4 起）：**交卷后请按监考要求提交答题卡**（①有群链接才按链接上传 `.eea`；②看到上传成功再离开；③现场交卡按监考要求交给老师；不要用 QQ 直接发文件；删除它会导致无法再次提交）；**首次进入锁定页且已冻结、已落盘时自动打开答题卡文件夹并复制完整路径（每张答题卡只自动定位一次：成功后写入与答题卡同目录的持久标记 `.<答题卡文件名>.revealed`（如 `.answers-2021001-1-ab12cd34.eea.revealed`），换卷/新卡才会再次触发；失败时显示原因）**，剪贴板会被这条完整路径覆盖；按监考要求把 `.eea` 交走（**高风险考试为现场收卡**）；答题卡未落盘时页面是红字告警；
 - 若教师允许，交卷后可在结束时间前只读回看。
 
 ---
@@ -302,7 +303,7 @@ bash scripts/run-admin-tests.sh            # Windows 上按 JUnit 结论，避�
 cd admin && uv run ruff check . && uv run ruff format --check .
 cd .. && uv run --project admin ruff check scripts
 python scripts/bump_version.py --check     # 17 个文件 / 16 个版本标记（以脚本输出为准）
-bash scripts/check-release-hygiene.sh              # 全仓合并冲突标记扫描（v1.13.4 起；CI/preflight/release 同款）
+bash scripts/check-release-hygiene.sh              # 冲突标记 / .gitignore 红线（stub 密钥状态用 --stub-only --stub <path>；v1.13.4 起；CI/preflight/release 同款）
 node scripts/test-frontend.mjs             # 前端契约 + 变异自测 + node --check 语法门禁
 bash scripts/verify-embed.sh
 bash scripts/preflight-release.sh          # 加 --full 连管理端打包与 ZIP 一起查
@@ -352,18 +353,27 @@ worker/              Cloudflare Worker 时间服务（只有空的 `worker/src`�
 
 | 项 | 基线 |
 |---|---|
-| Rust | 数量以当次 `cargo test` 输出为准；v1.13.6 基线：Windows **661 passed**（本机实测；builder 36（28+8）/ client 252 / common 182 / server 191），Linux 以 CI 输出为准 |
-| Python | 数量以当次 `pytest` / `run-admin-tests.sh` 输出为准；v1.13.6 基线：Windows **659 passed + 9 skipped**（JUnit tests=668）（JUnit tests=667、0 failed；PySide6 offscreen；跳过项为 Linux 专属/权限语义用例）。`run-admin-tests.sh` 按 JUnit 断言「tests ≥ 576、skipped ≤ 9」，依赖回退导致整批 skip 会变红 |
-| 密钥嵌入端到端 | `scripts/verify-embed.sh`：v1.13.4 基线 **18 项**（新增「发布用 client 必须是 PLAIN 模板、未内嵌 `K_MANIFEST`」断言），以脚本末行为准 |
-| 发布预检 | `scripts/preflight-release.sh`：v1.13.4 起：非 `--full` **28 项通过 + 1 项跳过**（跳过 = 管理端 PySide6 打包，汇总行显式打印；发布门禁要求 0 跳过）；`--full` **33 项**、0 跳过。脚本内有预期项数断言（PASS+SKIP 必须等于预期），跳过项单独计数；发布门禁（CI `release-preflight` / release `release-gate`）要求 **0 跳过** |
-| 前端自测 | `node scripts/test-frontend.mjs`：v1.13.4 基线 **68 项**（含 `node --check`、全仓 marker scan、复制范围/终态/登录时间窗/填空改错结构/`<dialog>` 降级等行为断言；以脚本末行为准） |
-| 冲突标记 | 全仓 `<<<<<<<` / `=======` / `>>>>>>>` 扫描必须为 **0**（v1.13.4 起进 CI、preflight、release 与 `make-release-zip.sh`；排除 `target/`、`.venv/` 与临时检视报告） |
-| CI | 9 个 job：`rust` / `python` / `linux-appimage` / `release-preflight` / `admin-package`（v1.13.4 起追加 Windows 教师 ZIP 生成与结构断言） / `e2e` / `secret-scan` / `tools-scripts` / `web-smoke` |
+| Rust | 数量以当次 `cargo test` 输出为准；本版基线：Windows **740 passed**（本机实测；builder 37+12 / client 282 / common 196 / server 213），Linux 以 CI 输出为准 |
+| Python | 数量以当次 `pytest` / `run-admin-tests.sh` 输出为准；本版基线：Windows **691 passed + 9 skipped**（JUnit tests=700、failures=0、errors=0；PySide6 offscreen；跳过项为 Linux 专属/权限语义用例）。`run-admin-tests.sh` 按 JUnit 断言「tests ≥ 脚本基线、skipped ≤ 9」，并用 `--collect-only` 断言「收集数 == 脚本基线」（基线常量在脚本里；删用例或加用例忘改基线都立刻红），依赖回退导致整批 skip 会变红 |
+| 密钥嵌入端到端 | `scripts/verify-embed.sh`：项数以脚本末行为准（末行打印 `✓ 密钥嵌入验收全部通过（N 项）`；v1.13.4 起含「发布用 client 必须是 PLAIN 模板、未内嵌 `K_MANIFEST`」断言） |
+| 发布预检 | `scripts/preflight-release.sh`：v1.13.4 起：非 `--full` **28 项通过 + 1 项按设计跳过**（跳过 = 管理端 PySide6 打包，只有 `--full` 才跑，汇总行显式打印）；`--full` **33 项、0 跳过**。跳过项分「按设计跳过」与「环境不足跳过」两类分别计数；CI 的 `release-preflight` job 固定跑非 `--full`（28+1）并设 `EES_PREFLIGHT_NO_ENV_SKIP=1`（出现环境跳过即失败），管理端打包由 CI `admin-package` 与本地 `--full` 覆盖；`release-gate` 不执行本脚本。脚本内有预期项数断言（PASS + 两类跳过必须等于预期） |
+| 前端自测 | `node scripts/test-frontend.mjs`：本版基线 **77 项**（v1.13.4 时为 68 项；含 `node --check`、全仓 marker scan、复制范围/终态/登录时间窗/填空改错结构/`<dialog>` 降级等行为断言；以脚本末行为准） |
+| 冲突标记 | 全仓行首**完整**标记 `^(<<<<<<<|>>>>>>>)( |$)` 扫描必须为 **0**（行尾也算完整标记；`=======` 与 Markdown setext 标题下划线同形、不单独扫；真实冲突必同时带左右标记。v1.13.4 起进 CI、preflight、release 与 `make-release-zip.sh`；排除 `target/`、`.venv/` 与临时检视报告） |
+| CI | 9 个 job：`rust` / `python` / `linux-appimage` / `release-preflight` / `admin-package`（Windows：PyInstaller 打包 + `--selftest` + 教师 ZIP 自检；当前调用同一 `make-release-zip.sh` 并断言其自检结论，不再手写第二份结构断言） / `e2e` / `secret-scan` / `tools-scripts`（全脚本 `bash -n`、发布卫生、门禁脚本离线自测） / `web-smoke` |
 
-> 数字会随提交变化，**以 CI 与脚本输出为准**。发布预检的项数看脚本最后一行
-> 「✓ 发布预检通过（N 项）」；测试数量看 `cargo test` / `pytest` 的统计行。
-> **release 工作流（v1.13.4 起）**也跑 `bump_version --check` / 前端自测 / marker scan / `verify-embed`，
-> 不再出现「CI 绿但 tag 发出去的包没跑过这些门禁」的缺口。
+> 数字会随提交变化，**以 CI 与脚本输出为准**。发布预检的汇总行现在分两类跳过：
+> 「✓ 发布预检通过（N 项通过；按设计跳过 1 项，环境跳过 0 项）」；测试数量看 `cargo test` / `pytest` 的统计行。
+> **发布链（v1.13.4 起，2026-12 收口）**：`release-gate` 的第一步用 `scripts/check_ci_green.py` 校验被发版
+> commit 的 `ci` 工作流「存在、completed、所有 job success」，fail-closed（等价排查命令
+> `gh api repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/check-runs`）；之后再跑 `bump_version --check` /
+> 前端自测 / 发布卫生与 marker scan / `verify-embed` / fmt / clippy。tag 路径**仍不重跑** CI 的
+> preflight 网页/监考/TLS 冒烟、`smoke-web` + `drill-web`、`linux-appimage`、`secret-scan`、`tools-scripts`、
+> `admin-package` 的 Windows 打包（以被发版 commit 的 CI 结论为准）；tag 实际重跑上述门禁 + `build-windows`
+> 的 cargo test / pytest / 零配置解锁冒烟 / 教师 ZIP 自检 / stub 模板闸门 / 发布后回验。发布后由
+> `scripts/verify-release-assets.sh --tag … --expected-dir release --api` 下载 4 件资产核对 SHA-256，
+> 上传前与回验都断言「恰好 4 件」；脚本含离线 `--self-test`，CI `tools-scripts` 会连同
+> `check_ci_green.py --self-test` 一起跑。CI `admin-package` 不再手写第二份 ZIP 断言，改为调用同一
+> `make-release-zip.sh` 并断言其自检结论（单一来源）。
 >
 > **v1.13.4 的 CI 变化**：`admin-package` 追加以同一脚本生成教师 ZIP 并断言结构（顶层单目录、
 > 三个 exe、docs/licenses 份数、`--version`）；pytest 统一改为调用 `scripts/run-admin-tests.sh`
@@ -413,7 +423,7 @@ ExamAdmin-v<版本>/
 |---|---|
 | 真机 30–50 台演练 | 脚本能力在（`drill-web.sh` 无人数上限，CI 只跑 12 人）；**真机规模需要现场组织**，历来由使用方在开考前自行演练 |
 | 浏览器本地草稿（IndexedDB） | 未做：服务端是唯一权威副本，现在只靠 `keepalive` 补「关页前最后 0–600 ms」；断网期间未同步的那几题会丢 |
-| 静态资源 keep-alive | 未做：每个资源单独建连（一次页面加载约 6–7 次 TLS 握手）。局域网 TLS 1.3 只需 1 RTT，收益与「改连接模型」的风险不匹配；第三方 vendored 资源（`codemirror` / `clike` / `python`）已允许缓存 1 小时。v1.13.4 起连接上限提到 512、按 IP 并发 16、请求头/单请求加总时限，缓解「单机占满连接」但没有消除首屏握手放大 |
+| 静态资源 keep-alive | 未做：每个资源单独建连（一次页面加载约 6–7 次 TLS 握手）。局域网 TLS 1.3 只需 1 RTT，收益与「改连接模型」的风险不匹配；第三方 vendored 资源（`codemirror` / `clike` / `python`）已允许缓存 1 小时。v1.13.4 起全局连接上限 512（`--max-conns`）、每 IP 并发默认 64（`--max-conns-per-ip`，可调）、请求头/单请求加总时限，缓解「单机占满连接」但没有消除首屏握手放大 |
 | 地址通告依赖本机探测 | 默认取「默认路由网卡」地址；隔离网 / 无默认路由 / 虚拟网卡（Tailscale、VMware、WSL）优先时会探测失败或给出不可达地址——**必须**用「学生访问地址」或 `--advertise-host` 指定，见手册 7.8 |
 | 考试内容防护不是安全边界 | 截图防护只对 **Windows 10 2004+ 桌面学生端**生效且可被教师关闭；**手机拍照不可防**；Linux 桌面无可靠防截屏；网页端截屏不可防、防复制/防打印可被 DevTools 绕过（网页端 v1.13.4 起防复制只拦题目区，登录地址/错误横幅/终态页可复制——这是排障需要，不是防护增强）；切屏只记录不判罚。详见 [安全边界](docs/安全边界与威胁模型.md) 第 16 节 |
 | 桌面端可访问性边界 | 桌面端选项 v1.13.4 起支持键盘（Tab 聚焦 + 空格/回车选择、焦点环），但 eframe 未启用 `accesskit` 时**读屏播报不完整**；题号卡仍以鼠标点击为主。行动不便/读屏学生请优先网页模式（原生控件 + `aria`） |

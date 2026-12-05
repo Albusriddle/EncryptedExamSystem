@@ -41,16 +41,17 @@ v1.13.5 的 tag 工作流在 `build-windows` 的「管理端测试」一步失�
 ### 3. 与 v1.13.5 的关系
 
 - v1.13.5 的 tag 已推送，但其自动化 Release 失败、**没有任何发布资产**；
-- **请使用 v1.13.6**：它的产品代码包含 v1.13.5 的全部内容（关窗确认修复），发布链完整通过；
+- **请使用 v1.13.6**：它的产品代码包含 v1.13.5 的全部内容（关窗确认修复）；**除发布后的自动回验外，发布链各构建步骤均通过**（回验失败是脚本 bug，见第 4 节补记）；
 - 按仓库规则（AGENTS §1）不改写已推送 tag，故新增 v1.13.6 而不是重推 v1.13.5。
 
 ### 4. 验证
 
 - `cargo test --workspace` → **661 passed**（builder 36 / client 252 / common 182 / server 191）；
 - pytest → **659 passed + 9 skipped**（JUnit tests=668、0 失败）；新增用例实跑通过；
-- 前端 **68/68**；`verify-embed` 18 项；`preflight` 非 `--full` 28 项通过 + 1 项跳过（`--full` 33 项）；
-- ruff / clippy / fmt 全绿；CI 9/9；tag 工作流 `release-gate` 与 `build-windows`（构建、全量测试、
-  管理端测试、打包、发布）全部通过并产出 4 件资产；
+- 前端 **68/68**；`verify-embed` 18 项；`preflight` 非 `--full` 28 项通过 + 1 项按设计跳过（`--full` 33 项）；
+- ruff / clippy / fmt 全绿；CI 9/9；tag 工作流 `release-gate` 与 `build-windows` 的构建 / 全量测试、
+  管理端测试、打包、发布步骤均通过并产出 4 件资产，**但整条工作流因最后一步「发布后回验资产」的脚本 bug
+  被判为 failure**（见下）；资产本身经人工逐件核对 SHA-256 正确；
 - **补充说明（发布后如实记录）**：该 tag 的工作流最后一步「发布后回验资产」因脚本 bug 失败——
   它解析 `SHA256SUMS.txt` 时没有剥掉 `sha256sum` 二进制模式的 `*` 前缀，把下载地址拼成
   `.../*文件名` 而 404。**4 件资产本身完全正确**：维护者已按同一清单逐件下载并核对 SHA-256
@@ -64,6 +65,8 @@ v1.13.5 的 tag 工作流在 `build-windows` 的「管理端测试」一步失�
 > 本版只含一个缺陷修复 + 对应回归测试与两条文案同步；**不改变**容器格式（仍 v8）、
 > 答题卡格式（仍 `EESANS02` / v2）、时间门禁、抽题与判分口径；旧包/旧卡/旧工程行为不变；
 > R-01～R-06 六条已接受风险仍然成立、没有修复。
+
+> **本 tag 的自动化 Release 失败，未产生任何发布资产；请使用 v1.13.6（产品代码相同）。**
 
 ### 1. 问题
 
@@ -151,10 +154,10 @@ v1.13.4 新增的「考试中关窗二次确认」有一个致命缺陷：弹框
   `--answers-dir` 推断）；未显式给 `--answers-dir` 时打印「未扫描答题卡目录」警告；`ClearReport` 全字段合并、
   强制清理/异指纹/剩余数输出正确；`--fingerprint` 前 8 位与完整 64 位都能匹配可解密账本。
 - **自动定位改为持久标记（P3）**：自动打开答题卡文件夹/复制路径改为**每张答题卡只做一次**（成功后在与答题卡
-  同目录写 `.revealed` 持久标记，换卷/新卡才会再次触发），不再每次启动都弹资源管理器、覆盖剪贴板；
+  同目录写 `.<答题卡文件名>.revealed` 持久标记，如 `.answers-2021001-1-ab12cd34.eea.revealed`，换卷/新卡才会再次触发），不再每次启动都弹资源管理器、覆盖剪贴板；
   标记被删或首次失败时仍会重试并显示原因。
 - **旧卡备份告警（P2）**：从「一帧就被清空」改为独立持久字段，学生确认或换新卷才清除。
-- **问答 5000 字符（P2）**：输入框设置 `char_limit`、计数与超限提示明确且**不静默截断**；两端口径统一。
+- **问答 5000 字符（P2）**：桌面端输入框设置 `char_limit`、计数与超限提示明确且**不静默截断**；网页端仍为服务端单题 1 MiB、暂无 5000 字符控件（差异见学生端交互规格 §5），**不静默丢内容两端一致**。
 - **图片题干性能（P2）**：解析缓存覆盖大 data URI，每个 URI 的 BLAKE3 只算一次；多次渲染不重复解析/哈希。
 - **关窗二次确认（P2）**：考试进行中关闭窗口会二次确认（默认「否」），防误触退出。
 - **键盘 / 读屏 / 对比度（P3）**：选择题支持键盘操作，题干与选项有可访问标签/说明；水印与小字对比度、
@@ -246,12 +249,15 @@ v1.13.4 新增的「考试中关窗二次确认」有一个致命缺陷：弹框
 - Rust：`cargo test --workspace` → **654 passed**（builder 36（28+8）/ client 245 / common 182 / server 191）；
   Python：`bash scripts/run-admin-tests.sh` → **658 passed + 9 skipped**（JUnit tests=667、failures=0、errors=0）；
 - 前端：`node scripts/test-frontend.mjs` → **68/68 通过**；`scripts/verify-embed.sh` → **18 项通过**；
-  `scripts/preflight-release.sh` → 非 `--full` **28 项通过 + 1 项按设计跳过**（本地缺 PyInstaller 时），
-  `--full` **33 项、0 跳过**；全仓冲突标记扫描 **0**；
+  `scripts/preflight-release.sh` → 非 `--full` **28 项通过 + 1 项按设计跳过**（跳过 = 管理端打包，只有 `--full`
+  才跑；`--full` 才要求 PySide6/PyInstaller），`--full` **33 项、0 跳过**；全仓冲突标记扫描 **0**；
 - CI：**9 个 job** 全绿（`rust` / `python` / `linux-appimage` / `release-preflight` / `admin-package` /
   `e2e` / `secret-scan` / `tools-scripts` / `web-smoke`）；tag 的 `release-gate` 另跑
   `bump_version --check` / 前端自测 / 发布卫生与冲突标记 / `verify-embed` / fmt / clippy；
   Windows Release 资产 **4 件**齐全，`SHA256SUMS.txt` 与下载实算一致。
+- **发布链补记（历史事实）**：该 tag 的 `release-gate` 因「只跑 clippy、没有 `target/release` 产物，
+  `verify-embed` 报错」而失败（修复见 `6b48463`）；Release 上的 4 件资产由维护者按同一清单**人工发布并逐件
+  核对 SHA-256**（资产作者是维护者本人，不是 `github-actions[bot]`）。产物内容不受影响；同类问题已在下一次 tag 前修复。
 
 ## 更新摘要（v1.13.3）
 
@@ -1776,6 +1782,13 @@ TLS 握手（未做 keep-alive）」的已知性能特征；手册补「FAT32/�
 
 **下载 `ExamAdmin-v<版本>-windows.zip`**（v1.13.4 起资产名统一带 `v`；大小以 Assets 显示为准）。
 
+下载后建议核对完整性（可选）：
+
+- Windows：`certutil -hashfile ExamAdmin-v<版本>-windows.zip SHA256`，与 Release 页 `SHA256SUMS.txt` 里对应行比对；
+- Linux / macOS：把 `SHA256SUMS.txt` 与下载的文件放同一目录，运行 `sha256sum -c SHA256SUMS.txt`
+  （macOS 可用 `shasum -a 256 -c SHA256SUMS.txt`）；
+- `SHA256SUMS.txt` 共 **3 行**（zip + 两个 exe，不含自身），核对这三件即可。
+
 下载 → 解压 → 进 `ExamAdmin` 文件夹 → 双击 `ExamAdmin.exe`。
 
 包内结构（与 `scripts/make-release-zip.sh` 一致）：
@@ -1838,10 +1851,10 @@ ExamAdmin-v<版本>/
 
 ## 校验
 
-- CI 六个 job 全绿（`rust` / `python` / `release-preflight` / `admin-package` / `e2e` / `secret-scan`），
-  测试数量以 CI 为准，这里不再写死；
-- 当前基线：Rust 246、Python 339、`verify-embed.sh` 17 项、`preflight-release.sh` 14 项；
-- 密钥嵌入验收与发布预检项数以脚本输出为准；
+- 测试与门禁基线的权威口径见仓库 `README.md` §8《测试与验证基线》与当次脚本输出，本文件不再写死测试数量
+  （历史小节里的数字是当次发版实测，仅作记录）；
+- CI job 清单与门禁范围同样以 `README.md` §8 / `docs/保密考试系统_架构与实施方案.md` §11 为准；
+- 密钥嵌入验收与发布预检的项数以脚本末行输出为准；
 - 教师全流程演练（解压 → 打包 → 学生零配置解锁 → 作答 → 收卷校验）已通过。
 
 > 早期标签 `v0.1.0-rc1` 对应的提交缺少若干 CI 修复，请以最新版本为准。

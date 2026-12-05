@@ -39,7 +39,7 @@ cargo test --workspace                     # 必须全部通过
 bash scripts/run-admin-tests.sh            # 必须全部通过（Windows 上按 JUnit 结论，避免 Qt teardown 127/139 误判；v1.13.4 起断言用例数/跳过数基线）
 (cd admin && uv run ruff check . && uv run ruff format --check .)
 uv run --project admin ruff check scripts  # scripts/ 静态检查，与 CI 对齐
-bash scripts/check-release-hygiene.sh      # 全仓合并冲突标记 / 敏感输出名 / stub 内嵌密钥
+bash scripts/check-release-hygiene.sh      # 全仓合并冲突标记 / 敏感输出名（stub 密钥状态用 --stub-only --stub <path>；新 builder 会自动加 --require-capture-guard；发布链已内置调用）
 node scripts/test-frontend.mjs             # 前端契约 + node --check + 变异自测
 bash scripts/verify-embed.sh               # 全过
 bash scripts/preflight-release.sh          # 全过
@@ -89,7 +89,7 @@ bash scripts/preflight-release.sh          # 全过
 ## 5. 安全红线（MUST NOT）
 
 - **MUST NOT** 把 master 密钥、`kf.txt`、真实题库、学生名册提交入库。
-  `.gitignore` 已覆盖 `kf.txt` / `m[0-9].json` / `*.key` / `bank*.json` / `examadm-*/`。
+  `.gitignore` 已覆盖 `kf.txt` / `m[0-9].json` / `*.key` / `bank*.json` / `examadm-*/`，以及原子保存留下的 `*.eesproj.bak` / `*.eekey.bak` / `*.kmanifest.bak`（同为含答案/密钥的敏感副本）；发布链/预检的仓库根临时产物 `.preflight-build.log` / `_smoke/` / `body.md` / `live.json` / `verify-release/` 也在忽略清单里。
 - master **MUST** 只通过环境变量 `EXAM_MASTER` 传给子进程；**MUST NOT** 出现在命令行参数（进程列表可见）、子进程输出或**日志**里。日志输出 MUST 经过打码。
   - 教师需要保存 master 时，**唯一**允许的导出方式是「复制主密钥」按钮 → 剪贴板
     （教师主动操作，内容不落盘）。MUST NOT 为了"方便"再把它打进日志或写进文件。
@@ -166,7 +166,7 @@ bash scripts/preflight-release.sh          # 全过
      一致性由发布预检第 7 步的 `bump_version --check` 把关（**以脚本打印的「17 个文件」为准**，
      新增标记文件时不要手改这里的数字口径）
   2. 全量验证全绿，并**推送 commit 后等 CI 全绿**（尤其是 Windows 的 admin-package job）
-  3. `git tag v<版本>` 并推送 tag
+  3. `git tag v<版本>` 并推送 tag（`release-gate` 会先校验该 commit 的 CI 全部 job 成功，红则拒绝发布）
   4. 等 `release` 工作流完成，**核对资产齐全**（`ExamAdmin-v<版本>-windows.zip` + `exam-builder.exe` +
      `stub-template.exe` + `SHA256SUMS.txt`，共 4 件；发布说明与架构文档同口径）
 - 只改文档时 **不需要** 发新版本，直接提交推送即可。

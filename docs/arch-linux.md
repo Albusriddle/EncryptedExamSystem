@@ -177,7 +177,7 @@ cargo test --locked --workspace
 bash scripts/run-admin-tests.sh
 (cd admin && uv run --locked ruff check . && uv run --locked ruff format --check .)
 python scripts/bump_version.py --check
-bash scripts/check-release-hygiene.sh          # 全仓冲突标记 / 敏感输出名 / stub 内嵌密钥
+bash scripts/check-release-hygiene.sh          # 全仓冲突标记 / 敏感输出名（stub 密钥状态用 --stub-only --stub <path>；新 builder 会自动加 --require-capture-guard；发布链已内置调用）
 bash scripts/verify-embed.sh
 bash scripts/preflight-release.sh
 bash scripts/smoke-web.sh
