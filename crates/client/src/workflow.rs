@@ -514,18 +514,17 @@ pub fn resolve_from_material(m: &KeyMaterial) -> Result<([u8; 32], KeySource)> {
                         master.label
                     ),
                 )?,
-                MasterOrigin::Environment => {
-                    // P2：包内已内嵌密钥时，学生根本不需要 EXAM_MASTER。机房镜像/上一位
-                    // 考生/CI 留下来的环境变量可能指向另一把 master——为此硬失败等于
-                    // 「考场里双击打不开卷」。只警告一次并忽略；显式 --master-file
-                    // 仍然保持硬错（那是教师的明确意图）。
-                    if master.key != package {
-                        eprintln!(
-                            "⚠ 已忽略与包内嵌 K_manifest 不一致的 EXAM_MASTER\
-                             （环境变量可能是残留值；本次解锁使用包内密钥）"
-                        );
-                    }
-                }
+                // 环境变量与包内嵌密钥不一致仍然**硬失败**：这是「拿错了包/密钥」的
+                // 唯一信号（CI 的 e2e 把它当安全回归断言）。但错误文案必须告诉现场
+                // 怎么做——机房里最常见的原因是镜像/上一位考生留下的 EXAM_MASTER。
+                MasterOrigin::Environment => ensure_same(
+                    master.key,
+                    package,
+                    "环境变量 EXAM_MASTER 与包内嵌的 K_manifest 不匹配（机房里常见原因是\
+                     镜像/上一位考生残留）：请在命令行执行 `set EXAM_MASTER=`（PowerShell：\
+                     `Remove-Item Env:EXAM_MASTER`）后重试；学生双击运行时不需要这个变量。"
+                        .into(),
+                )?,
             }
         }
         return Ok((package, KeySource::Package));
@@ -1068,18 +1067,21 @@ mod tests {
         assert!(err.contains("不匹配"), "master 拿错包要报清楚：{err}");
     }
 
-    /// P2：**环境变量** EXAM_MASTER 与包内嵌密钥不一致时只警告并忽略，
-    /// 不能让学生双击打不开卷（机房镜像/上一位考生/CI 残留是真实场景）。
+    /// 环境变量 EXAM_MASTER 与包内嵌密钥不一致必须**硬失败**（「拿错了包/密钥」的唯一信号；
+    /// CI e2e 把它当安全回归断言），且错误文案要告诉现场怎么清除残留变量。
     #[test]
-    fn env_master_mismatch_is_ignored_when_package_has_key() {
+    fn env_master_mismatch_fails_and_tells_how_to_clear() {
         let m = KeyMaterial {
             package: Some(kb(1)),
             master: Some(env_master(2)),
             ..KeyMaterial::default()
         };
-        let (k, src) = resolve_from_material(&m).expect("EXAM_MASTER 残留不能阻止开考");
-        assert_eq!(k, kb(1), "必须用包内嵌密钥，忽略环境变量");
-        assert_eq!(src, KeySource::Package);
+        let err = resolve_from_material(&m).unwrap_err().to_string();
+        assert!(err.contains("不匹配"), "要说明拿错了包/密钥：{err}");
+        assert!(
+            err.contains("EXAM_MASTER") && (err.contains("Remove-Item") || err.contains("set ")),
+            "要给现场可执行的清除方式：{err}"
+        );
     }
 
     /// 环境变量与包内嵌密钥一致时也不应误报/不影响结果。

@@ -24,11 +24,15 @@ def test_linux_release_zip_contains_native_tools(tmp_path: Path) -> None:
         path.write_bytes(data)
         return path
 
-    # 发布脚本现在会调用同目录的卫生检查（stub 模板不得内嵌/已打包），夹具要一起复制。
+    # 发布脚本会 source lib.sh、并调用同目录的卫生检查（stub 模板不得内嵌/已打包）：
+    # 夹具必须把这三个脚本一起复制，否则在「只有脚本、没有整仓」的临时目录里会
+    # 报 `scripts/lib.sh: No such file or directory`（CI python job 实踩）。
     zip_script = put("scripts/make-release-zip.sh")
     shutil.copy2(ROOT / "scripts" / "make-release-zip.sh", zip_script)
     hygiene_script = put("scripts/check-release-hygiene.sh")
     shutil.copy2(ROOT / "scripts" / "check-release-hygiene.sh", hygiene_script)
+    lib_script = put("scripts/lib.sh")
+    shutil.copy2(ROOT / "scripts" / "lib.sh", lib_script)
 
     def put_exe(name: str, extra: str = "") -> Path:
         # make-release-zip 会执行三个原生 exe 的 --version；夹具必须是可执行脚本。

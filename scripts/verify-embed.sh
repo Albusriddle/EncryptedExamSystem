@@ -200,12 +200,10 @@ if grep -aq "2021001" "$TMP/student.exe"; then fail "exe 中出现学号明文";
 ok "搜不到学号明文"
 
 echo
-echo "== 一致性校验（包内密钥优先，环境变量残留只警告）=="
-# 语义（2026-12 审阅 P2 修正）：包内已内嵌 K_manifest 时，学生根本不需要 master。
-#   - EXAM_MASTER 是**环境变量**，机房镜像/上一位考生可能残留另一把 key：为此硬失败
-#     等于「考场里双击打不开卷」，所以只警告并忽略，本次解锁用包内密钥；
-#   - 显式 --master-file 是教师的明确意图：不一致必须硬失败（不能静默忽略）。
-# 两条都必须钉住，否则「残留环境变量」与「教师传错 key」两类事故都会被放过去。
+echo "== 一致性校验（包内密钥优先，密钥不一致必须拒绝）=="
+# 语义：包内已内嵌 K_manifest 时学生不需要 master，但**密钥不一致必须硬失败**——
+# 这是「拿错了包/密钥」的唯一信号（CI e2e 与 v1.13.6 起都是这个契约）。
+# 机房里残留 EXAM_MASTER 时，错误文案会给出清除方式（Remove-Item Env:EXAM_MASTER）。
 EXAM_MASTER="$MASTER" "$TMP/student.exe" --student 2021001 --package "$TMP/student.exe" \
   | grep -c "解锁成功" >/dev/null || fail "嵌入版传入一致的 master 时应当通过"
 ok "显式 master 与嵌入值一致时通过"
@@ -217,20 +215,19 @@ EXAM_MASTER="$WRONG" "$TMP/student.exe" --student 2021001 --package "$TMP/studen
   > "$WRONG_OUT" 2>&1
 wrong_env_rc=$?
 set -e
-if [ "$wrong_env_rc" -ne 0 ]; then
-  tail -10 "$WRONG_OUT" >&2
-  fail "残留的不一致 EXAM_MASTER 不应导致启动失败（应警告并忽略；exit=$wrong_env_rc）"
+if [ "$wrong_env_rc" -eq 0 ]; then
+  fail "不一致的 EXAM_MASTER 未被拒绝（拿错包/密钥必须暴露）"
 fi
-grep -q "解锁成功" "$WRONG_OUT" \
-  || fail "残留的不一致 EXAM_MASTER 不应阻止解锁（包内密钥应优先）"
 grep -q "EXAM_MASTER" "$WRONG_OUT" \
-  || fail "忽略不一致的 EXAM_MASTER 时必须警告（否则教师无从解释为什么行为变了）"
+  || fail "拒绝不一致的 EXAM_MASTER 时，错误文案必须点名该变量（否则现场不知道删什么）"
+ok "不一致的 EXAM_MASTER 被拒绝且文案点名变量"
+
 printf '%s' "$WRONG" > "$TMP/wrong-master.txt"
 if "$TMP/student.exe" --student 2021001 --package "$TMP/student.exe" \
      --master-file "$TMP/wrong-master.txt" >/dev/null 2>&1; then
   fail "显式 --master-file 与包内密钥不一致时必须失败（明确意图必须暴露）"
 fi
-ok "不一致的 EXAM_MASTER 只警告并忽略；显式 --master-file 不一致时被拒绝"
+ok "显式 --master-file 不一致时被拒绝"
 
 # 还原未嵌入状态，避免污染后续构建
 cargo build --release -p client >/dev/null 2>&1
