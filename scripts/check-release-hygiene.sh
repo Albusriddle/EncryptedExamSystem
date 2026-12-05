@@ -69,18 +69,27 @@ done
 # 没有 builder 或它太旧（clap 对未知子命令也返回 2）时，回退纯 bash 字节扫描，
 # 保持 CI/预检在无构建产物时也能跑。
 check_stub() {
-  local path="$1" name out rc
+  local path="$1" name out rc guard=""
   name="$(basename "$path")"
   if [ ! -f "$path" ]; then
     bad "stub 不存在：$path"
     return
   fi
   if [ -n "$BUILDER" ] && [ -f "$BUILDER" ]; then
-    out="$("$BUILDER" check-stub --stub "$path" 2>&1)"
+    # v1.13.7 起 check-stub 支持 --require-capture-guard（模板必须声明
+    # EES-CAPABILITY:capture-guard-v1，否则 build 默认开启防护时会拒绝它，
+    # 两个发布门禁自相矛盾）。旧 builder 没有该参数，探测后按旧参数跑，
+    # 让本脚本在升级前后都能用；新 builder 上自动收紧，无需改动调用方。
+    local -a stub_args=(check-stub --stub "$path")
+    if "$BUILDER" check-stub --help 2>&1 | grep -q -- '--require-capture-guard'; then
+      stub_args+=(--require-capture-guard)
+      guard="、带 capture-guard-v1 能力标记"
+    fi
+    out="$("$BUILDER" "${stub_args[@]}" 2>&1)"
     rc=$?
     case "$rc" in
       0)
-        ok "stub 模板结构校验通过：$name（exam-builder check-stub：PLAIN 且未打包）"
+        ok "stub 模板结构校验通过：$name（exam-builder check-stub：PLAIN 且未打包$guard）"
         return ;;
       2)
         # 区分「builder 明确拒绝」(2) 与「旧 builder 不认识 check-stub」
@@ -89,7 +98,7 @@ check_stub() {
           echo "  · exam-builder 不支持 check-stub（旧版？），回退字节标记扫描"
         else
           printf '%s\n' "$out" >&2
-          bad "$name 不能作为发布模板（exam-builder check-stub 明确拒绝：内嵌 K_manifest 或已是打包文件）"
+          bad "$name 不能作为发布模板（exam-builder check-stub 拒绝，具体原因见上方输出）"
           return
         fi
         ;;
@@ -126,12 +135,17 @@ else
   echo "== 敏感产物忽略规则（AGENTS §5 红线）=="
   # 这些都是文档化的"标准输出文件"：教师按手册在仓库目录里操作后，
   # 一旦 `git add -A` 就会把密钥/PIN/工程/答题卡提交进公开仓库。
+  # `.bak` 变体必须单列：`*.eesproj` 只匹配以 `.eesproj` 结尾的名字，
+  # 自动备份 `demo.eesproj.bak` 不匹配（2026-12 审阅实测漏口）。
   SENSITIVE_NAMES=(
     "kmanifest.txt"
     "demo.kmanifest"
+    "demo.kmanifest.bak"
     "pins.csv"
     "demo.eesproj"
+    "demo.eesproj.bak"
     "demo.eekey"
+    "demo.eekey.bak"
     "projects/demo.eesproj"
     "receipts.jsonl"
     "answers-2021001-1-ab12cd34.eea"
@@ -148,9 +162,29 @@ else
     bad ".gitignore 未覆盖：${MISSING_IGNORE[*]}"
   fi
 
+  # 仓库根临时产物（工作流/预检脚本曾经/现在会在这里落文件）。它们不含密钥，
+  # 但本地演练或中断后残留会被 `git add -A` 带进提交（2026-12 审阅 P3）。
+  TEMP_NAMES=(
+    ".preflight-build.log"
+    "_smoke/m.json"
+    "body.md"
+    "live.json"
+    "verify-release/SHA256SUMS.txt"
+  )
+  MISSING_TEMP=()
+  for name in "${TEMP_NAMES[@]}"; do
+    git check-ignore -q -- "$name" || MISSING_TEMP+=("$name")
+  done
+  if [ "${#MISSING_TEMP[@]}" -eq 0 ]; then
+    ok ".gitignore 覆盖 workflow/preflight 的仓库根临时产物名（${#TEMP_NAMES[@]} 个样本）"
+  else
+    bad ".gitignore 未覆盖临时产物名：${MISSING_TEMP[*]}"
+  fi
+
   # 被跟踪文件里绝不允许出现这些扩展名（历史已确认仓库干净；新增即红线）。
-  TRACKED_BAD="$(git ls-files -- '*.eesproj' '*.eekey' '*.eea' '*.pem' '*.key' \
-    'kmanifest.txt' 'pins.csv' 'receipts.jsonl' '*.kmanifest' 2>/dev/null || true)"
+  TRACKED_BAD="$(git ls-files -- '*.eesproj' '*.eesproj.bak' '*.eekey' '*.eekey.bak' \
+    '*.eea' '*.pem' '*.key' 'kmanifest.txt' 'pins.csv' 'receipts.jsonl' \
+    '*.kmanifest' '*.kmanifest.bak' 2>/dev/null || true)"
   if [ -z "$TRACKED_BAD" ]; then
     ok "仓库未跟踪密钥/工程/答题卡类文件（git ls-files 自检）"
   else

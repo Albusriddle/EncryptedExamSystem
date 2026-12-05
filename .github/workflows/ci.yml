@@ -176,6 +176,11 @@ jobs:
       - name: 按 release 的方式构建（带 --target）
         run: cargo build --release --workspace --target x86_64-unknown-linux-gnu
       - name: 发布预检
+        # 本 job 已装齐 uv/PySide6/Qt/node；此时任何「环境不足跳过」都说明依赖
+        # 没装上、有检查没跑——不允许以「✓ 通过」收尾（2026-12 审阅 P2/P3）。
+        # 非 --full 的 1 项按设计跳过（管理端打包）仍允许，见脚本汇总行口径。
+        env:
+          EES_PREFLIGHT_NO_ENV_SKIP: "1"
         run: bash scripts/preflight-release.sh
 
   # 管理端打包：PyInstaller 的坑（漏 --add-data、漏依赖）只有真打一次才暴露，
@@ -207,75 +212,40 @@ jobs:
         run: cd admin && uv run python buildtools/build_exe.py
       # I-P2-2：与 Release 完全同一个脚本生成教师 ZIP，并做包内自检
       # （stub 密钥状态 / 三个 exe 版本 / 文档死链与冲突标记 / ZIP 结构）。
+      # 输出落 target/ 日志，下一步只断言脚本自检结论是否齐全——不再在 CI 里
+      # 手写第二份「弱化副本」断言（两份口径会漂移，2026-12 审阅 P3）。
       - name: 生成教师发布 ZIP（与 Release 同一脚本，含自检）
-        shell: bash
-        env:
-          PYTHONIOENCODING: utf-8
-        run: bash scripts/make-release-zip.sh "$(tr -d '[:space:]' < VERSION)"
-      - name: 断言教师 ZIP 结构与 exe（Windows）
         shell: bash
         env:
           PYTHONIOENCODING: utf-8
         run: |
           set -euo pipefail
-          VERSION_NUM="$(tr -d '[:space:]' < VERSION)"
+          mkdir -p target
+          bash scripts/make-release-zip.sh "$(tr -d '[:space:]' < VERSION)" \
+            2>&1 | tee target/make-release-zip.log
+      - name: 断言教师 ZIP 自检结论（单一来源：make-release-zip.sh）
+        shell: bash
+        env:
+          PYTHONIOENCODING: utf-8
+        run: |
+          set -euo pipefail
+          LOG=target/make-release-zip.log
+          [ -f "$LOG" ] || { echo "✗ 缺少打包日志 $LOG"; exit 1; }
           ZIP="$(ls -t dist/ExamAdmin-v*-windows.zip 2>/dev/null | head -1 || true)"
           if [ -z "$ZIP" ] || [ ! -f "$ZIP" ]; then
             echo "✗ 未生成教师 ZIP（dist/ExamAdmin-v*-windows.zip 不存在）"
             exit 1
           fi
-          rm -rf target/zip-check && mkdir -p target/zip-check
-          python - "$ZIP" "target/zip-check" <<'PY'
-          import sys
-          import zipfile
-          from pathlib import Path
-
-          zip_path, extract_dir = Path(sys.argv[1]), Path(sys.argv[2])
-          with zipfile.ZipFile(zip_path) as zf:
-              names = set(zf.namelist())
-              roots = {name.split("/", 1)[0] for name in names}
-              if len(roots) != 1:
-                  print(f"✗ ZIP 顶层不是单一目录：{sorted(roots)}")
-                  raise SystemExit(1)
-              root = roots.pop()
-              required = [
-                  f"{root}/开始这里.md",
-                  f"{root}/使用说明.md",
-                  f"{root}/风险接受记录.md",
-                  f"{root}/ExamAdmin/ExamAdmin.exe",
-                  f"{root}/ExamAdmin/stub-template.exe",
-                  f"{root}/ExamAdmin/exam-builder.exe",
-                  f"{root}/ExamAdmin/exam-server.exe",
-                  f"{root}/示例题库/数学.json",
-              ]
-              missing = [name for name in required if name not in names]
-              if missing:
-                  print(f"✗ ZIP 缺少必需条目：{missing}")
-                  raise SystemExit(1)
-              docs = [n for n in names if n.startswith(f"{root}/docs/") and n.endswith(".md")]
-              licenses = [
-                  n
-                  for n in names
-                  if n.startswith(f"{root}/ExamAdmin/licenses/") and n.endswith(".txt")
-              ]
-              if len(docs) < 10:
-                  print(f"✗ ZIP 内 docs 只有 {len(docs)} 份")
-                  raise SystemExit(1)
-              if len(licenses) < 10:
-                  print(f"✗ ZIP 内许可证只有 {len(licenses)} 份")
-                  raise SystemExit(1)
-              stub = f"{root}/ExamAdmin/stub-template.exe"
-              (extract_dir / "stub-template.exe").write_bytes(zf.read(stub))
-              if b"EXAMKEY:EMBEDDED" in zf.read(stub):
-                  print("✗ 发布 ZIP 的学生端模板内嵌了 K_manifest（EXAMKEY:EMBEDDED）")
-                  raise SystemExit(1)
-              print(f"✓ ZIP 结构：{len(names)} 条目 / docs {len(docs)} / licenses {len(licenses)}")
-          PY
-          OUT="$(./target/zip-check/stub-template.exe --version 2>&1)"
-          case "$OUT" in
-            *"$VERSION_NUM"*) echo "  ✓ 模板版本：$OUT" ;;
-            *) echo "✗ 模板版本「$OUT」不是 $VERSION_NUM"; exit 1 ;;
-          esac
+          # make-release-zip.sh 自身会做：结构/文档份数/许可证份数/exe 版本/
+          # 冲突标记自检。这里只断言这些自检真的跑过并给出结论。
+          grep -q "✓ 三个原生 exe 版本均为" "$LOG" \
+            || { echo "✗ 未见三个原生 exe 的版本自检结论"; tail -20 "$LOG"; exit 1; }
+          grep -q "✓ ZIP 结构自检通过" "$LOG" \
+            || { echo "✗ 未见 ZIP 结构自检结论"; tail -20 "$LOG"; exit 1; }
+          grep -q "✓ 示例题库/（exam_id 与文件名一致）" "$LOG" \
+            || { echo "✗ 未见示例题库生成结论"; tail -20 "$LOG"; exit 1; }
+          echo "✓ 教师 ZIP 自检结论齐全：$ZIP"
+          grep -E "ZIP 结构自检通过|三个原生 exe 版本均为" "$LOG"
       # P2-4：数量/跳过数基线与退出码判定都收进 run-admin-tests.sh（单一来源），
       # 依赖回退导致 UI 用例整批 skip 时会红，而不是全绿。
       - name: 测试（Windows locale，JUnit 数量基线）
@@ -313,7 +283,7 @@ jobs:
           FUTURE_START=$(date -u -d '30 days' +%Y-%m-%dT%H:%M:%SZ)
           FUTURE_END=$(date -u -d '30 days 2 hours' +%Y-%m-%dT%H:%M:%SZ)
 
-          cat > ./live.json <<JSON
+          cat > ./target/live.json <<JSON
           {
             "version": 2,
             "salt": "00112233445566778899aabbccddeeff",
@@ -330,7 +300,7 @@ jobs:
 
           # 主密钥只走环境变量：命令行参数会出现在进程列表里（AGENTS §5）。
           EXAM_MASTER="$MASTER" "$BIN/exam-builder" build \
-            --manifest ./live.json --banks banks/ \
+            --manifest ./target/live.json --banks banks/ \
             --stub "$BIN/exam-client" --out ./StudentClient
           EXAM_MASTER="$MASTER" "$BIN/exam-builder" verify --package ./StudentClient
 
@@ -451,6 +421,13 @@ jobs:
       # v1.13.3 的发布 ZIP 曾带着 `<<<<<<<` 发给教师，没有任何门禁拦得住。
       - name: 发布卫生（.gitignore 红线 / 冲突标记）
         run: bash scripts/check-release-hygiene.sh
+      # 门禁脚本的离线自测（不联网、不需要 token）。这些脚本的线上执行时机都在
+      # 「发布之后」，没有回归就只能等下一次 tag 才暴露（v1.13.6 就是实例）。
+      - name: 门禁脚本离线自测（回验解析 / CI 结论校验）
+        run: |
+          set -euo pipefail
+          bash scripts/verify-release-assets.sh --self-test
+          python scripts/check_ci_green.py --self-test
       # 题库相关的两套脚本都是仓库资产：.agents/skills（流程）与 tools/bank_qc（口径执行）。
       - name: lint tools/bank_qc
         run: ruff check tools/bank_qc

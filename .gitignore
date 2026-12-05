@@ -35,6 +35,13 @@ projects/
 master*.txt
 master*.hex
 secrets/
+# 原子保存会留下 `<原名>.bak` 备份（admin/app/core/state.py 每次保存工程都生成，
+# 内容同样含标准答案/名册）。只匹配 `*.eesproj` 这类原扩展名时，`demo.eesproj.bak`
+# 不匹配 → 在仓库目录里保存过工程后 `git add -A` 会把它提交进公开仓库
+# （AGENTS §5 红线；2026-12 审阅 P2）。hygiene 脚本有对应样本断言，别再手写漏项。
+*.eesproj.bak
+*.eekey.bak
+*.kmanifest.bak
 .env
 .env.*
 !.env.example
@@ -49,6 +56,16 @@ banks/*
 # preflight-release.sh 的临时目录（内含临时题库 JSON 与打包产物）；
 # 脚本中途被 Ctrl-C/杀掉时它会残留，不 ignore 就会被 `git add -A` 带进提交。
 .preflight/
+# preflight 构建日志：现在写到 target/ 下并在 trap 里清理，这里仍兜底旧版本/被中断
+# 时留在仓库根的 `.preflight-build.log`（2026-12 审阅实测该名字原本未被忽略）。
+.preflight-build.log
+# release.yml / ci.yml 里曾经落在仓库根的临时产物（现多改到 target/，规则兜底）：
+# 端到端冒烟的 `_smoke/`、Release 说明 `body.md`、e2e 的 `live.json`、发布后回验目录
+# `verify-release/`。它们只在 Actions 临时工作区产生，但本地按同一命令演练会残留。
+_smoke/
+body.md
+live.json
+verify-release/
 
 # ---- 构建产物（走 GitHub Releases，不入库）----
 *.exe

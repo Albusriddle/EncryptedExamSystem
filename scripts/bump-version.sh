@@ -9,20 +9,10 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
+source "$ROOT/scripts/lib.sh"
 
-# 挑一个**真的能跑**的解释器（Windows 上 python3 常被应用商店占位程序劫持）。
-pick_python() {
-  local cand
-  for cand in python3 python; do
-    if command -v "$cand" >/dev/null 2>&1 \
-      && "$cand" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)' >/dev/null 2>&1; then
-      echo "$cand"
-      return 0
-    fi
-  done
-  return 1
-}
-
+# 挑一个**真的能跑**的解释器（统一实现见 scripts/lib.sh：Windows 上 python3
+# 常被应用商店占位程序劫持，python 可能不在 MSYS PATH）。
 PY="$(pick_python)" || {
   echo "缺少可用的 Python 3.11+（项目要求 ≥3.11，见 admin/pyproject.toml）"
   exit 2

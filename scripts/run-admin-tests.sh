@@ -7,13 +7,18 @@
 # 平台退出码 1；N-5 实测还有 0xC0000409），但用例本身已经全部跑完。若按退出码
 # 判失败，每次提交都红；但若只看退出码 0，则「依赖缺失导致整批 skip」也会全绿
 # ——Qt 用例全部以 `pytest.importorskip("PySide6")` 开头，装不上 PySide6 时
-# 576 个用例可以 skip 掉一大半而 pytest 正常退出 0。这正是 P2-4 的假绿。
+# 大量用例可以 skip 掉而 pytest 正常退出 0。这正是 P2-4 的假绿。
 #
 # ## 三层判定
 #
-# 1. 不管 pytest 退出码，先按 JUnit 核对：tests ≥ 基线（默认 576）、
+# 1. 不管 pytest 退出码，先按 JUnit 核对：tests ≥ 基线（默认 700）、
 #    skipped ≤ 基线（默认 9）、failures/errors = 0。依赖回退导致 UI 用例整批
 #    skip 时 skipped 会远超 9 → 直接红。
+#    1.1 基线 meta 断言：`pytest --collect-only` 的收集数必须**等于**基线。
+#        只断言 tests ≥ 基线时，基线一旦落后于真实用例数（2026-12 审阅实测：
+#        基线 576 vs 实际 668；v1.13.6 后实际 700），删掉一部分用例仍全绿——
+#        门禁要防的「删测试」被基线自己放水了。等值断言让「删用例」与
+#        「加用例忘改基线」都立刻红。
 # 2. JUnit 全部通过、但退出码非 0 → 视为已知 Qt teardown 崩溃，打印警告后按
 #    成功处理（不再只认 127/139，换 runner/Python 版本也不会误判）。
 # 3. 缺 JUnit（Linux offscreen 下 conftest 用 os._exit 跳过 teardown，可能赶在
@@ -23,7 +28,8 @@
 #
 # ## 基线
 #
-# 基线常量放在脚本里（新增合法用例时上调 MIN_TESTS，不要靠放宽断言变绿）；
+# 基线常量放在脚本里（新增合法用例时必须同步上调 MIN_TESTS，meta 断言会核对
+# 「收集数 == 基线」；不要靠放宽断言变绿）；
 # 也可用环境变量临时覆盖：EES_ADMIN_MIN_TESTS / EES_ADMIN_MAX_SKIPPED。
 # 传额外 pytest 参数（-k/--lf 等局部调试）时只查 failures/errors 与 tests>0，
 # 不做数量基线——发布/CI 必须不带参数跑全量。
@@ -35,31 +41,53 @@ LOG="$ROOT/target/ees-admin-pytest-$RANDOM.log"
 XML="$ROOT/target/ees-admin-junit-$RANDOM.xml"
 rm -f "$LOG" "$XML"
 
-MIN_TESTS="${EES_ADMIN_MIN_TESTS:-576}"
+# 本脚本要在中文 Windows 上也稳定输出中文断言错误：不依赖调用方是否设置
+# PYTHONIOENCODING（CI/release 的 step 各自设过，本地 preflight 调用时没有）。
+export PYTHONIOENCODING=utf-8
+
+MIN_TESTS="${EES_ADMIN_MIN_TESTS:-700}"
 MAX_SKIPPED="${EES_ADMIN_MAX_SKIPPED:-9}"
 FILTERED=0
 [ "$#" -gt 0 ] && FILTERED=1
+META_DONE=0
 
 # 解析 JUnit / 兜底统计都要 Python。Windows 上 python3 常被应用商店占位程序
-# 劫持，所以按 python3 → python → uv run python 的顺序挑一个能跑的。
-pick_python() {
-  local cand
-  for cand in python3 python; do
-    if command -v "$cand" >/dev/null 2>&1 \
-      && "$cand" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)' >/dev/null 2>&1; then
-      echo "$cand"
-      return 0
-    fi
-  done
-  if command -v uv >/dev/null 2>&1; then
-    echo "uv run python"
-    return 0
-  fi
-  return 1
-}
+# 劫持，统一用 scripts/lib.sh 的探测（python3 → python → uv run python）。
+source "$ROOT/scripts/lib.sh"
 PY="$(pick_python)" || {
   echo "✗ 缺少可用的 Python 3.11+（且 uv 不可用），无法解析 pytest 结果" >&2
   exit 2
+}
+
+# 基线 meta 断言：`pytest --collect-only` 的收集数必须**等于** MIN_TESTS。
+# 为什么不能只断言「JUnit tests ≥ 基线」：基线是手工常量，落后于真实用例数时
+# （2026-12 审阅实测：基线 576、实际收集 668），删掉 ≤92 个用例仍满足
+# tests≥576 → CI 与 tag 发布全绿，而这正是基线要防的「删测试」假绿。
+# 等值断言让两类问题都立刻红：用例被删（收集数下降）、加用例忘改基线（收集数上升）。
+assert_collect_count() {
+  local log collected collect_code
+  log="$ROOT/target/ees-admin-collect-$RANDOM.log"
+  set +e
+  PYTHONUNBUFFERED=1 QT_QPA_PLATFORM=offscreen uv run pytest -q --collect-only >"$log" 2>&1
+  collect_code=$?
+  set -e
+  collected="$(grep -Eo '[0-9]+ tests? collected' "$log" | tail -1 | grep -Eo '^[0-9]+' || true)"
+  if [ "$collect_code" -ne 0 ] || [ -z "$collected" ]; then
+    tail -20 "$log" >&2
+    rm -f "$log"
+    echo "✗ 基线 meta 断言失败：pytest --collect-only 失败或无法解析用例数" >&2
+    return 1
+  fi
+  rm -f "$log"
+  if [ "$collected" -ne "$MIN_TESTS" ]; then
+    echo "✗ 用例数与基线脱节：--collect-only 收集 $collected，脚本基线 MIN_TESTS=$MIN_TESTS" >&2
+    echo "  · 新增了合法用例 → 同步上调 scripts/run-admin-tests.sh 的 MIN_TESTS；" >&2
+    echo "  · 用例被删除 → 恢复用例，或由评审确认删除合法后再下调基线。" >&2
+    echo "  不要为了让门禁变绿直接改基线数字（那会把假绿放出去）。" >&2
+    return 1
+  fi
+  echo "✓ 基线 meta 断言通过：--collect-only 收集 $collected == MIN_TESTS $MIN_TESTS"
+  return 0
 }
 
 # PYTHONUNBUFFERED：conftest 在 offscreen 下用 os._exit 跳过 Qt teardown，
@@ -150,26 +178,17 @@ else
   if [ "$FILTERED" -eq 1 ]; then
     echo "⚠ 过滤运行且未生成 JUnit：跳过数量基线断言（仅局部调试）"
   else
-    COLLECT_LOG="$ROOT/target/ees-admin-collect-$RANDOM.log"
-    set +e
-    QT_QPA_PLATFORM=offscreen uv run pytest -q --collect-only >"$COLLECT_LOG" 2>&1
-    collect_code=$?
-    set -e
-    collected="$(grep -Eo '[0-9]+ tests? collected' "$COLLECT_LOG" | tail -1 | grep -Eo '^[0-9]+' || true)"
-    if [ "$collect_code" -ne 0 ] || [ -z "$collected" ]; then
-      tail -20 "$COLLECT_LOG" >&2
-      rm -f "$COLLECT_LOG"
-      echo "✗ 未生成 JUnit，且 collect-only 失败/无法解析用例数，无法核对基线" >&2
-      exit 1
-    fi
-    rm -f "$COLLECT_LOG"
-    if [ "$collected" -lt "$MIN_TESTS" ]; then
-      echo "✗ 采集用例数 $collected < 基线 $MIN_TESTS（依赖缺失导致整批 skip？）" >&2
-      exit 1
-    fi
+    assert_collect_count || exit 1
+    META_DONE=1
     echo "⚠ 本平台未生成 JUnit（Qt teardown 在写盘前退出）：已用 collect-only 核对用例数"
-    echo "  $collected ≥ $MIN_TESTS，但 skipped 基线未核对；发布门禁以能落 JUnit 的 job 为准。"
+    echo "  但 skipped 基线未核对；发布门禁以能落 JUnit 的 job 为准。"
   fi
+fi
+
+# 1.1) JUnit 判定通过后，再做基线 meta 断言（收集数必须等于基线）。
+# 兜底分支已经用 collect-only 断过，这里不重复跑。
+if [ "$FILTERED" -eq 0 ] && [ "$META_DONE" -eq 0 ]; then
+  assert_collect_count || exit 1
 fi
 
 # ---- 2) 退出码判定：JUnit 已证明全部通过时，非 0 只可能是已知 teardown 崩溃 ----

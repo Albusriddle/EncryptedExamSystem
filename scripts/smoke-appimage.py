@@ -18,6 +18,25 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def find_release_bin(name: str) -> Path:
+    """定位 cargo release 产物，两种布局都要认（与 scripts/lib.sh 同口径）。
+
+    为什么：本地默认构建在 `target/release/`，而 CI/release 用
+    `cargo build --target <triple>`，产物在 `target/<triple>/release/`。
+    v1.13.6 的发布翻车就是「脚本只认 target/release」——只支持一种布局的
+    定位逻辑会把「产物在 triple 目录」误报成「没构建」。
+    """
+    candidates = [ROOT / "target/release" / name]
+    candidates.extend(sorted(ROOT.glob(f"target/*/release/{name}")))
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate
+    raise FileNotFoundError(
+        f"找不到 {name}：target/release 与 target/<triple>/release 都没有，"
+        "请先 cargo build --release"
+    )
+
+
 def run(args: list[str], *, env: dict[str, str], ok: bool = True) -> str:
     result = subprocess.run(
         args, env=env, capture_output=True, encoding="utf-8", errors="replace", timeout=180
@@ -88,7 +107,7 @@ def main() -> int:
         ),
         encoding="utf-8",
     )
-    builder = str(ROOT / "target/release/exam-builder")
+    builder = str(find_release_bin("exam-builder"))
     env = os.environ.copy()
     env.pop("EXAM_MASTER", None)
     # 独立捕获，不能把 keygen 输出交给会输出失败详情的日志帮助函数。

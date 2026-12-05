@@ -37,19 +37,52 @@ jobs:
   # 一次绕过 CI 的打 tag 就能把格式/文档/模板回归直接发出去。这里把不依赖
   # Windows 打包的关键门禁全部前置，通过后才开始 Windows 构建。
   #
-  # 真实范围（不夸大）：
-  #   - 本 job 不跑 preflight-release.sh 的网页/监考/TLS 冒烟与管理端打包
-  #     （那些在 CI 的 release-preflight / admin-package job 里跑）；
-  #   - build-windows 仍会跑 Windows 全量 cargo test、管理端 pytest（含数量基线）、
-  #     零配置解锁冒烟与教师 ZIP 自检。
+  # 真实范围（不夸大，供文档引用）：
+  #   - **第一步**（checkout 之后立刻执行）校验「被发版 commit 的 ci 工作流」结论：
+  #     必须存在 ci 运行记录、已完成、且所有 job 都是 success，否则直接红。
+  #     脚本 `scripts/check_ci_green.py`（fail-closed：缺 token/API 异常也失败），
+  #     离线夹具自测在 CI 的 tools-scripts job 里跑。因此 ci 的 9 个 job
+  #     （rust / python / linux-appimage / release-preflight / admin-package /
+  #     e2e / secret-scan / tools-scripts / web-smoke）在正常流程中都已在该 commit
+  #     上跑过并全绿。
+  #   - 但 tag 工作流**本身不重跑**这些 job：preflight 的网页/监考/TLS 冒烟、
+  #     smoke-web + drill-web、linux-appimage、secret-scan、tools-scripts、
+  #     admin-package 的 Windows 打包都只在 CI 上覆盖。tag 路径实际重跑的是：
+  #     fmt / clippy / bump_version --check / 前端自测 / 发布卫生 / verify-embed，
+  #     以及 build-windows 的 cargo test、管理端 pytest（含数量基线）、
+  #     学生端零配置解锁冒烟、教师 ZIP 自检、stub-template 闸门、发布后回验。
+  #   - 残余风险：tag 工作流取自 **tag 指向 commit 里的 workflow 文件**；给更早的
+  #     commit 打 tag 会运行旧版 release.yml（但上面的 CI 结论校验会拒绝「该 commit
+  #     没有 ci 记录 / 结论非 success」的情况）。发布流程仍只允许在最新 main 上打 tag。
   release-gate:
     timeout-minutes: 40
     runs-on: ubuntu-latest
+    # 最小权限：门禁只需要读仓库内容 + 查 Actions 运行/check-runs 结论。
+    # contents: write 只留给真正发布资产的 build-windows。
+    permissions:
+      contents: read
+      actions: read
+      checks: read
     steps:
       - uses: actions/checkout@v4
         with:
           # 需要完整历史才能判断 tag 是否是 main 的祖先
           fetch-depth: 0
+
+      # ⚠ 门禁第一步（checkout 后立刻执行，失败不浪费后面的构建分钟）。
+      # 过去 tag 可以在 CI 红/未完成、或某些 CI job 从未运行的情况下直接发布；
+      # 这里查询被发版 commit 的 ci 工作流结论（等价排查命令：
+      #   gh api repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/check-runs
+      #   gh api "repos/$GITHUB_REPOSITORY/actions/runs?head_sha=$GITHUB_SHA"
+      # ）。找不到记录 / 未完成 / 任一 job 非 success / 环境异常 → 一律失败。
+      - name: 校验被发版 commit 的 CI 全绿（ci 工作流）
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          python3 scripts/check_ci_green.py "$GITHUB_SHA"
+
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -186,7 +219,9 @@ jobs:
         run: |
           set -euo pipefail
           BIN=target/x86_64-pc-windows-msvc/release
-          TMP=./_smoke
+          # 临时文件落 target/（被 .gitignore 覆盖），不要再写仓库根 `_smoke/`。
+          TMP=target/_smoke
+          rm -rf "$TMP"
           mkdir -p "$TMP"
           MASTER=$("$BIN/exam-builder.exe" keygen 2>/dev/null)
           NS=$(date -u -d '1 hour ago' +%Y-%m-%dT%H:%M:%SZ)
@@ -240,22 +275,72 @@ jobs:
           set -euo pipefail
           bash scripts/make-release-zip.sh "$(tr -d '[:space:]' < VERSION)"
 
-      - name: 收集产物
+      - name: 收集产物（先清空 release/，断言恰好 4 件）
         shell: bash
         run: |
           set -euo pipefail
+          V="$(tr -d '[:space:]' < VERSION)"
+          # 先清空：上一次运行/被跟踪的同名残留会把「4 件」变成 5 件，
+          # 而 glob 上传与按清单回验都不会发现多出来的那一件（2026-12 审阅 P3）。
+          rm -rf release
           mkdir -p release
-          cp target/x86_64-pc-windows-msvc/release/exam-builder.exe release/
-          cp target/x86_64-pc-windows-msvc/release/exam-client.exe release/stub-template.exe
-          cp dist/ExamAdmin-*-windows.zip release/
+          cp "target/x86_64-pc-windows-msvc/release/exam-builder.exe" release/
+          cp "target/x86_64-pc-windows-msvc/release/exam-client.exe" release/stub-template.exe
+          cp "dist/ExamAdmin-v${V}-windows.zip" release/
           ( cd release && sha256sum * > SHA256SUMS.txt )
           ls -la release/
           cat release/SHA256SUMS.txt
+          # 上传前断言资产集合恰好 4 件，SHA256SUMS.txt 恰好 3 行（不含自身）。
+          actual="$(find release -maxdepth 1 -type f | wc -l | tr -d ' ')"
+          if [ "$actual" -ne 4 ]; then
+            echo "✗ release/ 应为 4 件资产，实际 $actual 件（上传会被 glob 悄悄带出去）："
+            ls -la release/
+            exit 1
+          fi
+          sums="$(wc -l < release/SHA256SUMS.txt | tr -d ' ')"
+          if [ "$sums" -ne 3 ]; then
+            echo "✗ SHA256SUMS.txt 应列出 3 件资产（不含自身），实际 $sums 行"
+            exit 1
+          fi
+          echo "✓ 资产恰好 4 件（清单 3 行 + SHA256SUMS.txt 自身）"
+
+      # ⚠ 单独上传的 stub-template.exe 是 `cp exam-client.exe` 来的，不是教师 ZIP
+      # 里那个已经过 check-stub 闸门的模板：只按文件名复制，若 target 下的
+      # exam-client 被 verify-embed 的中间态污染（内嵌 K_manifest）或本身就是旧包，
+      # 会把真实密钥/坏模板发到公开 Release。这里用与教师 ZIP **同一个** check-stub
+      # 闸门（check-release-hygiene.sh --stub-only，优先 builder 的结构级检测，
+      # builder 支持 --require-capture-guard 时会自动收紧）+ 版本校验补上。
+      - name: 校验 stub-template.exe（与教师 ZIP 同一 check-stub 闸门 + 版本）
+        shell: bash
+        run: |
+          set -euo pipefail
+          BIN=target/x86_64-pc-windows-msvc/release
+          STUB=release/stub-template.exe
+          V="$(tr -d '[:space:]' < VERSION)"
+          [ -f "$STUB" ] || { echo "✗ 缺少 $STUB"; exit 1; }
+          OUT="$("$STUB" --version 2>&1)" || { echo "✗ stub-template 无法运行：$OUT"; exit 1; }
+          # 精确到 token：子串匹配会让 1.13.6 命中 11.13.60。
+          # 先删 \r：Windows 原生 exe 的 --version 行尾是 CRLF，MSYS 的 $() 只
+          # 去尾随 \n，不删 \r 会让最后一个 token 变成 "1.13.6\r" → 误报。
+          if ! printf '%s\n' "$OUT" | tr -d '\r' | tr ' ' '\n' | grep -qxF "$V"; then
+            echo "✗ stub-template --version「$OUT」不是 $V（复制了旧产物？）"
+            echo "  修法：重新 cargo build --release --target x86_64-pc-windows-msvc 后再收集资产"
+            exit 1
+          fi
+          echo "  ✓ stub-template 版本：$OUT"
+          if ! bash scripts/check-release-hygiene.sh --stub-only \
+               --builder "$BIN/exam-builder.exe" --stub "$STUB"; then
+            echo "✗ stub-template.exe 不能作为发布模板（见上）"
+            exit 1
+          fi
+          echo "✓ stub-template.exe 通过 check-stub 闸门与版本校验"
 
       - uses: actions/upload-artifact@v4
         with:
           name: exam-tools-windows
           path: release/
+          # 资产缺失时让这一步红，而不是产出一个空 artifact 继续发版。
+          if-no-files-found: error
 
       - name: 生成发布说明（仅当前版本）
         shell: bash
@@ -265,6 +350,8 @@ jobs:
           set -euo pipefail
           # 上一个 tag（不含当前 tag），拿不到就当作首个版本
           PREV=$(git describe --tags --abbrev=0 --match 'v*' "${GITHUB_REF}^" 2>/dev/null || true)
+          # 发布说明写 target/（被 .gitignore 覆盖），不落仓库根 body.md。
+          BODY=target/release-body.md
           {
             python scripts/release_body.py
             echo ""
@@ -279,53 +366,33 @@ jobs:
             else
               echo "- 首个发布版本"
             fi
-          } > body.md
+          } > "$BODY"
           echo "----- 发布说明预览 -----"
-          head -40 body.md
+          head -40 "$BODY"
 
       - name: 发布到 GitHub Release
         uses: softprops/action-gh-release@v2
         with:
+          # 显式 4 个文件名（不用 glob）：配合 fail_on_unmatched_files，
+          # 「少一件」会当场失败，「多一件」由收集步骤的 4 件断言拦住。
           files: |
-            release/ExamAdmin-*-windows.zip
+            release/ExamAdmin-${{ github.ref_name }}-windows.zip
             release/exam-builder.exe
             release/stub-template.exe
             release/SHA256SUMS.txt
-          body_path: body.md
+          fail_on_unmatched_files: true
+          body_path: target/release-body.md
 
-      # N-4：发布后自动回验。以前上传完就结束，资产下载不到/哈希不符只能靠人工
-      # 发现。这里把线上 4 件资产再下载一遍并核对 SHA-256；失败会让本次运行变红，
-      # 但资产已发布——修法是重跑同一 tag 的工作流（不改 tag）。
-      - name: 发布后回验资产（下载 4 件并核对 SHA-256）
+      # N-4：发布后自动回验。下载逻辑抽到 scripts/verify-release-assets.sh，
+      # 可离线单测（CI 的 tools-scripts 跑 --self-test）：`sha256sum` 二进制模式的
+      # `*` 前缀（v1.13.6 实踩）、CRLF、空行、篡改、件数不符都有回归夹具。
+      # 顺序上只能在 publish 之后（CDN 延迟），失败时资产其实已发布——修法是重跑
+      # 同一 tag 的工作流（不改 tag，AGENTS §1/§9）。
+      - name: 发布后回验资产（4 件 + SHA-256 + 远端清单）
         shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          BASE="https://github.com/${GITHUB_REPOSITORY}/releases/download/${GITHUB_REF_NAME}"
-          mkdir -p verify-release
-          cp release/SHA256SUMS.txt verify-release/local-SHA256SUMS.txt
-          cd verify-release
-          # Release 资产刚上传时 CDN 可能有秒级延迟：重试 12 次 × 5 秒。
-          fetch() {
-            local url="$1" out="$2" i
-            for i in $(seq 1 12); do
-              if curl -fsSL --retry 2 -o "$out" "$url"; then return 0; fi
-              sleep 5
-            done
-            echo "✗ 下载失败（重试 12 次）：$url" >&2
-            return 1
-          }
-          fetch "$BASE/SHA256SUMS.txt" SHA256SUMS.txt
-          cmp SHA256SUMS.txt local-SHA256SUMS.txt \
-            || { echo "✗ 线上 SHA256SUMS.txt 与本地不一致"; exit 1; }
-          while read -r want name; do
-            [ -n "${name:-}" ] || continue
-            # `sha256sum *` 在部分 coreutils 上按二进制模式输出 `hash *file`，星号**不是**
-            # 文件名的一部分；不剥掉会把下载地址拼成 `.../*file` → 404，导致发布后回验
-            # 永远失败（v1.13.6 实踩：资产其实全部正确，只因这一步挂了整条工作流）。
-            name="${name#\*}"
-            [ -n "$name" ] || continue
-            fetch "$BASE/$name" "$name"
-            echo "$want  $name" | sha256sum -c - \
-              || { echo "✗ $name SHA-256 与 SHA256SUMS.txt 不一致"; exit 1; }
-          done < SHA256SUMS.txt
-          echo "✓ 发布后回验通过（4 件资产，SHA-256 与发布清单一致）"
+          bash scripts/verify-release-assets.sh --tag "$GITHUB_REF_NAME" \
+            --expected-dir release --api

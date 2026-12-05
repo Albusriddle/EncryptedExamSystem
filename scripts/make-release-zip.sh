@@ -24,6 +24,10 @@
 #   4. 最终 ZIP 的结构 / 文档份数 / 许可证份数 / exe 齐全性自检。
 #
 # 用法：bash scripts/make-release-zip.sh [版本号]
+#   不传版本号时读 VERSION（与 CI/Release 同源）。**不要**再用 `git describe` 当默认：
+#   HEAD 不在 tag 上时会得到 `1.13.6-2-g666f093`，而三个 exe 的 `--version` 是
+#   `1.13.6`，脚本自己的 2.2 版本自检必然失败并误报「可能是旧产物」。
+#   显式传参仍允许 git describe 形状（用于历史演练）。
 
 set -euo pipefail
 
@@ -34,8 +38,22 @@ export PYTHONIOENCODING=utf-8
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
+source "$ROOT/scripts/lib.sh"
 
-VER="${1:-$(git describe --tags --always 2>/dev/null || echo dev)}"
+# 不裸调 python：Windows/MSYS 下 `python` 可能不在 PATH（2026-12 审阅 P3）。
+PY="$(pick_python)" || {
+  echo "✗ 缺少可用的 Python 3.11+（且 uv 不可用）：打包脚本内嵌的 Python 步骤无法执行"
+  exit 2
+}
+
+if [ "$#" -ge 1 ]; then
+  VER="$1"
+elif [ -f "$ROOT/VERSION" ]; then
+  VER="$(tr -d '[:space:]' < "$ROOT/VERSION")"
+else
+  echo "✗ 未传版本号，且仓库根没有 VERSION 文件"
+  exit 1
+fi
 # 版本号会拼进路径，而下面有 rm -rf。不放白名单的话，手动传 `../x`/`--full`
 # 这类参数会把 rm 指到非预期位置、或造出 `ExamAdmin---full` 这种怪包。
 # 允许多一段 `-N-g<sha>`（git describe 的形状），但不允许以 `-` 开头、不含空串。
@@ -137,7 +155,7 @@ echo "  ✓ 三个原生 exe 版本均为 $VERSION_NUM"
 # 场次引用会写成 exam_id.json，一旦有人手工改成文件名就会匹配失败。
 # 这里生成 exam_id 与文件名一致的示例，消除这个坑。
 mkdir -p "$STAGE/示例题库"
-python - "$ROOT" "$STAGE/示例题库" <<'PYGEN'
+$PY - "$ROOT" "$STAGE/示例题库" <<'PYGEN'
 import json
 import sys
 from pathlib import Path
@@ -194,7 +212,7 @@ DOC
 echo "  ✓ 示例题库/README.md"
 
 # 4.3 把手册里的链接改写成发布包内的真实路径
-python - "$STAGE" <<'PYFIX'
+$PY - "$STAGE" <<'PYFIX'
 import re
 import sys
 from pathlib import Path
@@ -229,7 +247,7 @@ PYFIX
 
 # 4.4 死链 + 冲突标记自检：发布包里任何 .md 的相对链接都必须能打开，
 # 且不能带着未解决的合并冲突标记（v1.13.3 的发布 ZIP 曾把冲突标记发给教师）。
-python - "$STAGE" <<'PYLINK'
+$PY - "$STAGE" <<'PYLINK'
 import re
 import sys
 from pathlib import Path
@@ -238,10 +256,12 @@ stage = Path(sys.argv[1]).resolve()
 bad = []
 for path in stage.rglob("*.md"):
     text = path.read_text(encoding="utf-8")
-    # 冲突标记只在行首：`<<<<<<<` / `>>>>>>>`。`=======` 与 Markdown 的 setext
-    # 标题下划线同形，单独扫会误报；真实冲突必然同时出现左右标记。
+    # 冲突标记只在行首，且必须是完整标记（后跟空格或行尾）：`^(<<<<<<<|>>>>>>>)( |$)`。
+    # 三处扫描（本脚本、check-release-hygiene.sh、test-frontend.mjs）用同一正则，
+    # 避免一套「必须带空格」、另一套「行尾也算」导致漏报/误报。`=======` 与 Markdown
+    # 的 setext 标题下划线同形，不单独扫（真实冲突必然同时出现左右标记）。
     for lineno, line in enumerate(text.splitlines(), 1):
-        if line.startswith("<<<<<<<") or line.startswith(">>>>>>>"):
+        if re.match(r"^(<<<<<<<|>>>>>>>)( |$)", line):
             print(f"  ✗ {path.relative_to(stage)}:{lineno} 含未解决的合并冲突标记")
             sys.exit(1)
     # 用按行状态机剥掉围栏代码块：非贪婪正则在"围栏未闭合"时会一路剥到文末，
@@ -343,7 +363,7 @@ else
   # 有的 Linux 环境没有 zip（或 zip 在该目录返回非 0）；用 Python 自带
   # zipfile 兜底，避免发布脚本因外部命令缺失而中断。保留 Unix 权限位，
   # 否则 exam-builder/exam-server/学生端模板会丢掉可执行位。
-  python - "$ZIP" "ExamAdmin-$VER" <<'PYZIPCREATE'
+  $PY - "$ZIP" "ExamAdmin-$VER" <<'PYZIPCREATE'
 import os
 import sys
 import zipfile
@@ -371,7 +391,8 @@ LICENSES_EXPECTED=0
 if [ -d "$ROOT/licenses" ]; then
   LICENSES_EXPECTED="$(find "$ROOT/licenses" -maxdepth 1 -type f -name '*.txt' | wc -l | tr -d ' ')"
 fi
-python - "$OUTDIR" "$ZIP" "$VER" "$EXE" "$DOCS_EXPECTED" "$LICENSES_EXPECTED" <<'PYZIP'
+$PY - "$OUTDIR" "$ZIP" "$VER" "$EXE" "$DOCS_EXPECTED" "$LICENSES_EXPECTED" <<'PYZIP'
+import re
 import sys
 import zipfile
 from pathlib import Path
@@ -419,7 +440,9 @@ with zipfile.ZipFile(outdir / zip_name) as zf:
             continue
         text = zf.read(name).decode("utf-8", errors="replace")
         for lineno, line in enumerate(text.splitlines(), 1):
-            if line.startswith("<<<<<<<") or line.startswith(">>>>>>>"):
+            # 与 check-release-hygiene.sh / test-frontend.mjs 同一正则：
+            # 只认行首完整标记（后跟空格或行尾）。
+            if re.match(r"^(<<<<<<<|>>>>>>>)( |$)", line):
                 print(f"  ✗ ZIP 内 {name}:{lineno} 含未解决的合并冲突标记")
                 sys.exit(1)
 print(
@@ -428,7 +451,7 @@ print(
 )
 PYZIP
 
-echo "  ✓ $ZIP（$(python -c "import os,sys;print(f\"{os.path.getsize(sys.argv[1])/1048576:.0f} MB\")" "$ZIP" 2>/dev/null || echo "大小未知")）"
+echo "  ✓ $ZIP（$($PY -c "import os,sys;print(f\"{os.path.getsize(sys.argv[1])/1048576:.0f} MB\")" "$ZIP" 2>/dev/null || echo "大小未知")）"
 
 echo
 echo "== 发布包内容 =="

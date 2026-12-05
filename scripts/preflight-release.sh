@@ -10,9 +10,15 @@
 #     门禁），第 12 节还要求本机存在非回环网卡；环境不满足时这些节会**明确失败**，
 #     不会静默跳过。
 #
-# 跳过项单独计数并在汇总行打印（"跳过 N 项"）。正常发布环境（CI release-preflight）
-# 应做到 0 跳过；本地缺 uv/PySide6 时会显式列出跳过了什么，
-# 不会被当成"全部通过"。
+# 跳过项按原因分成两类，不能再混在一起（2026-12 审阅 P2/P3）：
+#   - 按设计跳过（DESIGN_SKIP）：非 --full 不跑管理端 PyInstaller 打包，固定 1 项。
+#   - 环境不足跳过（ENV_SKIP）：本机缺 uv/node 等导致某项根本没跑。
+# 旧版只打「跳过 N 项」并仍 exit 0，README 却写「发布门禁要求 0 跳过」，
+# 两边的「0 跳过」根本不是同一个意思。现在：
+#   - 汇总行分别打印两类跳过数；
+#   - 设置 EES_PREFLIGHT_NO_ENV_SKIP=1（CI 的 release-preflight job 会设）时，
+#     只要出现环境跳过就 exit 1——CI 环境已装齐依赖，任何环境跳过都是门禁漏洞；
+#   - 本地缺 PyInstaller 属于「按设计跳过」（非 --full），仍可 exit 0。
 #
 # 用法：
 #   bash scripts/preflight-release.sh            # 只查 Rust 侧（快，约 1 分钟）
@@ -24,24 +30,45 @@ set -uo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
+source "$ROOT/scripts/lib.sh"
+
+# 日志目录与临时目录都在 target/ 下：target/ 已被 .gitignore 覆盖，脚本中途被杀
+# 也不会在仓库根留未跟踪文件（2026-12 审阅 P3）。
+mkdir -p "$ROOT/target"
 
 # 第 3 节会在仓库根下造 .preflight/（临时题库 + 打包产物），原逻辑只在跑完那一节
 # 时才删。中途 Ctrl-C / 被杀就会留下未跟踪目录，`git add -A` 会把它带进提交。
 # 这里统一在退出时清理；成功路径的 rm 保留（幂等）。
+# 构建日志同样走 target/ 并在 trap 里清：旧版写仓库根 `.preflight-build.log`，
+# 且只在成功路径 rm，失败/中断会把未跟踪文件留在仓库根（2026-12 审阅 P3）。
 TMP=""
-cleanup_tmp() { [ -n "${TMP:-}" ] && rm -rf "$TMP" || true; }
+PREFLIGHT_BUILD_LOG="$ROOT/target/preflight-build.log"
+cleanup_tmp() {
+  [ -n "${TMP:-}" ] && rm -rf "$TMP" || true
+  rm -f "$PREFLIGHT_BUILD_LOG"
+}
 trap cleanup_tmp EXIT
 
 FULL=0
 [ "${1:-}" = "--full" ] && FULL=1
 
+# 可选解释器：第 3/5/7 节要用 python 生成时间窗 / 提取发布说明 / 检查版本标记。
+PYTHON_EXE="$(pick_python)" || {
+  echo "✗ 缺少可用的 Python 3.11+（且 uv 不可用）——第 3/5/7 节无法执行" >&2
+  exit 2
+}
+
 PASS=0
 FAIL=0
-SKIP=0
+DESIGN_SKIP=0
+ENV_SKIP=0
 
 ok()   { echo "  ✓ $1"; PASS=$((PASS + 1)); }
 bad()  { echo "  ✗ $1"; FAIL=$((FAIL + 1)); }
-skip_() { echo "  ↷ $1（跳过，计入跳过项）"; SKIP=$((SKIP + 1)); }
+# 按设计跳过（非 --full 固定不跑的那些）。
+skip_design() { echo "  ↷ $1（按设计跳过：非 --full 不跑，发布门禁用 --full 覆盖）"; DESIGN_SKIP=$((DESIGN_SKIP + 1)); }
+# 环境不足跳过（缺依赖/工具）：CI 门禁不允许出现（见 EES_PREFLIGHT_NO_ENV_SKIP）。
+skip_env() { echo "  ↷ $1（环境不足跳过：请装依赖后重跑）"; ENV_SKIP=$((ENV_SKIP + 1)); }
 head_() { echo; echo "== $1 =="; }
 
 # 可执行后缀探测：两种产物布局都要看，否则在"只有 triple 目录"的
@@ -116,8 +143,12 @@ if [ -n "$BUILDER" ] && [ -n "$CLIENT" ] && [ -n "$MASTER" ]; then
   # 用 Python 生成时间窗：`date -d` 是 GNU 扩展，macOS/BSD 上不存在
   # （CI 与 Windows-MSYS 恰好都是 GNU date，所以这个坑只在维护者本机暴露）。
   # 用 timezone.utc 而不是 datetime.UTC：本脚本不假设 Python 3.11。
-  NS=$(python -c "import datetime;print((datetime.datetime.now(datetime.timezone.utc)-datetime.timedelta(hours=1)).strftime('%Y-%m-%dT%H:%M:%SZ'))")
-  NE=$(python -c "import datetime;print((datetime.datetime.now(datetime.timezone.utc)+datetime.timedelta(hours=1)).strftime('%Y-%m-%dT%H:%M:%SZ'))")
+  # 解释器统一走 scripts/lib.sh 的 pick_python（裸 `python` 在 MSYS 里可能不存在）。
+  NS="$($PYTHON_EXE -c "import datetime;print((datetime.datetime.now(datetime.timezone.utc)-datetime.timedelta(hours=1)).strftime('%Y-%m-%dT%H:%M:%SZ'))" 2>/dev/null || true)"
+  NE="$($PYTHON_EXE -c "import datetime;print((datetime.datetime.now(datetime.timezone.utc)+datetime.timedelta(hours=1)).strftime('%Y-%m-%dT%H:%M:%SZ'))" 2>/dev/null || true)"
+  if [ -z "$NS" ] || [ -z "$NE" ]; then
+    bad "无法用「$PYTHON_EXE」生成时间窗（解释器探测见脚本开头）"
+  fi
   cat > "$TMP/m.json" <<JSON
 {"version":2,"salt":"00112233445566778899aabbccddeeff",
  "sessions":[{"session_id":1,"start":"$NS","end":"$NE",
@@ -155,15 +186,18 @@ fi
 head_ "4. 管理端打包（PyInstaller）"
 if [ "$FULL" -eq 1 ]; then
   if [ -f "$ROOT/admin/.venv/Scripts/python.exe" ]; then
-    PY="$ROOT/admin/.venv/Scripts/python.exe"
+    VENV_PY="$ROOT/admin/.venv/Scripts/python.exe"
   elif [ -f "$ROOT/admin/.venv/bin/python" ]; then
-    PY="$ROOT/admin/.venv/bin/python"
+    VENV_PY="$ROOT/admin/.venv/bin/python"
   else
-    PY="python"
+    VENV_PY="$PYTHON_EXE"
   fi
-  if "$PY" -c "import PySide6, PyInstaller" 2>/dev/null; then
+  if "$VENV_PY" -c "import PySide6, PyInstaller" 2>/dev/null; then
     ok "PySide6 与 PyInstaller 可用"
-    if "$PY" "$ROOT/admin/buildtools/build_exe.py" > "$ROOT/.preflight-build.log" 2>&1; then
+    # 日志写 target/ 而不是仓库根：旧版只在成功路径 rm，build 失败/Ctrl-C 时
+    # `.preflight-build.log` 会留在仓库根成为未跟踪文件（2026-12 审阅 P3）。
+    # 现在由开头注册的 trap 在退出时清理（成功/失败/中断都清）。
+    if "$VENV_PY" "$ROOT/admin/buildtools/build_exe.py" > "$PREFLIGHT_BUILD_LOG" 2>&1; then
       ok "build_exe.py 成功产出"
       if [ -f "$ROOT/dist/ExamAdmin/ExamAdmin$EXE" ] || [ -f "$ROOT/dist/ExamAdmin/ExamAdmin.exe" ]; then
         ok "主程序位于 dist/ExamAdmin/"
@@ -189,21 +223,21 @@ if [ "$FULL" -eq 1 ]; then
         bad "发布包 stub 模板状态异常（缺失/内嵌密钥/已打包）"
       fi
     else
-      bad "build_exe.py 失败：$(tail -3 "$ROOT/.preflight-build.log" | tr '\n' ' ')"
+      bad "build_exe.py 失败：$(tail -3 "$PREFLIGHT_BUILD_LOG" | tr '\n' ' ')"
     fi
-    rm -f "$ROOT/.preflight-build.log"
+    rm -f "$PREFLIGHT_BUILD_LOG"
   else
     bad "缺少 PySide6/PyInstaller，无法检查管理端打包"
   fi
 else
-  skip_ "管理端打包（加 --full 启用，需要 PySide6/PyInstaller）"
+  skip_design "管理端打包（加 --full 启用，需要 PySide6/PyInstaller）"
 fi
 
 # ---------------------------------------------------------------- 5. Release 说明
 
 head_ "5. Release 说明只包含当前版本"
 if [ -f "$ROOT/VERSION" ] && [ -f "$ROOT/docs/release-notes.md" ]; then
-  BODY="$(PYTHONIOENCODING=utf-8 python "$ROOT/scripts/release_body.py" 2>/dev/null || true)"
+  BODY="$(PYTHONIOENCODING=utf-8 $PYTHON_EXE "$ROOT/scripts/release_body.py" 2>/dev/null || true)"
   VER="$(tr -d '[:space:]' < "$ROOT/VERSION")"
   if [ -z "$BODY" ]; then
     bad "无法提取当前版本 Release 说明"
@@ -237,7 +271,7 @@ head_ "7. 版本标记一致（bump_version --check）"
 # 审阅轮次标题）。这里机械检查所有**标记位**是否都等于 VERSION，漏改一处就红。
 mkdir -p "$ROOT/target"
 VMARK_LOG="$ROOT/target/version-markers.log"
-if PYTHONIOENCODING=utf-8 python "$ROOT/scripts/bump_version.py" --check >"$VMARK_LOG" 2>&1; then
+if PYTHONIOENCODING=utf-8 $PYTHON_EXE "$ROOT/scripts/bump_version.py" --check >"$VMARK_LOG" 2>&1; then
   ok "版本标记一致（历史叙述未被误改）"
 else
   bad "版本标记不一致：$(tail -3 "$VMARK_LOG" | tr '\n' ' ')"
@@ -283,7 +317,7 @@ if command -v uv >/dev/null 2>&1 && [ -d "$ROOT/admin" ]; then
 else
   # 缺 uv 时 pytest 根本没跑。旧版只 echo「跳过」就继续以「预检通过」收尾，
   # 本地用户会误以为测试也过了；现在计入跳过项，汇总行显式列出。
-  skip_ "管理端测试（本机缺少 uv 或 admin/）"
+  skip_env "管理端测试（本机缺少 uv 或 admin/）"
 fi
 
 # ---------------------------------------------------------------- 10. 外部证书自检冒烟
@@ -364,24 +398,39 @@ rm -f "$HYGIENE_LOG"
 
 echo
 if [ "$FAIL" -eq 0 ]; then
-  # 预期项数 = 通过项 + 跳过项。数量对不上说明某个检查被静默跳过了：
+  # 预期项数 = 通过项 + 按设计跳过 + 环境跳过。数量对不上说明某个检查被静默跳过了：
   # 旧版有「缺 uv 只 echo 跳过、脚本仍报通过」的假绿，这一行是兜底。
   # 非 --full：28 项通过 + 1 项按设计跳过（管理端打包）= 29 项检查；
   # --full：33 项通过、0 跳过。
   if [ "$FULL" -eq 1 ]; then EXPECTED=33; else EXPECTED=29; fi
-  ACTUAL=$((PASS + SKIP))
+  ACTUAL=$((PASS + DESIGN_SKIP + ENV_SKIP))
   if [ "$ACTUAL" -ne "$EXPECTED" ]; then
     echo "✗ 检查项数不匹配：预期 $EXPECTED 项，实际执行 $ACTUAL 项（有检查被静默跳过）"
     exit 1
   fi
-  if [ "$SKIP" -gt 0 ]; then
-    echo "✓ 发布预检通过（$PASS 项通过，$SKIP 项跳过；跳过项见上方 ↷ 行）"
-    echo "  注意：发布门禁（CI release-preflight / release-gate）要求 0 跳过。"
+  # 真实口径（不要再写「发布门禁要求 0 跳过」这种两义表述）：
+  #   - 非 --full 固定 1 项按设计跳过（管理端打包），这是开关的语义，不是漏洞；
+  #   - 「0 跳过」的真实承诺只针对**环境不足跳过**：CI 的 release-preflight 已装齐
+  #     uv/PySide6/Qt 与 node，此时任何环境跳过都说明依赖没装上、有检查没跑；
+  #     所以 CI 设 EES_PREFLIGHT_NO_ENV_SKIP=1，出现环境跳过直接失败。
+  if [ "$ENV_SKIP" -gt 0 ] && [ "${EES_PREFLIGHT_NO_ENV_SKIP:-0}" = "1" ]; then
+    echo "✗ 出现 $ENV_SKIP 项环境不足跳过（EES_PREFLIGHT_NO_ENV_SKIP=1 时不允许）：见上方 ↷ 行"
+    exit 1
+  fi
+  if [ "$DESIGN_SKIP" -gt 0 ] || [ "$ENV_SKIP" -gt 0 ]; then
+    echo "✓ 发布预检通过（$PASS 项通过；按设计跳过 $DESIGN_SKIP 项，环境跳过 $ENV_SKIP 项）"
+    if [ "$DESIGN_SKIP" -gt 0 ]; then
+      echo "  · 按设计跳过 = 非 --full 不含管理端打包（加 --full 可覆盖，--full 应为 0 跳过）。"
+    fi
+    if [ "$ENV_SKIP" -gt 0 ]; then
+      echo "  · 环境跳过不计入「全过」承诺：CI 的 release-preflight 设了 EES_PREFLIGHT_NO_ENV_SKIP=1，"
+      echo "    依赖装齐时应为 0；本地请装 uv/node 后重跑。"
+    fi
   else
     echo "✓ 发布预检通过（$PASS 项，0 跳过）"
   fi
   exit 0
 else
-  echo "✗ 发布预检失败：$FAIL 项不通过（$PASS 项通过，$SKIP 项跳过）"
+  echo "✗ 发布预检失败：$FAIL 项不通过（$PASS 项通过，按设计跳过 $DESIGN_SKIP 项，环境跳过 $ENV_SKIP 项）"
   exit 1
 fi

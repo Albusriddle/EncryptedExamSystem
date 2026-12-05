@@ -10,22 +10,16 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
+source "$ROOT/scripts/lib.sh"
 
-BIN="$ROOT/target/release"
-# 可执行文件后缀：Windows 是 .exe，Linux/macOS 为空。
-# 早期版本硬编码 .exe，在 GitHub Actions（ubuntu）上直接找不到二进制。
-if [ -f "$BIN/exam-builder.exe" ]; then EXE=".exe"; else EXE=""; fi
-
-BUILDER="$BIN/exam-builder$EXE"
-CLIENT="$BIN/exam-client$EXE"
-[ -x "$BUILDER" ] || { echo "  ✗ 找不到 $BUILDER，请先 cargo build --release"; exit 1; }
 # 注意：不要用 /tmp —— 本项目的 Windows 环境下 /tmp 写入会失败。
 TMP="$ROOT/.verify-tmp"
 rm -rf "$TMP"; mkdir -p "$TMP"
 trap 'rm -rf "$TMP"' EXIT
 
+PASS=0
 fail() { echo "  ✗ $1"; exit 1; }
-ok()   { echo "  ✓ $1"; }
+ok()   { echo "  ✓ $1"; PASS=$((PASS + 1)); }
 
 echo "== 构建 =="
 # 构建输出先落文件再判断：原来写成 `cargo build … | grep … || true`，`|| true` 把
@@ -43,8 +37,30 @@ cargo build --release -p client -p builder > "$TMP/build-main.log" 2>&1 || {
   tail -80 "$TMP/build-main.log" >&2
   fail "cargo build 失败（target/ 不可写，日志只保留在上面这些输出里）"
 }
+
+# 产物定位必须放在构建**之后**（2026-12 审阅 P2）：旧版在构建前就断言
+# `target/release/exam-client` 存在，如果调用方用 `cargo build --target <triple>`
+# 构建（release.yml / CI 的 release-preflight 就是），构建前两种布局都可能没有，
+# 脚本会先报「请先 cargo build」——而它自己马上就会构建。
+# 现在统一用 scripts/lib.sh 的 find_release_bin 认两种布局；若环境设置了
+# CARGO_BUILD_TARGET，cargo 会把产物写进 target/<triple>/release，同样能找到。
+# 可执行文件后缀按实际产物判断（早期版本硬编码 .exe，ubuntu 上直接找不到）。
+EXE=""
+if find_release_bin "exam-builder.exe" >/dev/null; then EXE=".exe"; fi
+BUILDER="$(find_release_bin "exam-builder$EXE" || true)"
+CLIENT="$(find_release_bin "exam-client$EXE" || true)"
+[ -n "$BUILDER" ] || {
+  echo "  ✗ 构建成功但找不到 exam-builder$EXE（target/release 与 target/<triple>/release 都没有）"
+  exit 1
+}
+[ -n "$CLIENT" ] || {
+  echo "  ✗ 构建成功但找不到 exam-client$EXE（target/release 与 target/<triple>/release 都没有）"
+  exit 1
+}
 grep -E "warning: client@|Finished" "$TMP/build-main.log" || true
-# 不再额外 ok 一行：文档把本脚本记为「17 项」，多打一个 ✓ 会让那个数字对不上。
+# 不再额外 ok 一行：本脚本末尾会打印实际通过的 ok 项数（`✓ …（N 项）`），
+# 文档里的「verify-embed N 项」以脚本末行为准——不要在这里写死数字
+# （AGENTS §7：注释里不要写会过期的数字）。
 
 echo
 echo "== 负向用例：EXAM_KEYFILE 内容非法时必须构建失败 =="
@@ -184,18 +200,37 @@ if grep -aq "2021001" "$TMP/student.exe"; then fail "exe 中出现学号明文";
 ok "搜不到学号明文"
 
 echo
-echo "== 一致性校验 =="
-# 嵌入版 + 显式 master（不一致时应报错，一致时应通过）
+echo "== 一致性校验（包内密钥优先，环境变量残留只警告）=="
+# 语义（2026-12 审阅 P2 修正）：包内已内嵌 K_manifest 时，学生根本不需要 master。
+#   - EXAM_MASTER 是**环境变量**，机房镜像/上一位考生可能残留另一把 key：为此硬失败
+#     等于「考场里双击打不开卷」，所以只警告并忽略，本次解锁用包内密钥；
+#   - 显式 --master-file 是教师的明确意图：不一致必须硬失败（不能静默忽略）。
+# 两条都必须钉住，否则「残留环境变量」与「教师传错 key」两类事故都会被放过去。
 EXAM_MASTER="$MASTER" "$TMP/student.exe" --student 2021001 --package "$TMP/student.exe" \
   | grep -c "解锁成功" >/dev/null || fail "嵌入版传入一致的 master 时应当通过"
 ok "显式 master 与嵌入值一致时通过"
 
 WRONG="$(printf 'ab%.0s' $(seq 1 32))"
-if EXAM_MASTER="$WRONG" "$TMP/student.exe" --student 2021001 --package "$TMP/student.exe" \
-     >/dev/null 2>&1; then
-  fail "不一致的 master 未被拒绝"
+WRONG_OUT="$TMP/wrong-master-out.log"
+set +e
+EXAM_MASTER="$WRONG" "$TMP/student.exe" --student 2021001 --package "$TMP/student.exe" \
+  > "$WRONG_OUT" 2>&1
+wrong_env_rc=$?
+set -e
+if [ "$wrong_env_rc" -ne 0 ]; then
+  tail -10 "$WRONG_OUT" >&2
+  fail "残留的不一致 EXAM_MASTER 不应导致启动失败（应警告并忽略；exit=$wrong_env_rc）"
 fi
-ok "不一致的 master 被拒绝"
+grep -q "解锁成功" "$WRONG_OUT" \
+  || fail "残留的不一致 EXAM_MASTER 不应阻止解锁（包内密钥应优先）"
+grep -q "EXAM_MASTER" "$WRONG_OUT" \
+  || fail "忽略不一致的 EXAM_MASTER 时必须警告（否则教师无从解释为什么行为变了）"
+printf '%s' "$WRONG" > "$TMP/wrong-master.txt"
+if "$TMP/student.exe" --student 2021001 --package "$TMP/student.exe" \
+     --master-file "$TMP/wrong-master.txt" >/dev/null 2>&1; then
+  fail "显式 --master-file 与包内密钥不一致时必须失败（明确意图必须暴露）"
+fi
+ok "不一致的 EXAM_MASTER 只警告并忽略；显式 --master-file 不一致时被拒绝"
 
 # 还原未嵌入状态，避免污染后续构建
 cargo build --release -p client >/dev/null 2>&1
@@ -241,4 +276,4 @@ fi
 ok "标记互斥"
 
 echo
-echo "✓ 密钥嵌入验收全部通过"
+echo "✓ 密钥嵌入验收全部通过（$PASS 项）"

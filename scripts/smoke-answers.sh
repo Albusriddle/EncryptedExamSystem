@@ -22,26 +22,21 @@ elif [ "$#" -ne 0 ]; then
   echo "Usage: bash scripts/smoke-answers.sh [--client path/to/debug-client-or-AppImage]" >&2
   exit 2
 fi
-BUILDER="$ROOT/target/release/exam-builder$EXE"
+BUILDER="$(find_release_bin "exam-builder$EXE" || true)"
+[ -n "$BUILDER" ] || {
+  echo "✗ 缺少 release builder（target/release 与 target/<triple>/release 都没有），先 cargo build --release -p builder" >&2
+  exit 1
+}
 WORK="$ROOT/target/smoke-answers"
 PACKAGE="$WORK/pkg$EXE"
 if [[ "$CLIENT" == *.AppImage ]]; then
   PACKAGE="$WORK/pkg.AppImage"
 fi
 
-# 挑一个**真的能跑**的解释器（Windows 上 python3 可能指向应用商店占位程序，
-# 一执行就退出 49）；时间窗也用它生成，避免依赖 GNU `date -d`（BSD/macOS 没有）。
-pick_python() {
-  local cand
-  for cand in python3 python; do
-    if command -v "$cand" >/dev/null 2>&1 \
-      && "$cand" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)' >/dev/null 2>&1; then
-      echo "$cand"
-      return 0
-    fi
-  done
-  return 1
-}
+# 挑一个**真的能跑**的解释器（统一实现见 scripts/lib.sh：Windows 上 python3
+# 可能指向应用商店占位程序，一执行就退出 49）；时间窗也用它生成，
+# 避免依赖 GNU `date -d`（BSD/macOS 没有）。
+source "$ROOT/scripts/lib.sh"
 PY="$(pick_python)" || { echo "缺少可用的 Python 3.11+（脚本用了 datetime.UTC）"; exit 2; }
 
 [ -x "$CLIENT" ] || { echo "✗ 缺少 debug 客户端：$CLIENT（先 cargo build -p client）"; exit 1; }

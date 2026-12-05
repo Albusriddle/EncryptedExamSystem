@@ -38,6 +38,19 @@ python scripts/bump_version.py --check           # 只检查标记是否一致
 ## 明确不动
 
 `## 更新摘要（vX.Y.Z）` 各节、`vX.Y.Z 起` / `vX.Y.Z 之前`、审阅报告的轮次标题。
+
+## 附加检查：「当前版本」散文里的版本号
+
+有一类写法**语义上是当前版本、形式上不是标记位**，例如
+「v1.13.6 基线：Windows 659 passed」。它们不会被上面的标记位规则更新，下次
+`bump-version` 后就会与新的「基线小节标题」自相矛盾，而 `--check` 永远绿
+（2026-12 审阅 P3）。本脚本在 `plan()` 里额外扫描 README / 代码审阅报告 /
+架构文档：
+
+- 命中 `v<版本> 基线` 且版本 **不等于**目标版本 → 报错并拒绝写盘；
+  修法是把散文改成不含版本号的写法（如「本版基线：」），或从所在小节的
+  标题读取版本；**不要**把它们加成新的标记位（历史叙述会被误改）。
+- 版本等于目标版本时不报错（当前文档口径是自洽的），但下次发版会强制处理。
 """
 
 from __future__ import annotations
@@ -69,6 +82,20 @@ ARCH_TEST_LINE = re.compile(r"(# v)(\d+\.\d+\.\d+)(：\d+ 个 #\[test\])")
 ARCH_CASES_LINE = re.compile(r"(# v)(\d+\.\d+\.\d+)(：\d+ 用例)")
 
 VERSION_RE = r"\d+\.\d+\.\d+"
+
+#: 「当前版本」散文里的版本号：`vX.Y.Z 基线：/；/为/见`。
+#: 这类写法语义上是「本版基线」，形式上却不是标记位（历史叙述如
+#: `v1.13.4 基线 **18 项**` 说的是能力引入版本，不算），所以只匹配后接
+#: 冒号/分号/「为」/「见」的形态。脚本不改它们，只负责在它们与目标版本
+#: 不一致时报错，防止下次发版后文档自相矛盾。
+PROSE_BASELINE_RE = re.compile(r"v(" + VERSION_RE + r") 基线(?=[：；为见])")
+
+#: 需要做「当前版本散文」检查的文档（历史叙述多、易被人工改错的地方）。
+PROSE_BASELINE_FILES = (
+    "README.md",
+    "docs/代码审阅报告.md",
+    "docs/保密考试系统_架构与实施方案.md",
+)
 
 #: 必须带「适用版本」标记的文档（各自恰好一处）。新增带标记的文档时加进这里，
 #: 这样「标记被删掉」也会被发现，而不是静默跳过。
@@ -224,6 +251,23 @@ def plan(root: Path, version: str) -> tuple[list[MarkerDoc], list[str]]:
             problems.append(f"{rel}：「适用版本」标记期望 1 处，实际 {matches} 处")
         else:
             d.markers += matches
+
+    # 8) 「当前版本」散文检查：`vX.Y.Z 基线：/为/见` 不会被标记位规则更新，下一版会漂。
+    for rel in PROSE_BASELINE_FILES:
+        path = root / rel
+        if not path.is_file():
+            continue
+        text = path.read_text(encoding="utf-8")
+        for match in PROSE_BASELINE_RE.finditer(text):
+            stale = match.group(1)
+            if stale == version:
+                continue
+            line = text[: match.start()].count("\n") + 1
+            problems.append(
+                f"{rel}:{line}：散文里写着「v{stale} 基线」，而目标是 {version}。"
+                "这不是版本标记位，脚本不会替你改；请改成不含版本号的写法"
+                "（如「本版基线：」）或从所在小节标题读取版本，避免下次发版后自相矛盾。"
+            )
 
     return list(docs.values()), problems
 
