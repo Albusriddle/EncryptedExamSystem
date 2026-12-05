@@ -659,18 +659,49 @@ def test_verify_file_still_detects_tamper(tmp_path: Path) -> None:
 # ---------------------------------------------------------------- 跨语言一致性（真 builder）
 
 
+def _release_bin(stem: str, *, root: Path | None = None) -> Path:
+    """在 target/release 与 target/<triple>/release 里找发布二进制。
+
+    release 工作流用 `cargo build --release --target x86_64-pc-windows-msvc` 构建，
+    产物在 `target/<triple>/release/`；只认 `target/release/` 会让这两条跨语言用例在
+    **发布链**上静默 skip（v1.13.5 的 tag 工作流因此把 skipped=9 抬到 11 而失败），
+    等于"发布前最后一道检查"反而没跑。
+    """
+    base = root or ROOT
+    exe = stem + (".exe" if os.name == "nt" else "")
+    candidates = [base / "target" / "release" / exe]
+    candidates += sorted((base / "target").glob(f"*/release/{exe}"))
+    for cand in candidates:
+        if cand.is_file():
+            return cand
+    pytest.skip(f"本机没有 {stem} 产物（CI 的 python job 不编译 Rust）")
+
+
 def _builder() -> Path:
-    exe = ROOT / "target" / "release" / f"exam-builder{'.exe' if os.name == 'nt' else ''}"
-    if not exe.is_file():
-        pytest.skip("本机没有 exam-builder 产物（CI 的 python job 不编译 Rust）")
-    return exe
+    return _release_bin("exam-builder")
 
 
 def _stub() -> Path:
-    exe = ROOT / "target" / "release" / f"exam-client{'.exe' if os.name == 'nt' else ''}"
-    if not exe.is_file():
-        pytest.skip("本机没有 exam-client 产物")
-    return exe
+    return _release_bin("exam-client")
+
+
+def test_release_bin_finds_triple_target_layout(tmp_path: Path) -> None:
+    """发布链用 `--target <triple>` 构建，产物在 target/<triple>/release/。
+
+    v1.13.5 的 tag 工作流在这里把 skipped 从 9 抬到 11 而失败——两条跨语言用例被
+    误判成"本机没有产物"。这个用例钉住两种布局都能找到。
+    """
+    exe_name = "exam-builder" + (".exe" if os.name == "nt" else "")
+    triple = tmp_path / "target" / "x86_64-pc-windows-msvc" / "release"
+    triple.mkdir(parents=True)
+    (triple / exe_name).write_bytes(b"")
+    assert _release_bin("exam-builder", root=tmp_path) == triple / exe_name
+
+    plain = tmp_path / "target" / "release"
+    plain.mkdir(parents=True)
+    (plain / exe_name).write_bytes(b"")
+    # 两种布局并存时优先 target/release（与各脚本一致）。
+    assert _release_bin("exam-builder", root=tmp_path) == plain / exe_name
 
 
 def _build_with_manifest(
