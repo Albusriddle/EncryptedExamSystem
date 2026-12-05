@@ -47,7 +47,14 @@ pub const MAX_TOTAL_ANSWER_BYTES: usize = 16 * 1024 * 1024;
 ///
 /// 与 [`MAX_TOTAL_ANSWER_BYTES`] 是两个层次：这里是文件层 DoS 上限
 /// （教师机读卡前先判长度），16 MiB 是格式层答案内容上限。
-pub const MAX_ANSWER_SHEET_FILE_BYTES: usize = 64 * 1024 * 1024;
+///
+/// **口径必须自洽（P3）**：答案串写进 JSON 时，控制字符最坏按 `\u00XX` 转义
+/// 膨胀 **6 倍**。旧上限 64 MiB 与「内容 16 MiB」不是超集关系——一张按内容上限
+/// 合法的卡（16 MiB 控制字符 → 约 96 MiB JSON）会被当成「异常大/疑似伪造」拒绝。
+/// 现在取 16 MiB × 6 + 头部与结构开销 = 128 MiB，保证内容合法的卡一定能被读入。
+/// 唯一来源是本常量；读取层（`container::MAX_ANSWER_SHEET_FILE_BYTES`）引用它，
+/// 不再各写一份常量。
+pub const MAX_ANSWER_SHEET_FILE_BYTES: usize = 128 * 1024 * 1024;
 
 /// 答题卡错误。
 #[derive(Debug, thiserror::Error)]
@@ -454,35 +461,91 @@ pub fn open(k_manifest: &[u8; 32], bytes: &[u8]) -> Result<AnswerSheet, AnswerSh
     Ok(sheet)
 }
 
-/// 原子写：先写 `.tmp` 再 rename，断电不会留下半个文件。
+/// 原子写的唯一临时文件名。
+///
+/// P1：旧实现用固定 `path.with_extension("tmp")`——同名答题卡（同一学生同一场次）
+/// 被两个进程同时自动保存时，两个写者共用同一个 `.tmp`，交错写入会落盘成
+/// 「前半段是一个进程、后半段是另一个进程」的混合文件。双击两次图标就会触发。
+/// 进程内两个线程同时写（例如收卷与自动保存）同理。
+///
+/// 组成：目标文件名 + pid + 进程内原子序号 + 时间纳秒 + 随机数。
+/// 进程间靠 pid/随机数，进程内靠原子序号，时间只作额外扰动。
+fn unique_temp_path(path: &Path) -> std::path::PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let random: u64 = rand::random();
+    let base = path
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "sheet.eea".into());
+    path.with_file_name(format!(".{base}.{pid}.{seq}.{nanos:x}.{random:016x}.tmp"))
+}
+
+/// 把临时文件替换成目标；Windows 上并发替换同一目标会短暂报 `PermissionDenied`
+/// （ERROR_ACCESS_DENIED / ERROR_SHARING_VIOLATION），短重试即可。
+///
+/// 这不是「忽略错误」：其它错误立即返回，重试也只针对这个明确的竞态错误。
+fn replace_file(tmp: &Path, path: &Path) -> std::io::Result<()> {
+    const MAX_ATTEMPTS: u32 = 20;
+    for attempt in 0..MAX_ATTEMPTS {
+        match std::fs::rename(tmp, path) {
+            Ok(()) => return Ok(()),
+            Err(e)
+                if e.kind() == std::io::ErrorKind::PermissionDenied
+                    && attempt + 1 < MAX_ATTEMPTS =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(2 * u64::from(attempt + 1)));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    unreachable!("循环内要么成功、要么返回错误")
+}
+
+/// 原子写：先写唯一命名的 `.tmp` 再 rename，断电不会留下半个文件。
 ///
 /// `durable = true` 时在 rename **之前**对临时文件 `sync_all()`：交卷那一份写不下去
 /// 就等于学生丢卡（而且服务端会按「文件存在」判定已交卷），必须真正落盘。
 /// 自动保存（每 400 ms 一次）用 `false`：每次都 fsync 会把学生机磁盘打满，
 /// 进程崩溃不丢（页缓存还在），只有断电可能丢最近几秒。
+///
+/// 失败路径（写盘失败 / rename 失败）必须删掉自己的临时文件——答题卡目录里留下
+/// 半成品既占空间又会被误认为可恢复数据。
 pub fn write_atomic(path: &Path, bytes: &[u8], durable: bool) -> std::io::Result<()> {
-    let tmp = path.with_extension("tmp");
-    if durable {
+    let tmp = unique_temp_path(path);
+    let result = (|| -> std::io::Result<()> {
         use std::io::Write as _;
-        // 用**写**句柄 fsync：Windows 上 `File::open` 得到的只读句柄调用
-        // `FlushFileBuffers` 会返回 ERROR_ACCESS_DENIED，fsync 等于没做。
-        let mut file = std::fs::File::create(&tmp)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        drop(file);
-    } else {
-        std::fs::write(&tmp, bytes)?;
-    }
-    std::fs::rename(&tmp, path)?;
-    if durable {
-        // rename 本身也要落盘：只 fsync 文件、不 fsync 目录时，断电后目录项可能回退到
-        // 旧名字（旧卡是完整的，但「刚交的卡」会看不见）。Windows 没有对应语义，忽略错误。
-        #[cfg(unix)]
-        if let Some(dir) = path.parent() {
-            let _ = std::fs::File::open(dir).and_then(|d| d.sync_all());
+        if durable {
+            // 用**写**句柄 fsync：Windows 上 `File::open` 得到的只读句柄调用
+            // `FlushFileBuffers` 会返回 ERROR_ACCESS_DENIED，fsync 等于没做。
+            let mut file = std::fs::File::create(&tmp)?;
+            file.write_all(bytes)?;
+            file.sync_all()?;
+            drop(file);
+        } else {
+            std::fs::write(&tmp, bytes)?;
         }
+        replace_file(&tmp, path)?;
+        if durable {
+            // rename 本身也要落盘：只 fsync 文件、不 fsync 目录时，断电后目录项可能回退到
+            // 旧名字（旧卡是完整的，但「刚交的卡」会看不见）。Windows 没有对应语义，忽略错误。
+            #[cfg(unix)]
+            if let Some(dir) = path.parent() {
+                let _ = std::fs::File::open(dir).and_then(|d| d.sync_all());
+            }
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
     }
-    Ok(())
+    result
 }
 
 #[cfg(test)]
@@ -667,6 +730,19 @@ mod tests {
         );
     }
 
+    /// P3：文件上限必须覆盖「内容上限 × JSON 转义最坏 6 倍」，否则按内容上限
+    /// 合法的卡会被文件层当成「异常大」拒绝（两个上限不是超集关系）。
+    #[test]
+    fn file_cap_covers_json_escape_worst_case() {
+        // 用 let 承接常量，避免 clippy::assertions_on_constants 把口径断言当死断言。
+        let file_cap = MAX_ANSWER_SHEET_FILE_BYTES;
+        let content_cap = MAX_TOTAL_ANSWER_BYTES;
+        assert!(
+            file_cap >= content_cap * 6 + 1024 * 1024,
+            "文件上限 {file_cap} 未覆盖 16 MiB × 6 倍转义膨胀"
+        );
+    }
+
     #[test]
     fn wrong_key_fails() {
         let s = sheet();
@@ -741,16 +817,124 @@ mod tests {
         assert_eq!(decode_fixes(&encode_fixes(&fixes)), fixes);
     }
 
+    /// 目录里除指定文件名外不应有任何残留（失败/并发路径的临时文件清理断言）。
+    fn leftover_files(dir: &Path, keep: &[&str]) -> Vec<String> {
+        let mut out = Vec::new();
+        for entry in std::fs::read_dir(dir).expect("读测试目录") {
+            let name = entry
+                .expect("目录项")
+                .file_name()
+                .to_string_lossy()
+                .into_owned();
+            if !keep.contains(&name.as_str()) {
+                out.push(name);
+            }
+        }
+        out.sort();
+        out
+    }
+
     #[test]
     fn write_atomic_replaces_file() {
         let dir = std::path::Path::new("target").join("answers-test");
+        let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let p = dir.join("a.eea");
         write_atomic(&p, b"one", false).unwrap();
         // 交卷那次用 durable：这里顺便走一遍真 fsync 路径
         write_atomic(&p, b"two", true).unwrap();
         assert_eq!(std::fs::read(&p).unwrap(), b"two");
-        assert!(!p.with_extension("tmp").exists(), "不应残留 .tmp");
+        assert!(
+            leftover_files(&dir, &["a.eea"]).is_empty(),
+            "成功路径不能残留临时文件：{:?}",
+            leftover_files(&dir, &["a.eea"])
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// P1 回归：临时文件名必须每次调用都不同。
+    ///
+    /// 旧实现固定 `path.with_extension("tmp")`，两个进程写同一张卡时共用同一个
+    /// `.tmp`，落盘内容可能是两个写者交错的混合字节。
+    #[test]
+    fn unique_temp_paths_differ_per_call() {
+        let p = Path::new("target/answers-unique/answers-2021001-1-abcdef.eea");
+        let a = unique_temp_path(p);
+        let b = unique_temp_path(p);
+        assert_ne!(a, b, "临时文件名必须唯一");
+        for tmp in [&a, &b] {
+            assert_eq!(tmp.parent(), p.parent(), "临时文件必须与目标同目录");
+            let name = tmp.file_name().unwrap().to_string_lossy();
+            assert!(name.ends_with(".tmp"), "临时文件名应以 .tmp 结尾：{name}");
+            assert!(
+                name.contains(&std::process::id().to_string()),
+                "临时文件名应带 pid（跨进程唯一）：{name}"
+            );
+        }
+    }
+
+    /// P1 回归：两个写者并发写同一路径时：
+    /// 1. 不互相覆盖对方的临时文件（不会产生混合内容）；
+    /// 2. 最终落盘的是某一次写入的**完整字节**；
+    /// 3. 不残留任何临时文件。
+    ///
+    /// 用同一进程内多线程模拟「双击两次启动两个实例」的写盘竞态。
+    #[test]
+    fn concurrent_writers_do_not_mix_or_leak_temp_files() {
+        let dir = std::path::Path::new("target").join("answers-concurrent");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("answers-2021001-1-abcdef.eea");
+
+        let mut handles = Vec::new();
+        for writer in 0u8..8 {
+            let path = path.clone();
+            handles.push(std::thread::spawn(move || {
+                let payload = vec![writer; 4096];
+                for round in 0..20 {
+                    // 一半走 durable（真 fsync）路径，一半走普通路径。
+                    write_atomic(&path, &payload, (writer + round) % 2 == 0)
+                        .expect("并发写同一路径不应失败");
+                }
+            }));
+        }
+        for h in handles {
+            h.join().expect("写线程不能 panic");
+        }
+
+        let bytes = std::fs::read(&path).expect("最终文件必须存在");
+        assert_eq!(bytes.len(), 4096, "落盘内容必须是完整的一次写入");
+        let first = bytes[0];
+        assert!(
+            bytes.iter().all(|b| *b == first),
+            "落盘内容被两个写者混写了（同一文件里出现不同写入者的字节）"
+        );
+        let leftovers = leftover_files(&dir, &["answers-2021001-1-abcdef.eea"]);
+        assert!(
+            leftovers.is_empty(),
+            "并发路径不能残留临时文件：{leftovers:?}"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// 失败清理：rename 失败（目标是被占用的目录）后不能留下自己的 `.tmp`。
+    #[test]
+    fn failed_write_atomic_cleans_up_temp_file() {
+        let dir = std::path::Path::new("target").join("answers-fail");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // 目标路径是个目录：write 临时文件能成功，rename 到目录必然失败。
+        let blocked = dir.join("blocked.eea");
+        std::fs::create_dir_all(&blocked).unwrap();
+        assert!(
+            write_atomic(&blocked, b"payload", false).is_err(),
+            "目标为目录时应失败"
+        );
+        let leftovers = leftover_files(&dir, &["blocked.eea"]);
+        assert!(
+            leftovers.is_empty(),
+            "失败路径必须删除临时文件：{leftovers:?}"
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 

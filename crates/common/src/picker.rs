@@ -535,10 +535,19 @@ fn window_fallback(
 
     // 贪心修补：从最接近的连续窗口出发，逐步换入更大/更小的题，
     // 每次只移动一格，尽量走到区间内（比直接报"不可行"更稳）。
+    //
+    // 下标空间：`chosen` 里存的是**池内位置**（`diffs[位置]` 才是难度）；
+    // `outside` 迭代出的是 `sorted` 的下标，必须先 `sorted[k]` 换成池内位置再
+    // 参与计算/写回。旧实现直接用 `outside` 的值当池内位置（`diffs[big]`、
+    // `chosen[pos] = big`）——两个下标空间混用，会把已经选中的题再塞一次，
+    // 同一道题在卷面上出现两次（P1-6）。
     if total < lo_sum {
         let mut outside = start + n..sorted.len();
         while total < lo_sum {
-            let Some(big) = outside.next() else { break };
+            let Some(big_slot) = outside.next() else {
+                break;
+            };
+            let big = sorted[big_slot];
             let mut pos = 0usize;
             for (idx, &i) in chosen.iter().enumerate() {
                 if diffs[i] < diffs[chosen[pos]] {
@@ -552,7 +561,10 @@ fn window_fallback(
     } else if total > hi_sum {
         let mut outside = (0..start).rev();
         while total > hi_sum {
-            let Some(small) = outside.next() else { break };
+            let Some(small_slot) = outside.next() else {
+                break;
+            };
+            let small = sorted[small_slot];
             let mut pos = 0usize;
             for (idx, &i) in chosen.iter().enumerate() {
                 if diffs[i] > diffs[chosen[pos]] {
@@ -1291,5 +1303,153 @@ mod tests {
         assert!(!feasible_average(&[1, 3], 1, 2, 2));
         assert!(feasible_average(&[1, 3], 1, 1, 1));
         assert!(feasible_average(&[1, 3], 2, 2, 2));
+    }
+
+    /// **P1-6 回归**：滑窗退化（`window_fallback`）的贪心修补曾把「`sorted` 的下标」
+    /// 当成「`diffs` 的下标」用（`diffs[big]` / `chosen[pos] = big`），两个下标空间
+    /// 混用后 `chosen` 里可能出现重复位置 → 同一道题在卷面上出现两次。
+    ///
+    /// 这里直接压 `window_fallback`（绕过 DP 守卫），覆盖多种难度分布/抽题数/区间/
+    /// 洗牌种子，断言两条不变量：
+    /// 1. 只要返回 `Ok`，必须**抽满 n 题**（贪心只替换、不丢弃）；
+    /// 2. `chosen` 里的池内位置互不重复，且难度和真的落在区间内。
+    #[test]
+    fn window_fallback_returns_full_unique_selection() {
+        let patterns: &[&[u8]] = &[
+            &[1, 1, 1, 2, 2, 2, 3, 3, 3, 4, 4, 4],
+            &[1, 1, 1, 1, 1, 1, 5, 5, 5, 5, 5, 5],
+            &[2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4],
+            &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 10, 10],
+            &[1, 1, 1, 1, 1, 1, 1, 1, 9, 9, 9, 9],
+        ];
+        let ranges: &[(u8, u8)] = &[(1, 2), (3, 5), (5, 5), (8, 9), (2, 8)];
+        for diffs_pattern in patterns {
+            let len = diffs_pattern.len();
+            let mut bank = demo_bank("fb", len, len as u32);
+            for (q, d) in bank.questions.iter_mut().zip(diffs_pattern.iter()) {
+                q.difficulty = Some(*d);
+            }
+            for n in [1usize, 2, 3, 5] {
+                if n >= len {
+                    continue;
+                }
+                for &(lo, hi) in ranges {
+                    let lo_sum = (n as f32 * lo as f32).ceil() as usize;
+                    let hi_sum = ((n as f32 * hi as f32).floor() as usize).min(n * 255);
+                    if lo_sum > hi_sum {
+                        continue;
+                    }
+                    for salt in [b"a".as_slice(), b"b", b"c"] {
+                        let mut rng = make_rng(1, 1, salt);
+                        let mut order: Vec<usize> = (0..len).collect();
+                        fisher_yates_shuffle(&mut order, &mut rng);
+                        let diffs: Vec<u8> = order
+                            .iter()
+                            .map(|&i| bank.questions[i].difficulty.expect("测试题库都带难度"))
+                            .collect();
+                        match window_fallback(&bank, n, &order, &diffs, (lo, hi), (lo_sum, hi_sum))
+                        {
+                            Ok(chosen) => {
+                                // 返回的是**题库内原始下标**（`order[池内位置]`）。
+                                assert_eq!(chosen.len(), n, "必须抽满 {n} 题");
+                                let mut uniq = chosen.clone();
+                                uniq.sort_unstable();
+                                uniq.dedup();
+                                assert_eq!(
+                                    uniq.len(),
+                                    n,
+                                    "同一道题不能在一个大题里出现两次（P1-6 下标错位）：{chosen:?}"
+                                );
+                                assert!(
+                                    chosen.iter().all(|&i| i < len),
+                                    "抽题结果越界：{chosen:?}"
+                                );
+                                let sum: usize = chosen
+                                    .iter()
+                                    .map(|&i| {
+                                        bank.questions[i].difficulty.expect("带难度") as usize
+                                    })
+                                    .sum();
+                                assert!(
+                                    (lo_sum..=hi_sum).contains(&sum),
+                                    "难度和 {sum} 不在 [{lo_sum}, {hi_sum}]"
+                                );
+                            }
+                            Err(PickError::NoFeasibleDifficulty { .. }) => {}
+                            Err(other) => panic!("滑窗不该返回这种错误：{other:?}"),
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// **P1-6 回归（真实路径）**：审阅实测配置——1200 题（难度 1/10/20 各 400）、
+    /// 抽 800、平均难度锁死 10–10 时，`choose_with_range` 的 ops 守卫会把抽取
+    /// 交给 `window_fallback`；旧实现在这里会因下标错位抽出重复题。
+    ///
+    /// 断言：无论晴雨都不得出现「重复题」或「抽不满」；成功时必须 800 道唯一题
+    /// 且平均难度正好 10（`(10,10)` 区间内唯一可能值）。
+    #[test]
+    fn extreme_range_pick_of_800_never_duplicates() {
+        let mut bank = demo_bank("big", 1200, 800);
+        for (i, q) in bank.questions.iter_mut().enumerate() {
+            q.difficulty = Some(match i {
+                0..400 => 1,
+                400..800 => 10,
+                _ => 20,
+            });
+        }
+        for (idx, salt) in [b"a".as_slice(), b"b", b"c", b"d", b"e", b"f", b"g", b"h"]
+            .into_iter()
+            .enumerate()
+        {
+            for student in [2021001u64, 2021002] {
+                let result =
+                    generate_paper_ranged(student, 1, salt, std::slice::from_ref(&bank), |_, _| {
+                        (800, Some((10, 10)))
+                    });
+                match result {
+                    Ok(paper) => {
+                        let ids: Vec<&str> = paper.sections[0]
+                            .items
+                            .iter()
+                            .map(|i| i.id.as_str())
+                            .collect();
+                        assert_eq!(ids.len(), 800, "必须抽满 800 题");
+                        let mut uniq = ids.clone();
+                        uniq.sort_unstable();
+                        uniq.dedup();
+                        assert_eq!(
+                            uniq.len(),
+                            800,
+                            "同一份试卷出现重复题目（P1-6）：salt 索引 {idx}, 学号 {student}"
+                        );
+                        let sum: f32 = paper.sections[0]
+                            .items
+                            .iter()
+                            .map(|it| {
+                                bank.questions
+                                    .iter()
+                                    .find(|q| q.id == it.id)
+                                    .expect("题目必须来自题库")
+                                    .difficulty
+                                    .expect("测试题库都带难度")
+                                    as f32
+                            })
+                            .sum();
+                        assert!(
+                            (sum / 800.0 - 10.0).abs() < 1e-6,
+                            "平均难度必须正好 10，实际 {}",
+                            sum / 800.0
+                        );
+                    }
+                    // 滑窗启发式可能对极端区间给出「不可行」——fail-closed 可接受；
+                    // 但不能是内部矛盾（重复题目 / 抽不满）。
+                    Err(PickError::NoFeasibleDifficulty { .. }) => {}
+                    Err(other) => panic!("不允许的错误类型（P1-6）：{other:?}"),
+                }
+            }
+        }
     }
 }

@@ -159,38 +159,99 @@ impl KdfParams {
 /// （64 MiB × 全核）与正常调参，又能拦住明显会 OOM 的组合。
 pub const MAX_BUILD_KDF_PEAK_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 
+/// 每线程在 Argon2 工作内存之外的固定开销（字节）：栈 / 临时缓冲的保守估计。
+const KDF_PER_THREAD_OVERHEAD_BYTES: u64 = 1024 * 1024;
+
+/// 单个线程生成信封时的峰值内存（字节）。
+fn kdf_thread_peak_bytes(m_cost: u32) -> u64 {
+    (m_cost as u64)
+        .saturating_mul(1024)
+        .saturating_add(KDF_PER_THREAD_OVERHEAD_BYTES)
+}
+
 /// 估算并行生成信封时的峰值内存（字节）。
 ///
-/// `parallel_threads` 应取实际并行度（rayon 默认 = 可用核数）与信封数中的较小者。
+/// `parallel_threads` 应取**实际并行度**（rayon 的线程数，会被 `RAYON_NUM_THREADS`
+/// 覆盖，而不是 `available_parallelism()`）与信封数中的较小者。
 /// 每线程除 Argon2 工作内存外再加 1 MiB 保守结构开销（栈/临时缓冲）。
 pub fn estimate_kdf_peak_bytes(kdf: KdfParams, parallel_threads: usize) -> u64 {
     let threads = parallel_threads.max(1) as u64;
-    threads.saturating_mul((kdf.m_cost as u64) * 1024 + 1024 * 1024)
+    threads.saturating_mul(kdf_thread_peak_bytes(kdf.m_cost))
 }
 
-/// 构建前检查 KDF 内存预算：超出即拒绝，并给出可操作建议。
+/// 当前并行度下预算允许的最大 `m_cost`（KiB）；连法定下限都放不进预算时返回 `None`。
+///
+/// 报错建议必须用它算，不能写死常量：预算按线程数平分，线程越多允许的 m_cost 越小。
+/// 旧错误文案固定写「降到 262144 KiB（256 MiB）」，在 20 线程机器上照做仍被拒
+/// （20 × 256 MiB = 5 GiB > 4 GiB），把教师逼进死胡同。
+pub fn max_build_m_cost(parallel_threads: usize) -> Option<u32> {
+    let threads = parallel_threads.max(1) as u64;
+    let per_thread_budget = MAX_BUILD_KDF_PEAK_BYTES / threads;
+    let m_cost = per_thread_budget
+        .checked_sub(KDF_PER_THREAD_OVERHEAD_BYTES)?
+        .saturating_div(1024)
+        .min(KdfParams::MAX_M_COST as u64) as u32;
+    (m_cost >= KdfParams::MIN_M_COST).then_some(m_cost)
+}
+
+/// 在给定 `m_cost` 下，预算允许的最大并行线程数（至少 1）。
+///
+/// 用于给出「降低并行度」的可行动建议：`RAYON_NUM_THREADS` 必须真的被预算检查读取，
+/// 否则照做无效。
+pub fn max_build_parallelism(m_cost: u32) -> usize {
+    let per_thread = kdf_thread_peak_bytes(m_cost).max(1);
+    (MAX_BUILD_KDF_PEAK_BYTES / per_thread).max(1) as usize
+}
+
+/// 构建前检查 KDF 内存预算：超出即拒绝，并给出**算过的、照做一定通过**的建议。
 ///
 /// 只用于**构建期**（builder 打包）；读取包内 header 时仍用 [`KdfParams::validate`]
 /// 的范围校验——旧包参数是既成事实，不能因为构建机内存不同就拒绝解开旧包。
 pub fn check_build_kdf_budget(kdf: KdfParams, parallel_threads: usize) -> Result<(), CryptoError> {
     kdf.validate()?;
-    let peak = estimate_kdf_peak_bytes(kdf, parallel_threads);
+    let threads = parallel_threads.max(1);
+    let peak = estimate_kdf_peak_bytes(kdf, threads);
     if peak > MAX_BUILD_KDF_PEAK_BYTES {
+        let limit_gib = MAX_BUILD_KDF_PEAK_BYTES / (1024 * 1024 * 1024);
+        // 两条出路都按当前参数现算，不写死常量（写死的建议在多核机器上会失效）。
+        let m_hint = match max_build_m_cost(threads) {
+            Some(m) => format!(
+                "① 降低 m_cost：按当前 {threads} 个并行线程，预算内最多 {m} KiB（约 {} MiB），\
+                 把清单的 kdf.m_cost 降到不超过它即可。",
+                m / 1024
+            ),
+            None => format!("① 当前 {threads} 个并行线程下，连最小合法 m_cost 都放不进预算。"),
+        };
+        let weak_hint = if max_build_m_cost(threads).is_some_and(|m| m < KdfParams::PROD_MIN_M_COST)
+        {
+            format!(
+                "\n   （该值低于生产下限 {} KiB，若确实要用还须加 --allow-weak-kdf，仅限演示；\
+                 更推荐第②条。）",
+                KdfParams::PROD_MIN_M_COST
+            )
+        } else {
+            String::new()
+        };
+        let threads_hint = max_build_parallelism(kdf.m_cost);
         return Err(CryptoError::Kdf(format!(
-            "KDF 内存预算超限：Argon2id m_cost={} KiB × {parallel_threads} 个并行线程 ≈ {} GiB，\
-             超过构建安全上限 {} GiB。请把 m_cost 降到 262144 KiB（256 MiB）以内，\
-             或用环境变量 RAYON_NUM_THREADS 限制并行度后重试。",
+            "KDF 内存预算超限：Argon2id m_cost={} KiB × {threads} 个并行线程 ≈ {} GiB，\
+             超过构建安全上限 {limit_gib} GiB。\n\
+             {m_hint}{weak_hint}\n\
+             ② 降低并行度：设置环境变量 RAYON_NUM_THREADS={threads_hint} 后重试\
+             （该变量会被本检查读取），可保留当前 m_cost。",
             kdf.m_cost,
             peak / (1024 * 1024 * 1024),
-            MAX_BUILD_KDF_PEAK_BYTES / (1024 * 1024 * 1024)
         )));
     }
     Ok(())
 }
 
 /// 从 64 位十六进制字符串解析主密钥（32 字节）。
+///
+/// P3：`hex::decode` 的中间 `Vec<u8>` 也是 master 明文。包进 `Zeroizing`，
+/// drop 时清零，缩小崩溃转储/WER 全内存转储能命中的窗口。
 pub fn master_from_hex(s: &str) -> Result<Zeroizing<[u8; 32]>, CryptoError> {
-    let bytes = hex::decode(s.trim())?;
+    let bytes = Zeroizing::new(hex::decode(s.trim())?);
     if bytes.len() != 32 {
         return Err(CryptoError::BadKeyLen(bytes.len()));
     }
@@ -491,9 +552,10 @@ mod tests {
         };
         let err = check_build_kdf_budget(huge, 20).unwrap_err();
         let msg = err.to_string();
+        assert!(msg.contains("内存预算"), "预算错误必须说明原因: {msg}");
         assert!(
-            msg.contains("内存预算") && msg.contains("256 MiB"),
-            "预算错误必须说明原因与可操作建议: {msg}"
+            msg.contains("RAYON_NUM_THREADS"),
+            "必须给出「降低并行度」的可操作出路: {msg}"
         );
         // 1 GiB × 2 线程 ≈ 2 GiB：允许（历史上确有 1 GiB 参数的包）
         assert!(check_build_kdf_budget(huge, 2).is_ok());
@@ -509,5 +571,96 @@ mod tests {
             ..default
         };
         assert!(check_build_kdf_budget(bad, 1).is_err());
+    }
+
+    /// P2 回归：错误里的「降 m_cost」建议必须是**按当前并行度算出来的**，
+    /// 照做一定通过；不能写死常量（旧文案固定 256 MiB，20 线程时照做仍被拒）。
+    #[test]
+    fn kdf_budget_suggestion_is_computed_and_feasible() {
+        let default = KdfParams::default();
+        let huge = KdfParams {
+            m_cost: KdfParams::MAX_M_COST,
+            ..default
+        };
+        for threads in [4usize, 8, 20, 64, 128, 256] {
+            let err = check_build_kdf_budget(huge, threads).unwrap_err();
+            let msg = err.to_string();
+            let suggested = max_build_m_cost(threads)
+                .unwrap_or_else(|| panic!("{threads} 线程下应有可行 m_cost：{msg}"));
+            assert!(
+                msg.contains(&suggested.to_string()),
+                "错误文案必须带算出的建议值 {suggested}: {msg}"
+            );
+            // 照做必须真的通过（预算检查层面）。
+            let fixed = KdfParams {
+                m_cost: suggested,
+                ..huge
+            };
+            assert!(
+                check_build_kdf_budget(fixed, threads).is_ok(),
+                "{threads} 线程下建议 m_cost={suggested} 仍被拒——建议不可行"
+            );
+            // 建议值必须是上界：再多 1 KiB 就超预算（否则说明算松了）。
+            if suggested < KdfParams::MAX_M_COST {
+                let stricter = KdfParams {
+                    m_cost: suggested + 1,
+                    ..huge
+                };
+                assert!(
+                    check_build_kdf_budget(stricter, threads).is_err(),
+                    "{threads} 线程下建议值 {suggested} 不是最大可行值"
+                );
+            }
+        }
+        // 旧文案的固定建议「256 MiB × 20 线程」= 5 GiB，本机实测仍被拒：
+        // 新的建议值必须比它小，且文案里不再出现这个写死值。
+        let msg = check_build_kdf_budget(huge, 20).unwrap_err().to_string();
+        assert!(
+            !msg.contains("262144") && !msg.contains("256 MiB"),
+            "不应再出现写死的 256 MiB 建议: {msg}"
+        );
+        let suggested = max_build_m_cost(20).expect("20 线程有可行值");
+        assert!(
+            suggested < 262_144,
+            "20 线程的建议值必须小于旧文案的 262144 KiB，实际 {suggested}"
+        );
+    }
+
+    /// P2 回归：高核数构建机上生产默认参数会被拒，但建议的 m_cost / 线程数必须能走通。
+    ///
+    /// `4 GiB / (64 MiB + 1 MiB) = 64`：≥65 线程时默认参数即超预算。
+    #[test]
+    fn high_core_count_default_rejected_with_actionable_suggestion() {
+        let default = KdfParams::default();
+        // 63 线程：63 × 65 MiB ≈ 4.0 GiB 以内，仍可构建
+        assert!(
+            check_build_kdf_budget(default, 63).is_ok(),
+            "63 线程时生产默认参数应仍可构建"
+        );
+        // 64 线程：64 × 65 MiB = 4.06 GiB，超预算
+        let err = check_build_kdf_budget(default, 64).unwrap_err();
+        let msg = err.to_string();
+        let suggested = max_build_m_cost(64).expect("64 线程下仍有合法 m_cost");
+        assert!(
+            check_build_kdf_budget(
+                KdfParams {
+                    m_cost: suggested,
+                    ..default
+                },
+                64
+            )
+            .is_ok()
+        );
+        assert!(
+            msg.contains("RAYON_NUM_THREADS="),
+            "必须给出降低并行度的具体线程数: {msg}"
+        );
+        // 按建议把线程数降到 max_build_parallelism，原参数应可通过。
+        let threads = max_build_parallelism(default.m_cost);
+        assert!(threads < 64, "建议线程数必须低于当前并行度");
+        assert!(
+            check_build_kdf_budget(default, threads).is_ok(),
+            "按建议 RAYON_NUM_THREADS={threads} 应可通过预算检查"
+        );
     }
 }

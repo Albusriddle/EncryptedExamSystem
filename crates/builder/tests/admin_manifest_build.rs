@@ -509,3 +509,249 @@ fn check_stub_cli_exit_codes() {
         "末尾被截断 16 字节的旧包也必须被拒绝（P3-9）"
     );
 }
+
+/// P2：`check-stub --require-capture-guard` 的 CLI 契约（发布脚本按退出码判断）。
+///
+/// 默认行为必须保持兼容（旧 builder 的调用方不能红），加开关后缺能力标记一律 2。
+#[test]
+fn check_stub_require_capture_guard_cli() {
+    let dir = repo_root().join("target").join("s8-check-stub-guard");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("创建测试目录");
+    let current = dir.join("current.exe");
+    let old_plain = dir.join("old-plain.exe");
+    std::fs::write(&current, STUB_BYTES).expect("写当前 client 替身");
+    std::fs::write(&old_plain, b"MZ EXAMKEY:PLAIN dummy old client").expect("写旧 client 替身");
+
+    let run = |stub: &Path, require: bool, json: bool| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_exam-builder"));
+        cmd.args([
+            "check-stub",
+            "--stub",
+            stub.to_str().expect("路径应为 UTF-8"),
+        ]);
+        if require {
+            cmd.arg("--require-capture-guard");
+        }
+        if json {
+            cmd.arg("--json");
+        }
+        cmd.output().expect("应能启动 exam-builder")
+    };
+
+    // 默认：旧行为，PLAIN 即可（脚本升级前后都能用）。
+    assert_eq!(
+        run(&old_plain, false, false).status.code(),
+        Some(0),
+        "默认不能收紧，否则旧调用方全红"
+    );
+    // 加开关：缺能力标记 → 拒绝（2），文案必须点出能力标记名。
+    let out = run(&old_plain, true, false);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("EES-CAPABILITY:capture-guard-v1"),
+        "拒绝文案必须点出缺的标记: stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    // 带能力标记的当前 client：加开关仍通过。
+    assert_eq!(run(&current, true, false).status.code(), Some(0));
+
+    // --json：机器可读输出（发布脚本不必解析人类文案）。
+    let out = run(&old_plain, true, true);
+    assert_eq!(out.status.code(), Some(2));
+    let value: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
+        panic!(
+            "stdout 必须是合法 JSON：{e}，实际：{}",
+            String::from_utf8_lossy(&out.stdout)
+        )
+    });
+    assert_eq!(value["ok"], serde_json::json!(false));
+    assert_eq!(value["exit_code"], serde_json::json!(2));
+    assert_eq!(value["capability"], serde_json::json!(false));
+    assert_eq!(value["require_capture_guard"], serde_json::json!(true));
+}
+
+/// 跑一次真实 CLI build，可指定 stub 字节与额外参数，返回 (输出, 测试目录)。
+fn run_build_with(
+    case: &str,
+    manifest_json: &str,
+    stub_bytes: &[u8],
+    extra_args: &[&str],
+) -> (std::process::Output, PathBuf) {
+    let dir = repo_root()
+        .join("target")
+        .join("s8-admin-manifest")
+        .join(case);
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("banks")).expect("创建测试目录");
+    std::fs::write(dir.join("banks").join("m.json"), BANK_JSON).expect("写题库");
+    std::fs::write(dir.join("manifest.json"), manifest_json).expect("写清单");
+    std::fs::write(dir.join("stub.exe"), stub_bytes).expect("写 stub");
+    let out = dir.join("StudentClient.exe");
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_exam-builder"));
+    cmd.args([
+        "build",
+        "--manifest",
+        dir.join("manifest.json").to_str().expect("路径应为 UTF-8"),
+        "--banks",
+        dir.join("banks").to_str().expect("路径应为 UTF-8"),
+        "--stub",
+        dir.join("stub.exe").to_str().expect("路径应为 UTF-8"),
+        "--out",
+        out.to_str().expect("路径应为 UTF-8"),
+        "--allow-weak-kdf",
+    ]);
+    cmd.args(extra_args).env("EXAM_MASTER", "11".repeat(32));
+    (cmd.output().expect("应能启动 exam-builder"), dir)
+}
+
+/// 造一个结构自洽的最小已打包文件（完整包形态）。
+fn packed_stub_bytes() -> Vec<u8> {
+    let mut payload = Vec::new();
+    payload.extend_from_slice(common::container::MAGIC);
+    payload.extend_from_slice(&4u32.to_le_bytes());
+    payload.extend_from_slice(&64u32.to_le_bytes());
+    payload.extend_from_slice(&[0u8; 64]);
+    payload.extend_from_slice(&0u32.to_le_bytes());
+    payload.extend_from_slice(b"blob-area");
+    common::container::append_payload_to_exe(STUB_BYTES, &payload).expect("构造已打包模板")
+}
+
+/// P3：把上一场成品当 `--stub` 时，必须在**生成信封之前**就拒绝。
+///
+/// 旧顺序先花几分钟生成几万个 Argon2 信封，最后 append 时才报错。断言 stdout 里
+/// 没有「开始打包」——那是信封生成阶段的唯一入口提示，用户可见。
+#[test]
+fn packed_stub_is_rejected_before_envelope_generation() {
+    let (output, dir) = run_build_with(
+        "packed-early",
+        &admin_manifest_json(true),
+        &packed_stub_bytes(),
+        &[],
+    );
+    assert!(!output.status.success(), "已打包 stub 必须导致 build 失败");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("已经是打包好的学生端"),
+        "错误必须说明原因: stderr={stderr}"
+    );
+    assert!(
+        !stdout.contains("开始打包"),
+        "必须在生成信封之前拒绝（不能先跑完 Argon2）：stdout={stdout}"
+    );
+    assert!(!dir.join("StudentClient.exe").exists(), "不能产出半个包");
+}
+
+/// P3：`--allow-embedded-stub` 放行时必须打印「未校验密钥一致性」警告。
+#[test]
+fn embedded_stub_opt_in_prints_unverified_warning() {
+    let embedded = b"MZ EXAMKEY:EMBEDDED EES-CAPABILITY:capture-guard-v1 dummy stub";
+    // 不带开关：拒绝（CLI 参数接线）。
+    let (output, _dir) = run_build_with(
+        "embedded-rejected",
+        &admin_manifest_json(true),
+        embedded,
+        &[],
+    );
+    assert!(!output.status.success(), "内嵌密钥模板默认必须拒绝");
+    // 带开关：成功且输出警告。
+    let (output, dir) = run_build_with(
+        "embedded-allowed",
+        &admin_manifest_json(true),
+        embedded,
+        &["--allow-embedded-stub"],
+    );
+    assert!(
+        output.status.success(),
+        "显式放行后应成功：stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("无法校验"),
+        "放行时必须说明没有校验密钥一致性: stdout={stdout}"
+    );
+    assert!(dir.join("StudentClient.exe").is_file());
+}
+
+/// P2：`export-pins` 的 `--force` / 同路径保护在 CLI 层也要生效。
+#[test]
+fn export_pins_cli_force_semantics() {
+    let dir = repo_root().join("target").join("s8-export-pins");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("banks")).expect("创建测试目录");
+    std::fs::write(dir.join("banks").join("m.json"), BANK_JSON).expect("写题库");
+    std::fs::write(
+        dir.join("manifest.json"),
+        admin_manifest_json(true).replace("\"pin_login\": true", ""),
+    )
+    .expect("写清单");
+    std::fs::write(dir.join("stub.exe"), STUB_BYTES).expect("写 stub");
+    let pkg = dir.join("pinpkg.exe");
+    let pins = dir.join("pins.csv");
+    let master = "11".repeat(32);
+    let output = Command::new(env!("CARGO_BIN_EXE_exam-builder"))
+        .args([
+            "build",
+            "--manifest",
+            dir.join("manifest.json").to_str().expect("路径应为 UTF-8"),
+            "--banks",
+            dir.join("banks").to_str().expect("路径应为 UTF-8"),
+            "--stub",
+            dir.join("stub.exe").to_str().expect("路径应为 UTF-8"),
+            "--out",
+            pkg.to_str().expect("路径应为 UTF-8"),
+            "--allow-weak-kdf",
+            "--pin-login",
+            "--emit-pins",
+            pins.to_str().expect("路径应为 UTF-8"),
+        ])
+        .env("EXAM_MASTER", &master)
+        .output()
+        .expect("应能启动 exam-builder");
+    assert!(
+        output.status.success(),
+        "构建 PIN 包应成功：stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let master_file = dir.join("master.txt");
+    std::fs::write(&master_file, &master).expect("写密钥文件");
+
+    let export = |out: &Path, force: bool| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_exam-builder"));
+        cmd.args([
+            "export-pins",
+            "--package",
+            pkg.to_str().expect("路径应为 UTF-8"),
+            "--out",
+            out.to_str().expect("路径应为 UTF-8"),
+            "--master-file",
+            master_file.to_str().expect("路径应为 UTF-8"),
+        ]);
+        if force {
+            cmd.arg("--force");
+        }
+        cmd.output().expect("应能启动 exam-builder")
+    };
+
+    // 新目标：不需要 --force。
+    let fresh = dir.join("fresh.csv");
+    assert!(export(&fresh, false).status.success(), "新目标应可导出");
+    // 已存在 + 无 --force：拒绝，旧内容保留。
+    let existing = dir.join("existing.csv");
+    std::fs::write(&existing, "OLD").expect("写旧文件");
+    let out = export(&existing, false);
+    assert!(!out.status.success(), "已存在目标不带 --force 必须失败");
+    assert_eq!(std::fs::read_to_string(&existing).unwrap(), "OLD");
+    // 已存在 + --force：放行。
+    assert!(
+        export(&existing, true).status.success(),
+        "带 --force 应可覆盖"
+    );
+    // --out == --package：拒绝，包内容不变。
+    let before = std::fs::read(&pkg).unwrap();
+    let out = export(&pkg, true);
+    assert!(!out.status.success(), "输出与考试包同路径必须拒绝");
+    assert_eq!(std::fs::read(&pkg).unwrap(), before, "考试包不能被覆盖");
+}

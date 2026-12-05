@@ -1437,9 +1437,14 @@ pub enum Rfc3339StrictError {
          请写成 2026-12-20T09:00:00+08:00 或 2026-12-20T01:00:00Z"
     )]
     MissingTimezone,
-    #[error("时区偏移非法：只接受 -14:00 ~ +14:00（分钟 00~59），如 +08:00、-05:30、Z")]
+    #[error(
+        "时区偏移非法：只接受 -14:00 ~ +14:00（分钟 00~59），且必须写成 ±HH:MM / ±HHMM，如 +08:00、-05:30、Z"
+    )]
     InvalidOffset,
-    #[error("时间不是合法 RFC3339：正确形式如 2026-12-20T09:00:00+08:00 或 2026-12-20T01:00:00Z")]
+    #[error(
+        "日期或时间部分非法（例如 2026-02-31、2026-13-01、25:00、09:00:61）：\
+         请检查日期与时分秒；正确形式如 2026-12-20T09:00:00+08:00 或 2026-12-20T01:00:00Z"
+    )]
     Invalid,
 }
 
@@ -1481,22 +1486,90 @@ pub fn parse_rfc3339_strict_checked(s: &str) -> Result<u64, Rfc3339StrictError> 
     }
 }
 
-/// 严格解析失败时区分「缺时区」/「偏移非法」/「格式非法」，供可行动报错使用。
+/// 严格解析失败时区分「缺时区」/「偏移非法」/「日期时间非法」，供可行动报错使用。
 ///
-/// 判据：宽松版能解析 ⇒ 唯一缺的是显式时区（最确定的结论）；
-/// 宽松版也失败 ⇒ 时间部分带 `±…` 的才是偏移非法（例如 +15:00、-1:00、+08:60）；
-/// 带 `Z` 或什么都没带而仍失败，说明日期/时分秒本身非法（例如 2026-02-31、25:00）。
+/// 判据（P2 修复后的口径）：
+/// 1. 宽松版能解析 ⇒ 唯一缺的是显式时区（最确定的结论）；
+/// 2. 宽松版也失败 ⇒ **先检查日期部分**（年份/月份/日历日），日期非法直接判
+///    `Invalid`；旧实现只看「时间部分里有没有 ±」，于是 `2026-02-31T09:00:00+08:00`
+///    里合法的 `+08:00` 会被当成「偏移非法」，文案与输入自相矛盾；
+/// 3. 再单独检查末尾的偏移候选：形如 `±HH:MM` / `±HHMM`（含写残的 `+8:00`、
+///    `+080`）但数值/格式不合法 ⇒ `InvalidOffset`；
+/// 4. 其余（时分秒非法、`Z` 前后有垃圾、完全不是日期时间）⇒ `Invalid`。
+///
+/// `+08:00junk` 判 `Invalid` 而不是 `InvalidOffset`：后缀不是偏移，整串都不合法。
 fn classify_strict_parse_failure(s: &str) -> Rfc3339StrictError {
     if parse_rfc3339_impl(s, false).is_some() {
         return Rfc3339StrictError::MissingTimezone;
     }
     let trimmed = s.trim();
-    let rest = trimmed.split_once(['T', ' ']).map(|(_, r)| r).unwrap_or("");
-    if rest.contains('+') || rest.contains('-') {
-        Rfc3339StrictError::InvalidOffset
-    } else {
-        Rfc3339StrictError::Invalid
+    let Some((date_part, rest)) = trimmed.split_once('T').or_else(|| trimmed.split_once(' '))
+    else {
+        return Rfc3339StrictError::Invalid;
+    };
+    if !date_part_is_valid(date_part) {
+        return Rfc3339StrictError::Invalid;
     }
+    // 末尾的 `Z` 是合法偏移写法；去掉后再找 ± 偏移候选。
+    let rest = rest.strip_suffix(['Z', 'z']).unwrap_or(rest);
+    if let Some(idx) = rest.rfind(['+', '-']) {
+        let digits = &rest[idx + 1..];
+        // 只有「不含字母/空白」的尾巴才是在尝试写偏移（全角数字也算写残的偏移）；
+        // 带字母等说明是别的问题（如 `+08:00junk`），不能甩锅给偏移格式。
+        let looks_like_offset = !digits.is_empty()
+            && !digits
+                .chars()
+                .any(|c| c.is_ascii_alphabetic() || c.is_whitespace());
+        if looks_like_offset && !offset_candidate_is_valid(digits) {
+            return Rfc3339StrictError::InvalidOffset;
+        }
+    }
+    Rfc3339StrictError::Invalid
+}
+
+/// 日期部分（`YYYY-MM-DD`）是否合法（含日历日校验：2 月 31 日非法）。
+fn date_part_is_valid(date_part: &str) -> bool {
+    let parts: Vec<&str> = date_part.split('-').collect();
+    if parts.len() != 3
+        || parts
+            .iter()
+            .any(|p| p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return false;
+    }
+    let (Ok(y), Ok(mo), Ok(da)) = (
+        parts[0].parse::<i64>(),
+        parts[1].parse::<i64>(),
+        parts[2].parse::<i64>(),
+    ) else {
+        return false;
+    };
+    (1..=9999).contains(&y)
+        && (1..=12).contains(&mo)
+        && (1..=31).contains(&da)
+        && da <= days_in_month(y, mo)
+}
+
+/// 偏移候选（不含符号）是否是合法的 RFC3339 偏移：`HH:MM` / `HHMM`，范围 ±14:00。
+fn offset_candidate_is_valid(digits: &str) -> bool {
+    let (h, m) = match digits.split_once(':') {
+        Some((h, m)) => (h, m),
+        None => match (digits.get(..2), digits.get(2..)) {
+            (Some(h), Some(m)) => (h, m),
+            _ => return false,
+        },
+    };
+    if h.len() != 2
+        || m.len() != 2
+        || !h.bytes().all(|b| b.is_ascii_digit())
+        || !m.bytes().all(|b| b.is_ascii_digit())
+    {
+        return false;
+    }
+    let (Ok(h), Ok(m)) = (h.parse::<i64>(), m.parse::<i64>()) else {
+        return false;
+    };
+    (0..=14).contains(&h) && (0..=59).contains(&m) && !(h == 14 && m != 0)
 }
 
 fn parse_rfc3339_impl(s: &str, require_offset: bool) -> Option<u64> {
@@ -1804,6 +1877,85 @@ mod gate_tests {
                 Err(Invalid),
                 "{bad} 应判为格式非法"
             );
+        }
+    }
+
+    /// **P2 回归**：严格解析失败的原因必须分类正确。
+    ///
+    /// 旧实现只要「时间部分里出现 ± 号」就判 `InvalidOffset`——哪怕那是合法的 `+08:00`。
+    /// 于是 `2026-02-31T09:00:00+08:00` 被报成「时区偏移非法」，文案与输入的 `+08:00`
+    /// 直接打架，把排障引向错误方向（该改的是日期，不是偏移）。
+    ///
+    /// 分类口径：
+    /// - 日期/时分秒本身非法（偏移合法或不构成偏移）→ `Invalid`；
+    /// - 偏移写法/范围非法（±HH:MM、±HHMM 或数值越界）→ `InvalidOffset`；
+    /// - 时间本身合法、只是没写偏移 → `MissingTimezone`。
+    #[test]
+    fn strict_parse_classification_separates_datetime_from_offset() {
+        use Rfc3339StrictError::*;
+
+        // 日期/时间非法（偏移合法）：必须判 Invalid，不能甩锅给偏移。
+        for bad in [
+            "2026-02-31T09:00:00+08:00",
+            "2026-13-01T09:00:00+08:00",
+            "2026-12-32T09:00:00+08:00",
+            "2026-12-20T25:00:00+08:00",
+            "2026-12-20T09:60:00+08:00",
+            "2026-12-20T09:00:61+08:00",
+            "0000-01-01T00:00:00+08:00",
+            "2026-02-31T00:00:00Z",
+            "2026-12-20T25:00:00Z",
+        ] {
+            let err = parse_rfc3339_strict_checked(bad).unwrap_err();
+            assert_eq!(err, Invalid, "{bad} 应判为日期/时间非法，而不是偏移非法");
+            assert!(
+                err.to_string().contains("日期") || err.to_string().contains("时间"),
+                "Invalid 文案必须指向日期/时间：{err}"
+            );
+        }
+
+        // 偏移本身非法（日期时间合法）：±HH:MM / ±HHMM 形式，数值越界或写法不对。
+        for bad in [
+            "2026-12-20T09:00:00+15:00",
+            "2026-12-20T09:00:00+14:59",
+            "2026-12-20T09:00:00-15:00",
+            "2026-12-20T09:00:00+08:60",
+            "2026-12-20T09:00:00+8:00",
+            "2026-12-20T09:00:00+080",
+        ] {
+            let err = parse_rfc3339_strict_checked(bad).unwrap_err();
+            assert_eq!(err, InvalidOffset, "{bad} 应判为偏移非法");
+            assert!(
+                err.to_string().contains("偏移"),
+                "偏移错误必须点明偏移：{err}"
+            );
+        }
+
+        // 偏移后面粘了垃圾：整串都不是合法 RFC3339，判 Invalid（不是偏移数值问题）。
+        for bad in [
+            "2026-12-20T09:00:00+08:00junk",
+            "2026-12-20T09:00:00+08:00UTC",
+        ] {
+            assert_eq!(
+                parse_rfc3339_strict_checked(bad),
+                Err(Invalid),
+                "{bad} 应判为整体格式非法"
+            );
+        }
+
+        // 缺时区：合法时间 + 没写偏移，仍必须单独一类（代码里的 MissingTimezone 分支）。
+        for missing in ["2026-12-20T09:00:00", "2026-12-20 09:00:00"] {
+            assert_eq!(parse_rfc3339_strict_checked(missing), Err(MissingTimezone));
+        }
+
+        // 合法输入不能被分类逻辑带偏（回归：分类只在失败路径上）。
+        for ok in [
+            "2026-12-20T09:00:00+08:00",
+            "2026-12-20T01:00:00Z",
+            "2026-12-20T09:00:00-05:30",
+            "2026-12-20T09:00:00+0800",
+        ] {
+            assert!(parse_rfc3339_strict_checked(ok).is_ok(), "{ok} 必须接受");
         }
     }
 

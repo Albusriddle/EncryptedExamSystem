@@ -54,13 +54,27 @@ const LEGACY_HIGH_VERSION: u32 = 7;
 // `receipts.jsonl`、考试包。`std::fs::read` 一个被篡改成 512 MiB 的假卡会把
 // 教师机内存吃满、工具长时间无响应（P3-4）。所有读取都先看文件长度再决定读不读。
 // 上限取「正常产物远达不到、DoS 也撑不住」的量级。
+//
+// 口径必须自洽（P3）：答题卡**内容**上限是 16 MiB（`answer_sheet::MAX_TOTAL_ANSWER_BYTES`），
+// 但答案串进 JSON 时控制字符最坏按 `\u00XX` 转义膨胀 6 倍，所以**文件**上限取
+// 16 MiB × 6 + 头部/结构开销（128 MiB），保证「按内容上限合法」的卡一定能被读入。
 
-/// 单张答题卡文件上限（正常卡是几十 KiB 级；整卡答案总量上限本身就是 16 MiB）。
-pub const MAX_ANSWER_SHEET_FILE_BYTES: u64 = 64 * 1024 * 1024;
-/// 考试包文件上限（单文件 exe，最大场次规模也远小于 2 GiB）。
-pub const MAX_PACKAGE_FILE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+/// 单张答题卡文件上限。唯一来源在 `answer_sheet`（格式层还会再用它兜底一次），
+/// 这里转成 `u64` 供读取层使用，避免两处常量各自漂移。
+pub const MAX_ANSWER_SHEET_FILE_BYTES: u64 =
+    crate::answer_sheet::MAX_ANSWER_SHEET_FILE_BYTES as u64;
+/// 考试包文件上限（单文件 exe）。
+///
+/// 旧值 2 GiB 等于没设防：`fs::read` 的分配失败是 abort（不可捕获），且
+/// `append_payload_to_exe` 还会再 `to_vec()` 一份 → 峰值翻倍。正常包（文档上限
+/// 50 场 × 1000 人）是几十 MB 量级，512 MiB 已非常宽松。
+pub const MAX_PACKAGE_FILE_BYTES: u64 = 512 * 1024 * 1024;
 /// 收据文件上限（`receipts.jsonl` 每场几百到几万行）。
-pub const MAX_RECEIPTS_FILE_BYTES: u64 = 16 * 1024 * 1024;
+///
+/// 文档最大规模 50 场 × 1000 人 ≈ 5 万条 × ≈300 B ≈ 15–16.5 MiB；旧上限 16 MiB
+/// 恰好压在这个量级上，一次重封/重交就会超限并让整条审计命令硬失败
+/// （连"部分通过"的结论都拿不到）。提到 64 MiB 留出约 4 倍余量。
+pub const MAX_RECEIPTS_FILE_BYTES: u64 = 64 * 1024 * 1024;
 /// 清单/密钥等小文本上限。
 pub const MAX_SMALL_TEXT_BYTES: u64 = 16 * 1024 * 1024;
 
@@ -68,12 +82,38 @@ pub const MAX_SMALL_TEXT_BYTES: u64 = 16 * 1024 * 1024;
 ///
 /// 先 `metadata()` 看长度，超过 `max_bytes` 直接拒绝（不分配内存）；错误信息
 /// 要能让老师判断「这是异常文件」而不是「程序坏了」。
+///
+/// P3 加固（旧实现有三处残余）：
+/// 1. `metadata()` 与 `fs::read` 之间文件可被追加（TOCTOU）——改为**先打开句柄**，
+///    用句柄的 metadata 判定，再 `Read::take(max+1)` 有界读取；读超上限就报错；
+/// 2. 长度报 0 的伪文件（FIFO / 设备 / 目录）能绕过「先看长度」并阻塞或无限增长——
+///    非普通文件直接拒绝；
+/// 3. `fs::read` 会把整个文件一次性分配——有界读取把它压到上限 + 1 字节。
 pub fn read_file_capped(
     path: &Path,
     max_bytes: u64,
     what: &str,
 ) -> Result<Vec<u8>, ContainerError> {
-    let meta = std::fs::metadata(path)?;
+    use std::io::Read as _;
+    // 先按路径看类型：Windows 上 `File::open(目录)` 直接报「拒绝访问」，
+    // 拿不到句柄 metadata，必须先在这里把「不是普通文件」识别出来。
+    let initial = std::fs::metadata(path)?;
+    if !initial.file_type().is_file() {
+        return Err(ContainerError::Format(format!(
+            "{what}不是普通文件（可能是目录/管道/设备），已拒绝读取：{}",
+            path.display()
+        )));
+    }
+    let file = std::fs::File::open(path)?;
+    // 打开后再用**句柄**的 metadata 复核一次（防 metadata→open 之间被替换），
+    // 之后的长度判定与有界读取都以句柄为准。
+    let meta = file.metadata()?;
+    if !meta.file_type().is_file() {
+        return Err(ContainerError::Format(format!(
+            "{what}不是普通文件（可能是目录/管道/设备），已拒绝读取：{}",
+            path.display()
+        )));
+    }
     if meta.len() > max_bytes {
         return Err(ContainerError::Format(format!(
             "{what}文件异常大（{} 字节，上限 {} 字节），疑似损坏或伪造，已拒绝读取：{}",
@@ -82,7 +122,18 @@ pub fn read_file_capped(
             path.display()
         )));
     }
-    Ok(std::fs::read(path)?)
+    let mut out = Vec::with_capacity(meta.len() as usize + 1);
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut out)?;
+    if out.len() as u64 > max_bytes {
+        return Err(ContainerError::Format(format!(
+            "{what}文件异常大（读取超过上限 {} 字节，文件可能在检查后被追加），\
+             疑似损坏或伪造，已拒绝读取：{}",
+            max_bytes,
+            path.display()
+        )));
+    }
+    Ok(out)
 }
 
 /// 密钥区魔数：标记"这个包内嵌了 K_manifest"。
@@ -309,12 +360,25 @@ pub fn build_payload_with_pins(
 }
 
 /// 同一场次引用多个题库时，题目 ID 必须全局唯一：答题卡/网页按 qid 存答案。
+///
+/// **按 bank（exam_id）去重后每个库只扫一次**。v1.13.4 起文档明确支持
+/// 「同一题库拆成多个大题」（`generate_paper_sections` / `generate_paper_parts`
+/// 用跨 section 的 `used` 集合保证同场不重复抽同一题）。旧实现按「每个引用都遍历
+/// 整库题目」查重，同一 bank 被两个 section 引用时第二次必然每个 qid 都"重复"，
+/// 把合法配置误判成错误（P1-7：Python 校验放行、真 builder 拒绝）。
+///
+/// 两类错误必须分开报，教师才知道该改哪里：
+/// - **同一题库内部**两道题用同一个 id：改题库题号；
+/// - **不同题库之间** id 撞车：改其中一份题库的题号。
 fn validate_session_item_ids(
     banks: &[ExamBank],
     sessions: &[Session],
 ) -> Result<(), ContainerError> {
     for session in sessions {
-        let mut seen = std::collections::HashSet::new();
+        // qid → 题号来自哪个题库的 exam_id。
+        let mut seen: std::collections::HashMap<&str, &str> = std::collections::HashMap::new();
+        // 同一题库可能被 exams 与多个 sections 反复引用，只扫一遍（合法用法）。
+        let mut scanned: std::collections::HashSet<&str> = std::collections::HashSet::new();
         let files = session
             .exams
             .iter()
@@ -324,12 +388,25 @@ fn validate_session_item_ids(
             let Some(bank) = match_bank(file, banks) else {
                 continue;
             };
+            if !scanned.insert(bank.exam_id.as_str()) {
+                continue;
+            }
             for question in &bank.questions {
-                if !seen.insert(question.id.as_str()) {
-                    return Err(ContainerError::Format(format!(
-                        "场次 {} 的题库引用出现重复题目 ID：{}（不同题库使用了同一个 id，答题卡会互相覆盖）",
-                        session.session_id, question.id
-                    )));
+                if let Some(previous_bank) =
+                    seen.insert(question.id.as_str(), bank.exam_id.as_str())
+                {
+                    let message = if previous_bank == bank.exam_id {
+                        format!(
+                            "场次 {} 的题库 {} 内部存在重复题目 ID：{}（同一题库里两道题用了同一个 id，答题卡会互相覆盖；请改题号后重新打包）",
+                            session.session_id, bank.exam_id, question.id
+                        )
+                    } else {
+                        format!(
+                            "场次 {} 引用的题库 {} 与 {} 存在重复题目 ID：{}（不同题库使用了同一个 id，答题卡会互相覆盖；请改其中一份题库的题号）",
+                            session.session_id, previous_bank, bank.exam_id, question.id
+                        )
+                    };
+                    return Err(ContainerError::Format(message));
                 }
             }
         }
@@ -1037,8 +1114,10 @@ fn warn_overlapping_windows(sessions: &[Session]) {
 /// 2. `answer_sheet::answer_key`：答题卡密钥 IKM
 ///    （`HKDF(K_manifest, 试卷指纹, "ees-answer-sheet-v1")`）；
 /// 3. 客户端 `submission_ledger`：提交账本的 IKM
-///    （`HKDF(K_manifest, 学生+场次, "submitted-ledger-v1")`，账本只含
-///    学生/场次/试卷指纹/交卷时间）。
+///    （`HKDF(K_manifest, salt = "", "submitted-ledger-v1")`；
+///    **学生/场次绑定在 AEAD 的 AAD `student||session`（12 字节）里**，
+///    不在 HKDF 的 salt 里——文档曾误写成「学生+场次作 HKDF salt」，与实现不符）；
+///    账本只含学生/场次/试卷指纹/交卷时间。
 ///
 /// 账本与本机 `focus-*.jsonl` 都是**本机威慑**，不是强边界：拿到 `K_manifest`
 /// 的人可以按上面同一派生规则解密/重封答题卡、或直接重置账本（R-02 已接受）。
@@ -1135,16 +1214,6 @@ pub fn stub_key_state(bytes: &[u8]) -> StubKeyState {
     }
 }
 
-/// stub 是否内嵌了 K_manifest（发布链必须拒绝的模板状态）。
-pub fn stub_has_embedded_key(bytes: &[u8]) -> bool {
-    stub_key_state(bytes) == StubKeyState::Embedded
-}
-
-/// 文件版本：stub 是否内嵌了 K_manifest（供脚本/发布链直接调用）。
-pub fn is_embedded_stub(path: &Path) -> std::io::Result<bool> {
-    Ok(stub_has_embedded_key(&std::fs::read(path)?))
-}
-
 /// stub 是否已经是打包好的学生端（**含尾部被截断的旧包**）。
 ///
 /// 判定两步：
@@ -1168,11 +1237,20 @@ pub fn looks_already_packed(bytes: &[u8]) -> bool {
     false
 }
 
+/// 结构扫描认的版本上界。
+///
+/// **故意高于当前 `VERSION`**（P3）：未来版本（例如 v9）的包被截掉尾部 16 字节后，
+/// 尾部魔数与当前版本的结构扫描都不命中，会被当成普通 stub 继续打包，旧 payload
+/// 就留在新 exe 中间（正是 P3-9 要防的泄漏）。判据只依赖 header/key 结构自洽，
+/// 不应依赖「当前版本号」这个会随升级变化的常量。取 64：覆盖可预见版本，
+/// 又足够小，随机字节碰巧通过的概率可忽略。
+const MAX_PLAUSIBLE_VERSION: u32 = 64;
+
 /// 判断 `rest`（从一处 `EXAMPKG3` 开始）是否像一个真实 payload 的头。
 ///
 /// 不能只看魔数：client 二进制里就有 `EXAMPKG3`/`EXAMTAIL` 常量。
 /// 真实 payload 的头部字段必须自洽：
-/// - 版本在支持范围内；
+/// - 版本在 `[MIN_SUPPORTED_VERSION, MAX_PLAUSIBLE_VERSION]`（含未来版本）；
 /// - header 密文长度合理（AES-GCM 至少 28 字节，JSON header 实际远大于 32）；
 /// - 密钥区长度只能是 0（未内嵌）或 `KEY_AREA_LEN`，内嵌时必须以 `EXAMKEY1` 开头；
 /// - 整个「头部 + 密钥区」必须真的落在文件内。
@@ -1182,7 +1260,7 @@ fn plausible_payload_header(rest: &[u8]) -> bool {
         return false;
     }
     let version = u32::from_le_bytes(rest[8..12].try_into().expect("4 字节"));
-    if !(MIN_SUPPORTED_VERSION..=VERSION).contains(&version) {
+    if !(MIN_SUPPORTED_VERSION..=MAX_PLAUSIBLE_VERSION).contains(&version) {
         return false;
     }
     let header_len = u32::from_le_bytes(rest[12..16].try_into().expect("4 字节")) as usize;
@@ -1579,21 +1657,48 @@ mod tests {
             stub_key_state(b"EXAMKEY:PLAIN EXAMKEY:EMBEDDED"),
             StubKeyState::Embedded
         );
-        assert!(stub_has_embedded_key(b"EXAMKEY:EMBEDDED"));
-        assert!(!stub_has_embedded_key(b"EXAMKEY:PLAIN"));
     }
 
-    /// S-P2-2：`is_embedded_stub` 从文件读并判定；发布链脚本用它即可。
+    /// P3：`looks_already_packed` 的版本判据不能锚死在当前 `VERSION` 上。
+    ///
+    /// 未来版本（如 v9）的包被截掉尾 16 字节后，尾部魔数消失；若结构扫描也只认
+    /// `..=VERSION`，就会把它当普通 stub 继续打包，旧 payload 留在新 exe 中间。
+    /// 判据应只依赖「版本在合理范围 + header/key 结构自洽」。
     #[test]
-    fn is_embedded_stub_reads_file() {
-        let dir = tmp_dir("stub-state");
-        let plain = dir.join("plain.exe");
-        let embedded = dir.join("embedded.exe");
-        std::fs::write(&plain, b"MZ EXAMKEY:PLAIN").unwrap();
-        std::fs::write(&embedded, b"MZ EXAMKEY:EMBEDDED").unwrap();
-        assert!(!is_embedded_stub(&plain).unwrap());
-        assert!(is_embedded_stub(&embedded).unwrap());
-        assert!(is_embedded_stub(&dir.join("missing.exe")).is_err());
+    fn truncated_future_version_package_is_detected_as_packed() {
+        fn payload_with_version(version: u32) -> Vec<u8> {
+            let mut payload = Vec::new();
+            payload.extend_from_slice(MAGIC);
+            payload.extend_from_slice(&version.to_le_bytes());
+            payload.extend_from_slice(&64u32.to_le_bytes());
+            payload.extend_from_slice(&[0u8; 64]);
+            payload.extend_from_slice(&0u32.to_le_bytes());
+            payload.extend_from_slice(b"blob-area");
+            payload
+        }
+        for future in [9u32, 10, 32, 64] {
+            let packed = append_payload_to_exe(b"MZ EXAMKEY:PLAIN", &payload_with_version(future))
+                .expect("构造未来版本包");
+            let truncated = &packed[..packed.len() - 16];
+            assert!(
+                looks_already_packed(truncated),
+                "未来版本 v{future} 的截断包必须被识别为已打包"
+            );
+        }
+        // 明显不合理的版本仍不能被误判（避免把随机字节当成 payload）。
+        for bogus in [0u32, 2, 65, u32::MAX] {
+            let mut bytes = Vec::new();
+            bytes.extend_from_slice(MAGIC);
+            bytes.extend_from_slice(&bogus.to_le_bytes());
+            bytes.extend_from_slice(&64u32.to_le_bytes());
+            bytes.extend_from_slice(&[0u8; 64]);
+            bytes.extend_from_slice(&0u32.to_le_bytes());
+            bytes.extend_from_slice(b"blob-area");
+            assert!(
+                !looks_already_packed(&bytes),
+                "版本 {bogus} 结构自洽但版本不合理，不应判为已打包"
+            );
+        }
     }
 
     /// P3-1：「有密钥区但被改坏」必须报错，不能静默当成「未内嵌密钥」。
@@ -1661,6 +1766,53 @@ mod tests {
         assert!(read_file_capped(&dir.join("missing.eea"), 1024, "答题卡").is_err());
     }
 
+    /// P3 加固：非普通文件（目录/管道/设备）必须直接拒绝，不能先看「长度 0」再尝试读。
+    #[test]
+    fn read_file_capped_rejects_non_regular_files() {
+        let dir = tmp_dir("capped-non-regular");
+        let err = read_file_capped(&dir, 1024, "答题卡").unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("不是普通文件") && msg.contains("答题卡"),
+            "目录必须被识别为非普通文件并说明原因: {msg}"
+        );
+    }
+
+    /// P3：读取层与格式层的答题卡上限口径必须自洽。
+    ///
+    /// 答案内容上限 16 MiB，JSON 控制字符最坏 6 倍膨胀 → 文件上限必须是
+    /// 内容上限的超集，否则一张「按内容合法」的卡会被当「异常大」拒绝。
+    #[test]
+    fn answer_sheet_file_cap_is_superset_of_content_cap() {
+        use crate::answer_sheet::{
+            MAX_ANSWER_SHEET_FILE_BYTES as FORMAT_CAP, MAX_TOTAL_ANSWER_BYTES,
+        };
+        // 用 let 承接常量：这是口径断言，不是死断言（clippy::assertions_on_constants）。
+        let read_cap = MAX_ANSWER_SHEET_FILE_BYTES as usize;
+        let format_cap = FORMAT_CAP;
+        let content_cap = MAX_TOTAL_ANSWER_BYTES;
+        let receipts_cap = MAX_RECEIPTS_FILE_BYTES;
+        let package_cap = MAX_PACKAGE_FILE_BYTES;
+        assert_eq!(
+            read_cap, format_cap,
+            "读取层与格式层必须是同一个上限（不允许两份常量漂移）"
+        );
+        assert!(
+            format_cap >= content_cap * 6 + 1024 * 1024,
+            "文件上限 {format_cap} 必须覆盖 16 MiB × 6 倍 JSON 转义膨胀 + 头部开销"
+        );
+        // 收据上限要覆盖文档最大规模（5 万条 × ≈300 B ≈ 15–16.5 MiB），并留余量。
+        assert!(
+            receipts_cap >= 64 * 1024 * 1024,
+            "收据上限过小会让最大规模审计直接硬失败"
+        );
+        // 考试包上限：正常包是几十 MB；上限必须拦住会让教师机 OOM 的 2 GiB 级文件。
+        assert!(
+            package_cap <= 512 * 1024 * 1024,
+            "考试包上限过高（append 时还会再复制一份，峰值翻倍）"
+        );
+    }
+
     /// 测试写盘只在 `target/` 下（仓库约定，禁止 `std::env::temp_dir()`）。
     fn tmp_dir(name: &str) -> std::path::PathBuf {
         let dir = std::path::Path::new("target")
@@ -1725,7 +1877,160 @@ mod tests {
             sections: Vec::new(),
         };
         let err = validate_session_item_ids(&[a, b], &[session]).unwrap_err();
-        assert!(err.to_string().contains("重复题目 ID"), "{err}");
+        let msg = err.to_string();
+        assert!(msg.contains("重复题目 ID"), "{msg}");
+        // P1-7：跨库撞 id 与「同库被多个大题引用」必须可区分，否则教师无从定位。
+        assert!(
+            msg.contains("不同题库"),
+            "跨库撞车应明确说「不同题库」：{msg}"
+        );
+    }
+
+    /// P1-7：同一题库被两个 section（大题）引用是**文档承诺支持的用法**。
+    ///
+    /// 旧实现按「每个引用都遍历整库题目」查重，第二次引用必然每个 qid 都重复 →
+    /// 把合法配置误判成「场次 N 的题库引用出现重复题目 ID」；Python 校验放行、
+    /// 手册写「能拆」，真 builder 却拒绝（检查通过→打包失败）。
+    #[test]
+    fn same_bank_may_be_referenced_by_multiple_sections() {
+        use crate::model::Section;
+        let math = bank("math", 4);
+        let session = Session {
+            session_id: 3,
+            start: "2026-12-20T09:00:00+08:00".into(),
+            end: "2026-12-20T11:00:00+08:00".into(),
+            students: vec![2021001],
+            exams: Vec::new(),
+            sections: vec![
+                Section {
+                    section_id: "s1".into(),
+                    title: "第1大题".into(),
+                    file: "math.json".into(),
+                    count: 2,
+                    difficulty: 1,
+                    parts: Vec::new(),
+                },
+                Section {
+                    section_id: "s2".into(),
+                    title: "第2大题".into(),
+                    file: "math.json".into(),
+                    count: 2,
+                    difficulty: 1,
+                    parts: Vec::new(),
+                },
+            ],
+        };
+        assert!(
+            validate_session_item_ids(std::slice::from_ref(&math), std::slice::from_ref(&session))
+                .is_ok(),
+            "同一题库拆成多个大题必须通过校验"
+        );
+    }
+
+    /// P1-7：同库内两道题 id 相同是**真错误**，文案必须与跨库撞车区分。
+    #[test]
+    fn duplicate_qid_within_one_bank_is_rejected_with_its_own_message() {
+        let mut math = bank("math", 2);
+        math.questions[1].id = math.questions[0].id.clone();
+        let session = Session {
+            session_id: 4,
+            start: "2026-12-20T09:00:00+08:00".into(),
+            end: "2026-12-20T11:00:00+08:00".into(),
+            students: vec![2021001],
+            exams: vec![SessionExam {
+                file: "math.json".into(),
+                pick: Some(1),
+                difficulty_min: None,
+                difficulty_max: None,
+            }],
+            sections: Vec::new(),
+        };
+        let err = validate_session_item_ids(&[math], &[session]).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("重复题目 ID"), "{msg}");
+        assert!(
+            msg.contains("同一题库") && msg.contains("内部"),
+            "同库内重复必须明确说「同一题库内部」：{msg}"
+        );
+        assert!(
+            !msg.contains("不同题库"),
+            "同库内重复不能误导成跨库撞车：{msg}"
+        );
+    }
+
+    /// P1-7 端到端：同库两 section 的清单必须真的能打包，且学生端抽题不重复。
+    ///
+    /// 旧实现会在 `build_payload_with_options` 开头就报「题库引用出现重复题目 ID」，
+    /// 管理端 Python 校验却放行 —— 教师看到「检查通过」后打包失败。
+    #[test]
+    fn build_payload_accepts_same_bank_in_two_sections() {
+        use crate::model::{Section, StudentReviewPolicy};
+        let mut math = bank("math", 4);
+        math.pick = 2;
+        for q in &mut math.questions {
+            q.difficulty = Some(1);
+        }
+        let session = Session {
+            session_id: 5,
+            start: "2026-12-20T09:00:00+08:00".into(),
+            end: "2026-12-20T11:00:00+08:00".into(),
+            students: vec![2021001],
+            exams: Vec::new(),
+            sections: vec![
+                Section {
+                    section_id: "s1".into(),
+                    title: "第1大题".into(),
+                    file: "math.json".into(),
+                    count: 2,
+                    difficulty: 1,
+                    parts: Vec::new(),
+                },
+                Section {
+                    section_id: "s2".into(),
+                    title: "第2大题".into(),
+                    file: "math.json".into(),
+                    count: 2,
+                    difficulty: 1,
+                    parts: Vec::new(),
+                },
+            ],
+        };
+        let payload = build_payload_with_options(
+            &master(),
+            std::slice::from_ref(&math),
+            std::slice::from_ref(&session),
+            SALT,
+            kdf(),
+            true,
+            None,
+            None,
+            StudentReviewPolicy::None,
+            true,
+        )
+        .expect("同库两 section 必须能打包（P1-7）");
+
+        let unlocked = unlock(&payload, 2021001, 5)
+            .expect("解锁信封")
+            .expect("学生应在名单里");
+        let data =
+            decrypt_data(&unlocked.session_secret, SALT, &unlocked.data_ct).expect("解密题库");
+        let paper = crate::picker::generate_paper_sections(
+            2021001,
+            5,
+            SALT,
+            &data.banks,
+            &unlocked.sections,
+        )
+        .expect("同库两 section 应能抽题");
+        assert_eq!(paper.sections.len(), 2);
+        let mut ids = std::collections::HashSet::new();
+        for sec in &paper.sections {
+            assert_eq!(sec.items.len(), 2, "每个大题各 2 题");
+            for item in &sec.items {
+                assert!(ids.insert(item.id.clone()), "跨大题不得重复抽同一题");
+            }
+        }
+        assert_eq!(ids.len(), 4);
     }
 
     #[test]

@@ -103,14 +103,27 @@ enum Cmd {
     /// 检查学生端模板（stub）能否用于发布（发布链门禁用）
     ///
     /// 退出码：0 = 可作发布模板（`EXAMKEY:PLAIN` 且未打包）；
-    /// 2 = **不可用**（内嵌了 K_manifest 的 `EXAMKEY:EMBEDDED`，或本身已是打包好的
-    /// 学生端——包括末尾被截断的旧包）；
+    /// 2 = **不可用**（内嵌了 K_manifest 的 `EXAMKEY:EMBEDDED`、本身已是打包好的
+    /// 学生端——包括末尾被截断的旧包；或加了 `--require-capture-guard` 但缺
+    /// `EES-CAPABILITY:capture-guard-v1` 能力标记）；
     /// 3 = 无法确认（没有本项目标记：陌生 exe / 旧版 / AppImage 内容被压缩）。
     /// 发布脚本应按「0 通过，2 拒绝；3 由脚本按产物来源决定」使用。
     CheckStub {
         /// 待检查的 stub / stub-template 文件
         #[arg(long)]
         stub: PathBuf,
+        /// 要求 stub 带截屏防护能力标记（v1.11+）。
+        ///
+        /// P2：默认行为保持兼容（PLAIN 即 0），但发布链若把 `check-stub` 当闸门，
+        /// 旧版 client（有 PLAIN、无能力标记）会被判「可作发布模板」，而同一个文件
+        /// 交给 `build`（默认开防护）会被硬拒——两道门禁自相矛盾。加本开关后，
+        /// 缺能力标记一律返回 2（拒绝），AppImage 这种静态扫描读不到标记的也拒绝
+        /// （由脚本按产物来源另行放行）。
+        #[arg(long)]
+        require_capture_guard: bool,
+        /// 输出机器可读 JSON（供发布脚本解析，不依赖人类文案）。
+        #[arg(long)]
+        json: bool,
     },
     /// 解密并校验学生答题卡（教师用）
     VerifyAnswerSheet {
@@ -143,8 +156,12 @@ enum Cmd {
     ExportPins {
         #[arg(long)]
         package: PathBuf,
+        /// 输出 CSV（不能与 `--package` 同路径；已存在时必须加 --force）
         #[arg(long)]
         out: PathBuf,
+        /// 允许覆盖已存在的输出文件（与 `build --out` 同一语义）。
+        #[arg(long)]
+        force: bool,
         #[arg(long)]
         master_file: Option<PathBuf>,
     },
@@ -183,20 +200,34 @@ enum Cmd {
 /// 以普通 `String` 长驻内存，进程崩溃且系统开启 WER LocalDumps/全内存转储时，
 /// dump 文件里可能包含 master。AGENTS §5 的「master 不进 argv/日志/子进程输出」
 /// 不覆盖崩溃转储，这里补上内存侧的收口。
+///
+/// **口径如实**：这减少可被转储命中的窗口，不保证彻底——
+/// `EXAM_MASTER` 在进程环境块里的副本无法清零，`std::env::var_os` 返回的
+/// `OsString` 也由系统/标准库管理。能清的只有我们复制出来的那份。
 fn resolve_master(master_file: Option<PathBuf>) -> Result<zeroize::Zeroizing<String>> {
     if let Some(path) = master_file {
         // 密钥文件是教师自己给的 64-hex 小文件，但读取同样走大小上限，
         // 防止误把大文件/日志当成 keyfile 读进内存（P3-4）。
         let bytes = container::read_file_capped(&path, container::MAX_SMALL_TEXT_BYTES, "主密钥")
             .with_context(|| format!("读取密钥文件 {}", path.display()))?;
+        // from_utf8 直接**移动** Vec 的分配，不再额外复制一份明文缓冲区。
         let text = String::from_utf8(bytes)
             .with_context(|| format!("密钥文件 {} 不是 UTF-8 文本", path.display()))?;
+        // P3：顺带剥掉 Windows 记事本常见的 UTF-8 BOM（否则 hex 解码报
+        // `Odd number of digits`，教师完全不知道原因）。
+        let text = strip_bom(&text);
         return Ok(zeroize::Zeroizing::new(text.trim().to_string()));
     }
-    if let Ok(v) = std::env::var("EXAM_MASTER")
-        && !v.trim().is_empty()
-    {
-        return Ok(zeroize::Zeroizing::new(v.trim().to_string()));
+    // P3：`std::env::var` 会先复制一份普通 `String` 再交给我们；用 `var_os`
+    // 借出系统持有的值，只复制一份到 `Zeroizing`。环境块本身的副本无法清零。
+    if let Some(raw) = std::env::var_os("EXAM_MASTER") {
+        let Some(raw) = raw.to_str() else {
+            anyhow::bail!("环境变量 EXAM_MASTER 不是合法 UTF-8 文本（应为 64 位十六进制字符）");
+        };
+        let trimmed = strip_bom(raw).trim();
+        if !trimmed.is_empty() {
+            return Ok(zeroize::Zeroizing::new(trimmed.to_string()));
+        }
     }
     anyhow::bail!("缺少主密钥：请用 --master-file 或环境变量 EXAM_MASTER 提供")
 }
@@ -511,40 +542,85 @@ fn review_paper(
     Ok(())
 }
 
-/// 用包内数据重算这名学生的试卷，核对指纹与题目列表。
+/// 预读并解好 header 的考试包。
 ///
-/// **不经过时间门禁**：教师校验发生在考试结束之后，门禁必然已经关闭。
-/// 这段逻辑只存在于 builder（教师工具），绝不能进学生端——否则等于给门禁开后门。
-fn check_binding(
-    package: &std::path::Path,
+/// P3：`verify-receipts --package` 旧实现对每张 `.eea` 都重新读整个包、重新解
+/// header、重新解 PIN 表——O(N × 包大小) 的 I/O 与 N 次 AES 解密。1000 人的场次
+/// 意味着同量级 100 GB 读取。现在只读/解一次，循环里复用。
+struct LoadedPackage {
+    bytes: Vec<u8>,
+    header: container::Header,
+    k_manifest: [u8; 32],
+    pins: Option<std::collections::HashMap<(u32, u64), String>>,
+    /// `blob_area` 在 `bytes` 里的绝对偏移与 payload 结束位置。
+    blob_off: usize,
+    payload_end: usize,
+    salt: Vec<u8>,
+}
+
+impl LoadedPackage {
+    fn load(
+        package: &std::path::Path,
+        master: &[u8; 32],
+        k_manifest: &[u8; 32],
+    ) -> Result<LoadedPackage> {
+        let bytes =
+            container::read_file_capped(package, container::MAX_PACKAGE_FILE_BYTES, "考试包")
+                .with_context(|| format!("读取包 {} 失败", package.display()))?;
+        let payload = container::extract_payload(&bytes).context("包里没有 payload")?;
+        let (header, _) = container::parse_header(payload, k_manifest)
+            .context("解析 header 失败（包与主密钥不匹配？）")?;
+        let payload_off = bytes.len() - 16 - payload.len();
+        // `parse_header` 已校验 16 + header_len + 4 + key_len 落在 payload 内，
+        // 这里重算 blob 相对偏移（避免保存指向已移动 Vec 的切片）。
+        let header_len = u32::from_le_bytes(payload[12..16].try_into().expect("4 字节")) as usize;
+        let key_off = 16 + header_len;
+        let key_len =
+            u32::from_le_bytes(payload[key_off..key_off + 4].try_into().expect("4 字节")) as usize;
+        let blob_off = payload_off + key_off + 4 + key_len;
+        let payload_end = payload_off + payload.len();
+        let salt = hex::decode(&header.salt).context("header.salt 不是 hex")?;
+        let pins = container::decrypt_pins(master, &header).context("解密 PIN 表")?;
+        Ok(LoadedPackage {
+            bytes,
+            header,
+            k_manifest: *k_manifest,
+            pins,
+            blob_off,
+            payload_end,
+            salt,
+        })
+    }
+
+    fn blob(&self) -> &[u8] {
+        &self.bytes[self.blob_off..self.payload_end]
+    }
+}
+
+/// 用包内数据重算这名学生的试卷，核对指纹与题目列表（包已预先读/解好）。
+fn check_binding_loaded(
+    loaded: &LoadedPackage,
     sheet: &common::answer_sheet::AnswerSheet,
-    k_manifest: &[u8; 32],
-    master: &[u8; 32],
 ) -> Result<bool> {
     use common::picker;
 
-    let bytes = container::read_file_capped(package, container::MAX_PACKAGE_FILE_BYTES, "考试包")
-        .with_context(|| format!("读取包 {} 失败", package.display()))?;
-    let payload = container::extract_payload(&bytes).context("包里没有 payload")?;
-    let (header, blob) = container::parse_header(payload, k_manifest)
-        .context("解析 header 失败（包与主密钥不匹配？）")?;
-    let salt = hex::decode(&header.salt).context("header.salt 不是 hex")?;
-    let session = header
+    let session = loaded
+        .header
         .sessions
         .iter()
         .find(|s| s.session_id == sheet.session_id)
         .with_context(|| format!("包内没有场次 {}", sheet.session_id))?;
-    let pins = container::decrypt_pins(master, &header).context("解密 PIN 表")?;
-    let pin = pins
+    let pin = loaded
+        .pins
         .as_ref()
         .and_then(|m| m.get(&(sheet.session_id, sheet.student_id)))
         .map(String::as_str);
     let unlocked = container::try_unlock_session_with_pin(
         session,
-        &header,
-        blob,
+        &loaded.header,
+        loaded.blob(),
         sheet.student_id,
-        &salt,
+        &loaded.salt,
         pin,
     )
     .context("解锁信封失败")?
@@ -554,7 +630,7 @@ fn check_binding(
             sheet.student_id, sheet.session_id
         )
     })?;
-    let data = container::decrypt_data(&unlocked.session_secret, &salt, &unlocked.data_ct)
+    let data = container::decrypt_data(&unlocked.session_secret, &loaded.salt, &unlocked.data_ct)
         .context("解密题库失败")?;
     // 必须与学生端完全一致：旧包（无 sections）走平均难度；
     // v6 单层大题走 sections；v7 两层大题走 parts。
@@ -564,7 +640,7 @@ fn check_binding(
         picker::generate_paper_ranged(
             sheet.student_id,
             unlocked.session_id,
-            &salt,
+            &loaded.salt,
             &data.banks,
             |exam_id, fallback| (data.pick_for(exam_id, fallback), data.range_for(exam_id)),
         )
@@ -573,7 +649,7 @@ fn check_binding(
         picker::generate_paper_parts(
             sheet.student_id,
             unlocked.session_id,
-            &salt,
+            &loaded.salt,
             &data.banks,
             &unlocked.sections,
         )
@@ -582,7 +658,7 @@ fn check_binding(
         picker::generate_paper_sections(
             sheet.student_id,
             unlocked.session_id,
-            &salt,
+            &loaded.salt,
             &data.banks,
             &unlocked.sections,
         )
@@ -600,11 +676,85 @@ fn check_binding(
     Ok(qids == sheet.qids)
 }
 
+/// 用包内数据重算这名学生的试卷，核对指纹与题目列表。
+///
+/// **不经过时间门禁**：教师校验发生在考试结束之后，门禁必然已经关闭。
+/// 这段逻辑只存在于 builder（教师工具），绝不能进学生端——否则等于给门禁开后门。
+fn check_binding(
+    package: &std::path::Path,
+    sheet: &common::answer_sheet::AnswerSheet,
+    k_manifest: &[u8; 32],
+    master: &[u8; 32],
+) -> Result<bool> {
+    let loaded = LoadedPackage::load(package, master, k_manifest)?;
+    check_binding_loaded(&loaded, sheet)
+}
+
+/// 把路径转成可比较的绝对路径（不存在时按当前目录拼接）。
+///
+/// 不做符号链接解析：这里防的是「同一次命令里输入=输出」的手误，不是安全边界。
+fn abs_for_compare(path: &std::path::Path) -> std::path::PathBuf {
+    path.canonicalize().unwrap_or_else(|_| {
+        std::env::current_dir()
+            .unwrap_or_else(|_| std::path::PathBuf::from("."))
+            .join(path)
+    })
+}
+
+/// 写输出前的统一保护（与 `build --out` 同一语义）：
+///
+/// 1. 输出不能与任一**输入**同路径——否则一次手误就把考试包/清单/密钥覆盖掉
+///    （P2 实测：`export-pins --out` 误填成包名，1251 B 的包被 38 B CSV 静默替换）；
+/// 2. 目标已存在时必须显式 `--force`，否则拒绝并给可行动提示。
+fn ensure_safe_output(
+    output: &std::path::Path,
+    force: bool,
+    label: &str,
+    inputs: &[(&str, &std::path::Path)],
+) -> Result<()> {
+    let output_abs = abs_for_compare(output);
+    for (input_label, input) in inputs {
+        anyhow::ensure!(
+            output_abs != abs_for_compare(input),
+            "{label} 输出路径不能与 {input_label} 相同：{}\n\
+             这会把输入文件原地覆盖掉（不可恢复），已拒绝；请换一个输出路径。",
+            output.display()
+        );
+    }
+    if output.exists() && !force {
+        anyhow::bail!(
+            "输出文件已存在：{}\n\
+             加 --force 覆盖，或换一个文件名。\n\
+             （直接覆盖会让人分不清手里的是哪一次导出的产物。）",
+            output.display()
+        );
+    }
+    Ok(())
+}
+
+/// 去掉 UTF-8 BOM（`\u{FEFF}`）。
+///
+/// Windows 记事本「UTF-8 with BOM」是教师最常见的保存格式。管理端 Python 侧用
+/// `utf-8-sig` 能吃 BOM，Rust 侧若不去掉，`serde_json` 报 `expected value at line
+/// 1 column 1`、`hex::decode` 报 `Odd number of digits`——教师完全不知道下一步。
+/// 同一个仓库两端行为必须一致（P3）。
+fn strip_bom(text: &str) -> &str {
+    text.strip_prefix('\u{FEFF}').unwrap_or(text)
+}
+
 fn export_pins(
     package: &std::path::Path,
     out: &std::path::Path,
+    force: bool,
     master_file: Option<PathBuf>,
 ) -> Result<()> {
+    // P2：先做输出保护再读包——误把包名填成 --out 时必须直接拒绝，
+    // 而不是读完包后把包覆盖成 CSV。
+    let mut inputs: Vec<(&str, &std::path::Path)> = vec![("考试包 --package", package)];
+    if let Some(master) = master_file.as_deref() {
+        inputs.push(("主密钥文件 --master-file", master));
+    }
+    ensure_safe_output(out, force, "PIN 表", &inputs)?;
     let master_hex = resolve_master(master_file)?;
     let master = crypto::master_from_hex(&master_hex).context("解析主密钥")?;
     let bytes = container::read_file_capped(package, container::MAX_PACKAGE_FILE_BYTES, "考试包")
@@ -650,8 +800,12 @@ fn main() -> Result<()> {
             println!("{key}");
             eprintln!("请立即把该密钥存入密码管理器；不要写入任何文件或提交进 git。");
         }
-        Cmd::CheckStub { stub } => {
-            let code = check_stub(&stub)?;
+        Cmd::CheckStub {
+            stub,
+            require_capture_guard,
+            json,
+        } => {
+            let code = check_stub(&stub, require_capture_guard, json)?;
             std::process::exit(code);
         }
         Cmd::VerifyAnswerSheet {
@@ -716,9 +870,10 @@ fn main() -> Result<()> {
         Cmd::ExportPins {
             package,
             out,
+            force,
             master_file,
         } => {
-            export_pins(&package, &out, master_file)?;
+            export_pins(&package, &out, force, master_file)?;
         }
         Cmd::Verify {
             package,
@@ -814,8 +969,8 @@ fn load_banks(dir: &std::path::Path, files: &[String]) -> Result<Vec<ExamBank>> 
                 path.display()
             )
         })?;
-        let mut bank: ExamBank =
-            serde_json::from_str(&text).with_context(|| format!("解析题库 {}", path.display()))?;
+        let mut bank: ExamBank = serde_json::from_str(strip_bom(&text))
+            .with_context(|| format!("解析题库 {}", path.display()))?;
         bank.normalize_qtypes();
         bank.validate()
             .map_err(|e| anyhow::anyhow!("题库 {f} 校验失败: {e}"))?;
@@ -854,8 +1009,13 @@ struct BuildRequest {
 /// `scripts/check-release-hygiene.sh` 会用 `git check-ignore` 自检；
 /// 新增同类输出名时必须同步 `.gitignore`，否则教师 `git add -A` 会把密钥/名册提交进公开仓库。
 ///
-/// Unix 上额外收窄到 0600；Windows 侧暂未做 DACL 收紧（R2-N2，跨平台 `secure_fs`
-/// 统一实现属后续加固项），调用方不要把文件输出到共享目录。
+/// P3：`OpenOptions::mode(0o600)` **只对新建文件生效**——目标已存在且被别的工具
+/// 建成了 0644 时，再写还是 0644（同机其他用户可读 PIN → 可冒名登录）。
+/// 旧实现只在 `emit_keyfile` 分支里补了一次 chmod，PIN 表两条路径都没有。
+/// 现在统一在写完收窄一次，所有敏感输出一个语义。
+///
+/// Windows 侧没有 POSIX mode，也不做 DACL 收紧（R2-N2，`secure_fs` 统一实现属
+/// 后续加固项）；调用方不要把文件输出到共享目录。
 fn write_private(path: &std::path::Path, data: &[u8]) -> Result<()> {
     use std::io::Write;
     let mut opts = std::fs::OpenOptions::new();
@@ -870,6 +1030,22 @@ fn write_private(path: &std::path::Path, data: &[u8]) -> Result<()> {
         .with_context(|| format!("写入 {}", path.display()))?;
     f.write_all(data)
         .with_context(|| format!("写入 {}", path.display()))?;
+    drop(f);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perm = std::fs::metadata(path)
+            .with_context(|| format!("读取 {} 权限失败", path.display()))?
+            .permissions();
+        perm.set_mode(0o600);
+        if let Err(e) = std::fs::set_permissions(path, perm) {
+            // 收窄失败不阻断打包（文件已经写出去了），但必须让教师知道。
+            eprintln!(
+                "⚠ 警告：无法把 {} 的权限收紧到 0600（{e}）；请确认它不在共享目录里。",
+                path.display()
+            );
+        }
+    }
     Ok(())
 }
 
@@ -880,6 +1056,40 @@ fn write_private(path: &std::path::Path, data: &[u8]) -> Result<()> {
 /// 不必真的打一个包。
 fn effective_capture_guard(manifest_value: bool, flag: Option<bool>) -> bool {
     flag.unwrap_or(manifest_value)
+}
+
+/// 构建期信封生成的并行度：`min(rayon 线程数, 信封数)`。
+///
+/// P2 根因：旧实现用 `available_parallelism()` 估并行度，但真正并行的是 rayon 的
+/// `par_iter`，而 rayon 线程数可被 `RAYON_NUM_THREADS` 覆盖：
+///
+/// - env 调大 ⇒ 实际峰值超过预算却按 CPU 数估 ⇒ OOM 保护被绕过；
+/// - env 调小 ⇒ 仍按 CPU 数误拒，教师照建议设置后依然失败。
+///
+/// 所以这里与 rayon 读同一个环境变量。取值语义与 rayon 一致：
+/// 0 / 非法值回落到默认并行度（可用核数）。
+///
+/// 信封数取 `total_envelopes`（总信封数）是保守上界：场次是串行 `for` 循环，
+/// 真正同时生成的信封不会超过它，按它估不会低估峰值。
+fn effective_parallelism(
+    rayon_num_threads: Option<&str>,
+    available_parallelism: usize,
+    total_envelopes: usize,
+) -> usize {
+    let rayon_threads = rayon_num_threads
+        .and_then(|raw| raw.trim().parse::<usize>().ok())
+        .filter(|n| *n > 0)
+        .unwrap_or(available_parallelism);
+    rayon_threads.max(1).min(total_envelopes.max(1))
+}
+
+/// 从真实环境读取并行度（`RAYON_NUM_THREADS` 优先，其次可用核数）。
+fn build_parallelism(total_envelopes: usize) -> usize {
+    let env_value = std::env::var("RAYON_NUM_THREADS").ok();
+    let available = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+    effective_parallelism(env_value.as_deref(), available, total_envelopes)
 }
 
 fn build(req: BuildRequest) -> Result<()> {
@@ -901,30 +1111,43 @@ fn build(req: BuildRequest) -> Result<()> {
 
     // 输出/输入路径冲突保护：否则 `--emit-pins` 可以覆盖 exe，或 `--out`
     // 覆盖 manifest/stub，导致“打包成功但文件被 CSV/密钥覆盖”。
-    let abs = |p: &std::path::Path| -> std::path::PathBuf {
-        p.canonicalize().unwrap_or_else(|_| {
-            std::env::current_dir()
-                .unwrap_or_else(|_| std::path::PathBuf::from("."))
-                .join(p)
-        })
-    };
+    let abs = abs_for_compare;
     let out_abs = abs(&out_path);
-    let mut protected: Vec<(&str, &std::path::Path)> = vec![
+    for (label, p) in [
         ("manifest", manifest_path.as_path()),
         ("stub", stub_path.as_path()),
-    ];
-    if let Some(p) = emit_pins.as_deref() {
-        protected.push(("emit-pins", p));
-    }
-    if let Some(p) = emit_keyfile.as_deref() {
-        protected.push(("emit-keyfile", p));
-    }
-    for (label, p) in protected {
+    ] {
         anyhow::ensure!(
             out_abs != abs(p),
             "输出路径不能与 {label} 相同：{}",
             out_path.display()
         );
+    }
+    // P2/P3：敏感输出（PIN 表 / K_manifest）此前**没有任何保护**——不查同路径、
+    // 不要求 --force，直接 truncate 覆盖。一次手误就能把 manifest/stub/输出包
+    // 换成几十字节文本，且退出码还是 0。这里统一套用 `build --out` 的语义：
+    // 不能与任一输入同路径；目标已存在必须 --force。
+    let input_files: Vec<(&str, &std::path::Path)> = vec![
+        ("输出包 --out", out_path.as_path()),
+        ("manifest", manifest_path.as_path()),
+        ("stub", stub_path.as_path()),
+    ];
+    if let (Some(pins), Some(keyfile)) = (emit_pins.as_deref(), emit_keyfile.as_deref()) {
+        anyhow::ensure!(
+            abs(pins) != abs(keyfile),
+            "--emit-pins 与 --emit-keyfile 不能是同一个文件（会互相覆盖）：{}",
+            pins.display()
+        );
+    }
+    if let Some(p) = emit_pins.as_deref() {
+        ensure_safe_output(p, force, "PIN 表（--emit-pins）", &input_files)?;
+    }
+    if let Some(p) = emit_keyfile.as_deref() {
+        let mut inputs = input_files.clone();
+        if let Some(pins) = emit_pins.as_deref() {
+            inputs.push(("PIN 表 --emit-pins", pins));
+        }
+        ensure_safe_output(p, force, "K_manifest（--emit-keyfile）", &inputs)?;
     }
     // P3-4：清单也是外部来源（管理端导出/手工清单），读取前限大小。
     let manifest_bytes =
@@ -932,7 +1155,10 @@ fn build(req: BuildRequest) -> Result<()> {
             .with_context(|| format!("读取清单 {}", manifest_path.display()))?;
     let manifest_text = String::from_utf8(manifest_bytes)
         .with_context(|| format!("清单 {} 不是 UTF-8 文本", manifest_path.display()))?;
-    let manifest: Manifest = serde_json::from_str(&manifest_text).context("解析 manifest")?;
+    // P3：Windows 记事本「UTF-8 with BOM」是教师最常见的保存格式；管理端 Python
+    // 用 utf-8-sig 能吃，Rust 侧不去掉就会报 `expected value at line 1 column 1`。
+    let manifest: Manifest =
+        serde_json::from_str(strip_bom(&manifest_text)).context("解析 manifest")?;
 
     // 构建期校验：场次引用的题库文件必须存在，且抽题数不能超过题量。
     // 这类错误必须在打包时就炸，绝不能留到考场上。
@@ -940,6 +1166,16 @@ fn build(req: BuildRequest) -> Result<()> {
     // P3-10：master 已转成 32 字节 `Zeroizing`，hex 字符串立即清零，不再长驻内存。
     drop(master_hex);
     let salt = hex::decode(&manifest.salt).context("manifest.salt 必须是 hex")?;
+    // P3：argon2 的硬下限是 8 字节 salt。弱参数分支只警告、不校验长度，
+    // 于是 `--allow-weak-kdf` + salt="00" 会先打印「开始打包」再以英文
+    // `salt is too short` 失败；教师既看不懂也不知道改哪里。前置成中文校验。
+    anyhow::ensure!(
+        salt.len() >= 8,
+        "manifest.salt 太短：{} 字节（至少 8 字节 = 16 个十六进制字符；生产要求 {} 字节 = 32 个十六进制字符）。\n\
+         请修改清单里的 salt 后重新打包。",
+        salt.len(),
+        crypto::KdfParams::PROD_MIN_SALT_LEN
+    );
 
     // 生产强度校验：管理端有同样的下限，但 `--manifest` 是文档化的官方
     // 用法，手工写清单会完全绕过 Python 校验。弱参数的包能被正常构建，
@@ -969,6 +1205,69 @@ fn build(req: BuildRequest) -> Result<()> {
             );
         }
     }
+    // stub 是教师指定的文件：读之前先限大小（P3-4），再用统一 API 判密钥状态（S-P2-2）。
+    //
+    // **顺序很重要**：stub 的所有硬拒绝（已打包 / 内嵌密钥 / 旧版不支持截屏防护）
+    // 都排在「⏳ 开始打包」与任何 Argon2 信封生成**之前**。旧实现只在这里查密钥
+    // 标记，`looks_already_packed` 直到最后 append payload 才执行——误把上一场
+    // 成品当模板时，先花几分钟/十几分钟生成几万个信封，最后一步才报错（P3）。
+    let stub = container::read_file_capped(&stub_path, container::MAX_PACKAGE_FILE_BYTES, "stub")
+        .with_context(|| format!("读取 stub {}", stub_path.display()))?;
+    if container::looks_already_packed(&stub) {
+        anyhow::bail!(
+            "stub 本身已经是打包好的学生端（检测到已内嵌的 payload，文件尾部可能是 EXAMTAIL）：{}\n\
+             请用未打包的 stub-template.exe 作为模板；\
+             把已打包的 exe（包括末尾被截断的旧包）当模板会把上一场的数据一起打进新包。",
+            stub_path.display()
+        );
+    }
+    let stub_state = container::stub_key_state(&stub);
+    // S-P2-2：**默认拒绝内嵌了 K_manifest 的学生端当模板**。
+    //
+    // 为什么：编译期嵌了密钥的 client 只对「同一把 K_manifest」的包有效；教师拿它
+    // 复用打另一场包，学生会全部报「编译期嵌入的 K_manifest 与包内嵌的不一致」；
+    // 若它嵌入的是真实密钥，还可能被当发布模板发出去（泄漏 K_manifest）。
+    // 历史流程（`--emit-keyfile` → EXAM_KEYFILE 编译）确有需要的人，用
+    // `--allow-embedded-stub` 显式放行（必须是同一把密钥）。
+    if stub_state == container::StubKeyState::Embedded {
+        if !allow_embedded_stub {
+            anyhow::bail!(
+                "stub 内嵌了 K_manifest（EXAMKEY:EMBEDDED），不能当模板：{}\n\
+                 模板必须是**未内嵌的 stub-template**（发布包里的 stub-template.exe）；\
+                 用内嵌密钥的学生端打另一场的包，学生机会全部报\
+                 「编译期嵌入的 K_manifest 与包内嵌的不一致」，\
+                 而把它作为发布模板还会泄漏 K_manifest。\n\
+                 如果你确认这把编译期密钥与本包的 K_manifest 一致（例如刚用同一 master \
+                 的 --emit-keyfile 构建），可加 --allow-embedded-stub 显式放行。",
+                stub_path.display()
+            );
+        }
+        // P3：放行不是「已验证」。builder 无法从混淆后的二进制里取出编译期密钥，
+        // 必须把「没校验」和失败后果说出来，不能让维护者以为已经确认过。
+        println!("{}", embedded_stub_allow_warning(&stub_path));
+    }
+    let stub_kind = classify_stub(&stub);
+    // 旧 stub（本项目 client 产物、但没有 v1.11 能力标记）不认识包里的
+    // `capture_guard` 字段：勾了「禁止截屏」也静默不生效，老师会拿到一个
+    // 「看起来开了、实际没开」的包。这里在打包期就拒绝，并且错误里给出两条
+    // 可操作出路（换 stub / 显式关闭）。
+    //
+    // **只拦「本项目旧 client」**：完全陌生的 exe 保持原来的「警告并继续」语义
+    // （`scripts/verify-embed.sh` 有既有用例依赖它），否则等于回归了仓库验收脚本。
+    let capture_guard_on = effective_capture_guard(manifest.capture_guard, capture_guard);
+    if capture_guard_on && stub_kind == StubKind::LegacyClient {
+        anyhow::bail!(
+            "学生端 stub 不支持截屏防护（需 v1.11+），拒绝在「禁止截屏」开启时打包：{}\n\
+             这个 stub 是本项目的旧版学生端（< v1.11）：包里写入了防护策略，但它会忽略，\
+             现场表现为「勾了禁止截屏、学生照样能截屏/录屏」。\n\
+             解决办法：\n\
+             ① 换用 v1.11 及以上学生端作为 stub（发布包里的 stub-template.exe）；\n\
+             ② 若确实需要关闭防护（例如远程录屏巡考），显式加 --no-capture-guard 重新打包。",
+            stub_path.display()
+        );
+    }
+    manifest.time.validate().map_err(anyhow::Error::msg)?;
+
     // 清单自身校验（时间窗倒挂、重复学号、场次编号重复）。
     // build_payload 内部也会做，这里提前给出带上下文的报错。
     container::validate_sessions(&manifest.sessions).context("清单校验失败")?;
@@ -1069,12 +1368,10 @@ fn build(req: BuildRequest) -> Result<()> {
 
     // P3-5：信封是并行生成的，**每个线程一份 Argon2 工作内存**（≈ m_cost KiB）。
     // m_cost 上限 1 GiB 是为了兼容包内参数，但「1 GiB × 20 线程 ≈ 20 GiB」会让
-    // 教师机 OOM。构建前按实际并行度（可用核数 与 信封数 取小）估峰值并做预算检查；
-    // 读取包内 header 时仍只按 KdfParams::validate 的范围校验（旧包不能因构建机内存被拒）。
-    let parallel_threads = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1)
-        .min(total_envelopes.max(1));
+    // 教师机 OOM。构建前按**真实并行度**（rayon 线程数，尊重 RAYON_NUM_THREADS）
+    // 估峰值并做预算检查；读取包内 header 时仍只按 KdfParams::validate 的范围校验
+    // （旧包不能因构建机内存被拒）。
+    let parallel_threads = build_parallelism(total_envelopes);
     crypto::check_build_kdf_budget(manifest.kdf, parallel_threads).map_err(anyhow::Error::msg)?;
 
     if total_envelopes > 0 {
@@ -1082,12 +1379,13 @@ fn build(req: BuildRequest) -> Result<()> {
         // 估算值经常与实际差数倍，给错误数字比不给更糟。
         // 只报"单价 × 数量"，管理员自己就能判断量级。
         println!(
-            "⏳ 开始打包：{} 个场次，{} 个学生信封，Argon2id(m={}KiB, t={}, p={})，并行生成",
+            "⏳ 开始打包：{} 个场次，{} 个学生信封，Argon2id(m={}KiB, t={}, p={})，并行生成（{} 线程）",
             manifest.sessions.len(),
             total_envelopes,
             manifest.kdf.m_cost,
             manifest.kdf.t_cost,
-            manifest.kdf.p_cost
+            manifest.kdf.p_cost,
+            parallel_threads
         );
         println!("   参考：m=65536/t=3 时单次约 91ms；缓存命中前请耐心等待，不要中断。");
     }
@@ -1110,50 +1408,6 @@ fn build(req: BuildRequest) -> Result<()> {
         None
     };
 
-    manifest.time.validate().map_err(anyhow::Error::msg)?;
-    let capture_guard_on = effective_capture_guard(manifest.capture_guard, capture_guard);
-    // stub 是教师指定的文件：读之前先限大小（P3-4），再用统一 API 判密钥状态（S-P2-2）。
-    let stub = container::read_file_capped(&stub_path, container::MAX_PACKAGE_FILE_BYTES, "stub")
-        .with_context(|| format!("读取 stub {}", stub_path.display()))?;
-    let stub_state = container::stub_key_state(&stub);
-    // S-P2-2：**默认拒绝内嵌了 K_manifest 的学生端当模板**。
-    //
-    // 为什么：编译期嵌了密钥的 client 只对「同一把 K_manifest」的包有效；教师拿它
-    // 复用打另一场包，学生会全部报「编译期嵌入的 K_manifest 与包内嵌的不一致」；
-    // 若它嵌入的是真实密钥，还可能被当发布模板发出去（泄漏 K_manifest）。
-    // 历史流程（`--emit-keyfile` → EXAM_KEYFILE 编译）确有需要的人，用
-    // `--allow-embedded-stub` 显式放行（必须是同一把密钥）。
-    if stub_state == container::StubKeyState::Embedded && !allow_embedded_stub {
-        anyhow::bail!(
-            "stub 内嵌了 K_manifest（EXAMKEY:EMBEDDED），不能当模板：{}\n\
-             模板必须是**未内嵌的 stub-template**（发布包里的 stub-template.exe）；\
-             用内嵌密钥的学生端打另一场的包，学生机会全部报\
-             「编译期嵌入的 K_manifest 与包内嵌的不一致」，\
-             而把它作为发布模板还会泄漏 K_manifest。\n\
-             如果你确认这把编译期密钥与本包的 K_manifest 一致（例如刚用同一 master \
-             的 --emit-keyfile 构建），可加 --allow-embedded-stub 显式放行。",
-            stub_path.display()
-        );
-    }
-    let stub_kind = classify_stub(&stub);
-    // 旧 stub（本项目 client 产物、但没有 v1.11 能力标记）不认识包里的
-    // `capture_guard` 字段：勾了「禁止截屏」也静默不生效，老师会拿到一个
-    // 「看起来开了、实际没开」的包。这里在打包期就拒绝，并且错误里给出两条
-    // 可操作出路（换 stub / 显式关闭）。
-    //
-    // **只拦「本项目旧 client」**：完全陌生的 exe 保持原来的「警告并继续」语义
-    // （`scripts/verify-embed.sh` 有既有用例依赖它），否则等于回归了仓库验收脚本。
-    if capture_guard_on && stub_kind == StubKind::LegacyClient {
-        anyhow::bail!(
-            "学生端 stub 不支持截屏防护（需 v1.11+），拒绝在「禁止截屏」开启时打包：{}\n\
-             这个 stub 是本项目的旧版学生端（< v1.11）：包里写入了防护策略，但它会忽略，\
-             现场表现为「勾了禁止截屏、学生照样能截屏/录屏」。\n\
-             解决办法：\n\
-             ① 换用 v1.11 及以上学生端作为 stub（发布包里的 stub-template.exe）；\n\
-             ② 若确实需要关闭防护（例如远程录屏巡考），显式加 --no-capture-guard 重新打包。",
-            stub_path.display()
-        );
-    }
     let payload = container::build_payload_with_options(
         &master,
         &banks,
@@ -1276,17 +1530,9 @@ fn build(req: BuildRequest) -> Result<()> {
     // 输出 K_manifest，供学生端编译时嵌入（使其免输 master）。
     if let Some(path) = emit_keyfile {
         let k_manifest = container::manifest_key(&master);
+        // write_private 内部统一收窄权限（P3：旧实现只在本分支补 chmod，
+        // PIN 表路径没有，行为不一致）。
         write_private(&path, hex::encode(k_manifest).as_bytes())?;
-        // Unix 上收窄权限：默认 0644 会让同机其他用户读到 K_manifest。
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            if let Ok(meta) = std::fs::metadata(&path) {
-                let mut perm = meta.permissions();
-                perm.set_mode(0o600);
-                let _ = std::fs::set_permissions(&path, perm);
-            }
-        }
         println!("\n✔ 已输出 K_manifest 到 {}", path.display());
         println!("  （可选）用它重新编译学生端，可让密钥编译进 binary 而非包内：");
         println!("    $env:EXAM_KEYFILE = \"{}\"", path.display());
@@ -1363,6 +1609,21 @@ fn classify_stub(stub: &[u8]) -> StubKind {
     StubKind::Foreign
 }
 
+/// `--allow-embedded-stub` 放行时的风险提示文案（抽成函数以便单测）。
+///
+/// 必须明确说出「没有校验编译期密钥与本包是否一致」——P3 的问题是旧实现放行时
+/// **完全静默**，维护者会以为 builder 已经确认过一致性；一旦不一致，产物是
+/// 「全部学生解不开」的现场事故。
+fn embedded_stub_allow_warning(stub_path: &std::path::Path) -> String {
+    format!(
+        "⚠ 警告：已用 --allow-embedded-stub 放行内嵌 K_manifest 的 stub：{}\n\
+         builder **无法校验**它编译期嵌入的密钥与本包 K_manifest 是否一致；\n\
+         若不一致，全部学生会报「编译期嵌入的 K_manifest 与包内嵌的不一致」而打不开卷。\n\
+         仅在能确认这就是同一把密钥时（例如刚用同一 master 构建）才应使用本开关。",
+        stub_path.display()
+    )
+}
+
 /// 打包时给老师的 stub 身份提示（`None` = 本项目 client，无需提示）。
 fn stub_warning(kind: StubKind, stub_path: &std::path::Path) -> Option<String> {
     match kind {
@@ -1388,7 +1649,7 @@ fn stub_warning(kind: StubKind, stub_path: &std::path::Path) -> Option<String> {
 /// 这是给 `make-release-zip.sh`、`build_exe.py`、`verify-embed.sh`、发布预检用的
 /// **可复用闸门**：发布链在选模板前调用它，拒绝把内嵌真实 `K_manifest` 的学生端
 /// 或「本身已是打包好的学生端」当公开 Release 的 stub-template。
-/// 脚本侧按退出码判断（不解析人类文案）。
+/// 脚本侧按退出码判断（不解析人类文案；需要结构化输出时用 `--json`）。
 ///
 /// 判据：
 /// - **已打包优先**（`container::looks_already_packed`）：完整包（尾部 `EXAMTAIL`）
@@ -1396,48 +1657,117 @@ fn stub_warning(kind: StubKind, stub_path: &std::path::Path) -> Option<String> {
 ///   而打包文件的前半段仍可能是 PLAIN stub，所以必须在密钥状态之前判断；
 /// - `Plain`：`EXAMKEY:PLAIN` → 0；
 /// - `Embedded`：`EXAMKEY:EMBEDDED` → 2（**拒绝**）；
-/// - `Unknown`：AppImage（内容压缩）或非本项目产物 → 3，由脚本按产物来源决定。
-fn check_stub(path: &Path) -> Result<i32> {
+/// - `Unknown`：AppImage（内容压缩）或非本项目产物 → 3，由脚本按产物来源决定；
+/// - `--require-capture-guard`（P2）：凡缺 `EES-CAPABILITY:capture-guard-v1`
+///   能力标记（含 AppImage 静态扫描读不到的情况）→ 2。默认关，保持旧行为兼容。
+fn check_stub(path: &Path, require_capture_guard: bool, as_json: bool) -> Result<i32> {
     let bytes = container::read_file_capped(path, container::MAX_PACKAGE_FILE_BYTES, "stub")
         .with_context(|| format!("读取 stub {}", path.display()))?;
+    let packed = container::looks_already_packed(&bytes);
+    let key_state = container::stub_key_state(&bytes);
+    let kind = classify_stub(&bytes);
+    let capability = kind == StubKind::CurrentClient;
+
     // 已打包判断必须排在密钥标记之前：打包文件的 stub 前缀里仍有 EXAMKEY:PLAIN，
     // 先看密钥标记会把「拿旧包当模板」误判成可用模板。
-    if container::looks_already_packed(&bytes) {
-        eprintln!(
-            "✗ stub 本身已经是打包好的学生端（检测到已内嵌的 payload，文件尾部可能是 EXAMTAIL），\
-             不能作发布模板：{}\n\
-             模板必须是**未内嵌、未打包**的 stub-template；\
-             把已打包的 exe（包括末尾被截断的旧包）当模板会把上一场的数据一起打进新包。",
-            path.display()
-        );
-        return Ok(2);
-    }
-    match container::stub_key_state(&bytes) {
-        container::StubKeyState::Plain => {
-            println!(
-                "✔ stub 未内嵌密钥（EXAMKEY:PLAIN）、未打包，可作发布模板：{}",
+    let (code, message, stream_stderr) = if packed {
+        (
+            2,
+            format!(
+                "✗ stub 本身已经是打包好的学生端（检测到已内嵌的 payload，文件尾部可能是 EXAMTAIL），\
+                 不能作发布模板：{}\n\
+                 模板必须是**未内嵌、未打包**的 stub-template；\
+                 把已打包的 exe（包括末尾被截断的旧包）当模板会把上一场的数据一起打进新包。",
                 path.display()
-            );
-            Ok(0)
-        }
-        container::StubKeyState::Embedded => {
-            eprintln!(
+            ),
+            true,
+        )
+    } else if key_state == container::StubKeyState::Embedded {
+        (
+            2,
+            format!(
                 "✗ stub 内嵌了 K_manifest（EXAMKEY:EMBEDDED），不能作发布模板：{}\n\
                  模板必须是未内嵌的 stub-template；用内嵌真实密钥的学生端发版会把该场\
                  header/答题卡密钥一起公开。",
                 path.display()
-            );
-            Ok(2)
-        }
-        container::StubKeyState::Unknown => {
-            eprintln!(
+            ),
+            true,
+        )
+    } else if require_capture_guard && !capability {
+        let reason = match kind {
+            StubKind::CurrentClient => unreachable!("能力标记命中时 capability 为真"),
+            StubKind::UnverifiedAppImage => {
+                "它是 AppImage（内容被 squashfs 压缩），静态扫描读不到能力标记，无法确认"
+            }
+            StubKind::LegacyClient => {
+                "它是本项目的旧版学生端（< v1.11，有密钥状态标记但缺能力标记）"
+            }
+            StubKind::Foreign => "它没有本项目的能力标记（陌生 exe 或版本过旧）",
+        };
+        (
+            2,
+            format!(
+                "✗ stub 缺少截屏防护能力标记（{marker}）：{reason}：{}\n\
+                 加了 --require-capture-guard 时，模板必须带该标记（v1.11+）；\
+                 否则 build 在「禁止截屏」开启时会拒绝这个模板——发布链拿它作闸门会\
+                 放过一个必然打包失败的模板。请换用 v1.11+ 的 stub-template（发布包内的 stub-template.exe）。",
+                path.display(),
+                marker = STUB_CAPTURE_GUARD_MARKER,
+            ),
+            true,
+        )
+    } else if key_state == container::StubKeyState::Plain {
+        (
+            0,
+            format!(
+                "✔ stub 未内嵌密钥（EXAMKEY:PLAIN）、未打包，可作发布模板：{}",
+                path.display()
+            ),
+            false,
+        )
+    } else {
+        (
+            3,
+            format!(
                 "? 无法确认 stub 是否内嵌密钥（没有本项目标记：陌生 exe / 旧版 / AppImage）：{}\n\
                  发布链应确认它来自本仓库构建流水线，再决定是否放行。",
                 path.display()
-            );
-            Ok(3)
-        }
+            ),
+            true,
+        )
+    };
+
+    if as_json {
+        // 给发布脚本的结构化契约：退出码仍是权威，JSON 只提供原因分类。
+        println!(
+            "{}",
+            serde_json::json!({
+                "ok": code == 0,
+                "exit_code": code,
+                "stub": path.display().to_string(),
+                "packed": packed,
+                "key_state": match key_state {
+                    container::StubKeyState::Plain => "plain",
+                    container::StubKeyState::Embedded => "embedded",
+                    container::StubKeyState::Unknown => "unknown",
+                },
+                "capability": capability,
+                "stub_kind": match kind {
+                    StubKind::CurrentClient => "current_client",
+                    StubKind::UnverifiedAppImage => "unverified_appimage",
+                    StubKind::LegacyClient => "legacy_client",
+                    StubKind::Foreign => "foreign",
+                },
+                "require_capture_guard": require_capture_guard,
+                "message": message,
+            })
+        );
+    } else if stream_stderr {
+        eprintln!("{message}");
+    } else {
+        println!("{message}");
     }
+    Ok(code)
 }
 
 fn verify(package: PathBuf, master_hex: &str) -> Result<()> {
@@ -1664,14 +1994,18 @@ fn audit_receipts(
 
     // ---- 文件级校验（只校验每个文件的最后一条收据）----
     let mut binding_failed = false;
-    let (k_manifest, master) = match package {
+    // P3：包只读一次、header/PIN 表只解一次；循环里复用（旧实现每张卡重读整包）。
+    let loaded: Option<LoadedPackage> = match package {
         Some(pkg) => {
-            let _ = pkg;
             let master_hex = resolve_master(master_file)?;
             let master = crypto::master_from_hex(&master_hex).context("解析主密钥")?;
-            (Some(container::manifest_key(&master)), Some(master))
+            let k_manifest = container::manifest_key(&master);
+            Some(
+                LoadedPackage::load(pkg, &master, &k_manifest)
+                    .context("预读考试包（--package）失败")?,
+            )
         }
-        None => (None, None),
+        None => None,
     };
     let mut files_to_check: Vec<(String, String)> = Vec::new();
     for (idx, value) in values.iter().enumerate() {
@@ -1689,7 +2023,7 @@ fn audit_receipts(
         }
         let path = answers_dir.join(file);
         // P3-4：目录里的 `.eea` 不一定都由服务端写出（可能被替换成大文件）。
-        let bytes = match container::read_file_capped(
+        let card_bytes = match container::read_file_capped(
             &path,
             container::MAX_ANSWER_SHEET_FILE_BYTES,
             "答题卡",
@@ -1700,7 +2034,7 @@ fn audit_receipts(
                 continue;
             }
         };
-        let actual = sha256_hex(&bytes);
+        let actual = sha256_hex(&card_bytes);
         if actual != *sha256 {
             audit
                 .failures
@@ -1709,10 +2043,9 @@ fn audit_receipts(
         }
         audit.verified += 1;
 
-        if let (Some(pkg), Some(km), Some(master)) = (package, k_manifest.as_ref(), master.as_ref())
-        {
-            match common::answer_sheet::open(km, &bytes) {
-                Ok(sheet) => match check_binding(pkg, &sheet, km, master) {
+        if let Some(loaded) = loaded.as_ref() {
+            match common::answer_sheet::open(&loaded.k_manifest, &card_bytes) {
+                Ok(sheet) => match check_binding_loaded(loaded, &sheet) {
                     Ok(true) => {}
                     Ok(false) => {
                         binding_failed = true;
@@ -2142,10 +2475,18 @@ mod tests {
         std::fs::write(&plain, b"MZ EXAMKEY:PLAIN").unwrap();
         std::fs::write(&embedded, b"MZ EXAMKEY:EMBEDDED").unwrap();
         std::fs::write(&unknown, b"MZ NOT_A_CLIENT").unwrap();
-        assert_eq!(check_stub(&plain).unwrap(), 0, "PLAIN 应通过");
-        assert_eq!(check_stub(&embedded).unwrap(), 2, "EMBEDDED 必须拒绝");
-        assert_eq!(check_stub(&unknown).unwrap(), 3, "无法确认应返回 3");
-        assert!(check_stub(&dir.join("missing.exe")).is_err());
+        assert_eq!(check_stub(&plain, false, false).unwrap(), 0, "PLAIN 应通过");
+        assert_eq!(
+            check_stub(&embedded, false, false).unwrap(),
+            2,
+            "EMBEDDED 必须拒绝"
+        );
+        assert_eq!(
+            check_stub(&unknown, false, false).unwrap(),
+            3,
+            "无法确认应返回 3"
+        );
+        assert!(check_stub(&dir.join("missing.exe"), false, false).is_err());
 
         // 已打包（完整包 / 被截断 16 字节的旧包）也必须拒绝：
         // 打包文件前半段仍含 EXAMKEY:PLAIN，只看密钥标记会漏（P3-9）。
@@ -2160,14 +2501,69 @@ mod tests {
         let packed_bytes = container::append_payload_to_exe(b"MZ EXAMKEY:PLAIN", &payload).unwrap();
         let packed = dir.join("packed.exe");
         std::fs::write(&packed, &packed_bytes).unwrap();
-        assert_eq!(check_stub(&packed).unwrap(), 2, "完整已打包文件必须拒绝");
+        assert_eq!(
+            check_stub(&packed, false, false).unwrap(),
+            2,
+            "完整已打包文件必须拒绝"
+        );
         let truncated = dir.join("packed-truncated.exe");
         std::fs::write(&truncated, &packed_bytes[..packed_bytes.len() - 16]).unwrap();
         assert_eq!(
-            check_stub(&truncated).unwrap(),
+            check_stub(&truncated, false, false).unwrap(),
             2,
             "末尾被截断的旧包也必须拒绝"
         );
+    }
+
+    /// **P2 回归**：`check-stub --require-capture-guard` 必须拒绝「PLAIN 但缺能力标记」。
+    ///
+    /// 旧行为：pre-v1.11 client（有 `EXAMKEY:PLAIN`、无 `EES-CAPABILITY`）被判 0
+    /// 「可作发布模板」，可同一个文件交给 `build`（默认开防护）会被硬拒——
+    /// 两个发布门禁自相矛盾，且发出去的 stub 会让「禁止截屏」静默失效。
+    #[test]
+    fn check_stub_require_capture_guard_rejects_plain_without_capability() {
+        let dir = tmpdir("check-stub-guard");
+        let old_plain = dir.join("old-plain.exe");
+        let current = dir.join("current.exe");
+        let foreign = dir.join("foreign.exe");
+        let appimage = dir.join("stub.AppImage");
+        std::fs::write(&old_plain, b"MZ EXAMKEY:PLAIN").unwrap();
+        std::fs::write(
+            &current,
+            b"MZ EXAMKEY:PLAIN EES-CAPABILITY:capture-guard-v1",
+        )
+        .unwrap();
+        std::fs::write(&foreign, b"MZ NOT_A_CLIENT").unwrap();
+        let mut ai = vec![0u8; 32];
+        ai[..4].copy_from_slice(b"\x7fELF");
+        ai[8..11].copy_from_slice(b"AI\x02");
+        std::fs::write(&appimage, ai).unwrap();
+
+        // 默认行为保持兼容：PLAIN（无能力标记）仍是 0。
+        assert_eq!(
+            check_stub(&old_plain, false, false).unwrap(),
+            0,
+            "默认不加开关时必须保持旧行为（发布链升级前后都能用）"
+        );
+        // 加开关：缺能力标记一律拒绝（含旧 client / 陌生 exe / AppImage）。
+        for path in [&old_plain, &foreign, &appimage] {
+            assert_eq!(
+                check_stub(path, true, false).unwrap(),
+                2,
+                "--require-capture-guard 必须拒绝缺能力标记的模板：{}",
+                path.display()
+            );
+        }
+        // 带能力标记的当前 client 仍通过。
+        assert_eq!(check_stub(&current, true, false).unwrap(), 0);
+        // 内嵌密钥的优先级更高：即使带能力标记也必须拒绝（2），不能因带开关变 0。
+        let embedded = dir.join("embedded-cap.exe");
+        std::fs::write(
+            &embedded,
+            b"MZ EXAMKEY:EMBEDDED EES-CAPABILITY:capture-guard-v1",
+        )
+        .unwrap();
+        assert_eq!(check_stub(&embedded, true, false).unwrap(), 2);
     }
 
     /// S-P2-3：清单里的 `file` 只能解析到 `--banks` 之内。
@@ -2260,6 +2656,53 @@ mod tests {
             .is_err(),
             "命令行 --master 必须被拒绝"
         );
+    }
+
+    /// P2 回归：KDF 内存预算必须按**真实并行度**（rayon 线程数，尊重
+    /// `RAYON_NUM_THREADS`）与信封数取小；旧实现只看 CPU 数，env 调小不生效
+    /// （误拒）、调大也不生效（OOM 保护被绕过）。
+    #[test]
+    fn build_parallelism_respects_env_and_envelope_count() {
+        // 默认（没设 env）：可用核数 与 信封数 取小。
+        assert_eq!(effective_parallelism(None, 20, 1000), 20);
+        assert_eq!(effective_parallelism(None, 20, 3), 3);
+        // env 调大 → 必须参与计算（实际并行度变大，峰值更高）。
+        assert_eq!(effective_parallelism(Some("64"), 20, 1000), 64);
+        // env 调小 → 必须参与计算（旧实现仍按 20 线程误拒）。
+        assert_eq!(effective_parallelism(Some("1"), 20, 1000), 1);
+        assert_eq!(effective_parallelism(Some(" 4 "), 20, 1000), 4);
+        // 0 / 非法值：与 rayon 语义一致，回落到可用核数。
+        assert_eq!(effective_parallelism(Some("0"), 20, 1000), 20);
+        assert_eq!(effective_parallelism(Some("junk"), 20, 1000), 20);
+        assert_eq!(effective_parallelism(Some("-2"), 20, 1000), 20);
+        // 没有信封 / 只有一个信封时按 1 计（除零保护 + 实际只有一个 Argon2）。
+        assert_eq!(effective_parallelism(None, 20, 0), 1);
+        assert_eq!(effective_parallelism(Some("64"), 8, 1), 1);
+    }
+
+    /// P2 回归（组合）：预算检查吃的是「env 解析后的并行度」，而不是 CPU 数。
+    ///
+    /// 用 256 MiB 参数：1 线程 ≈ 0.25 GiB（放行），64 线程 ≈ 16 GiB（拒绝）。
+    /// 旧实现下 `RAYON_NUM_THREADS=1` 会按 CPU 数算 → 64 核机器误拒。
+    #[test]
+    fn kdf_budget_uses_environment_parallelism() {
+        let kdf = crypto::KdfParams {
+            m_cost: 262_144,
+            ..crypto::KdfParams::default()
+        };
+        let one = effective_parallelism(Some("1"), 64, 100);
+        assert!(
+            crypto::check_build_kdf_budget(kdf, one).is_ok(),
+            "RAYON_NUM_THREADS=1 时 256 MiB 参数应在预算内（旧实现按 64 核误拒）"
+        );
+        let many = effective_parallelism(Some("64"), 64, 100);
+        assert!(
+            crypto::check_build_kdf_budget(kdf, many).is_err(),
+            "RAYON_NUM_THREADS=64 时必须按 64 线程拒绝（旧实现忽略 env，会漏放）"
+        );
+        // 真实环境读取入口也只是把 env 交给同一个纯函数，不引入第二套口径。
+        let from_env = build_parallelism(100);
+        assert!((1..=100).contains(&from_env), "{from_env}");
     }
 
     /// 造一个最小可用的包，返回 (包路径, K_manifest)。
@@ -2397,23 +2840,335 @@ mod tests {
         Ok((out, k_manifest))
     }
 
+    /// 测试用最小题库 JSON（2 题、pick=2）。
+    const SMALL_BANK_JSON: &str = r#"{"exam_id":"m","title":"数学","pick":2,"questions":[
+         {"id":"q1","type":"single","stem":"1+1?","options":["1","2"],"answer":"B","score":2},
+         {"id":"q2","type":"single","stem":"2+2?","options":["3","4"],"answer":"B","score":2}]}"#;
+
+    /// 测试用最小清单 JSON（单场次、指定 salt 与学号）。
+    fn fixture_manifest(salt: &str, students: &[u64]) -> String {
+        let students = students
+            .iter()
+            .map(|s| s.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        format!(
+            r#"{{"version":2,"salt":"{salt}",
+            "kdf":{{"m_cost":8,"t_cost":1,"p_cost":1}},
+            "sessions":[{{"session_id":1,"start":"2026-01-01T00:00:00+08:00",
+                         "end":"2026-12-31T23:59:59+08:00","students":[{students}],
+                         "exams":[{{"file":"m.json","pick":2}}]}}]}}"#
+        )
+    }
+
+    /// 可配置版打包 fixture：salt / 学号 / PIN / emit 路径 / --force 都可指定。
+    ///
+    /// 与 `try_make_package_with_stub_opts` 的区别是这里直接返回 `build()` 的错误，
+    /// 用来测「输出保护 / 弱 salt / BOM」等失败路径。
+    #[allow(clippy::too_many_arguments)]
+    fn try_build_fixture(
+        dir: &std::path::Path,
+        out_name: &str,
+        salt: &str,
+        students: &[u64],
+        pin_login: bool,
+        force: bool,
+        emit_keyfile: Option<PathBuf>,
+        emit_pins: Option<PathBuf>,
+    ) -> Result<PathBuf> {
+        let banks = dir.join("banks");
+        std::fs::create_dir_all(&banks).unwrap();
+        std::fs::write(banks.join("m.json"), SMALL_BANK_JSON).unwrap();
+        let manifest = dir.join("manifest.json");
+        std::fs::write(&manifest, fixture_manifest(salt, students)).unwrap();
+        let stub = dir.join("stub.exe");
+        std::fs::write(&stub, VALID_STUB_BYTES).unwrap();
+        let out = dir.join(out_name);
+        build(BuildRequest {
+            manifest_path: manifest,
+            banks_dir: banks,
+            stub_path: stub,
+            out_path: out.clone(),
+            allow_weak_kdf: true,
+            force,
+            master_hex: zeroize::Zeroizing::new(master_hex()),
+            emit_keyfile,
+            embed_key: true,
+            pin_login,
+            emit_pins,
+            capture_guard: None,
+            allow_embedded_stub: false,
+        })?;
+        Ok(out)
+    }
+
+    /// P3：Windows 记事本常见的 UTF-8 BOM 必须被接受（管理端 Python 用 utf-8-sig，
+    /// 两端行为要一致）。覆盖 `--manifest` / 题库 / `--master-file` 三条教师输入。
+    #[test]
+    fn bom_inputs_are_accepted() {
+        let dir = tmpdir("bom-inputs");
+        let banks = dir.join("banks");
+        std::fs::create_dir_all(&banks).unwrap();
+        std::fs::write(banks.join("m.json"), format!("\u{FEFF}{SMALL_BANK_JSON}")).unwrap();
+        let manifest = dir.join("manifest.json");
+        std::fs::write(
+            &manifest,
+            format!(
+                "\u{FEFF}{}",
+                fixture_manifest("00112233445566778899aabbccddeeff", &[2021001])
+            ),
+        )
+        .unwrap();
+        let stub = dir.join("stub.exe");
+        std::fs::write(&stub, VALID_STUB_BYTES).unwrap();
+        let out = dir.join("bom.exe");
+        build(BuildRequest {
+            manifest_path: manifest,
+            banks_dir: banks,
+            stub_path: stub,
+            out_path: out.clone(),
+            allow_weak_kdf: true,
+            force: true,
+            master_hex: zeroize::Zeroizing::new(master_hex()),
+            emit_keyfile: None,
+            embed_key: true,
+            pin_login: false,
+            emit_pins: None,
+            capture_guard: None,
+            allow_embedded_stub: false,
+        })
+        .expect("带 BOM 的 manifest / 题库必须可打包（与 Python utf-8-sig 一致）");
+        assert!(out.is_file(), "BOM 输入应能正常打包");
+
+        // --master-file 带 BOM：resolve_master 必须剥掉并正常解析。
+        let master_path = dir.join("master-bom.txt");
+        std::fs::write(&master_path, format!("\u{FEFF}{}\n", master_hex())).unwrap();
+        let resolved = resolve_master(Some(master_path)).expect("带 BOM 的 master 文件必须可读");
+        assert_eq!(resolved.trim(), master_hex());
+    }
+
+    /// P3：salt 长度必须前置校验——`--allow-weak-kdf` 也不能绕过 argon2 的 8 字节
+    /// 硬下限；旧行为是先打印「开始打包」，再以英文 `salt is too short` 失败。
+    #[test]
+    fn short_salt_is_rejected_with_actionable_chinese_error() {
+        let dir = tmpdir("short-salt");
+        let err = try_build_fixture(&dir, "short.exe", "00", &[2021001], false, true, None, None)
+            .expect_err("1 字节 salt 必须被前置拒绝");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("salt") && msg.contains("至少 8 字节"),
+            "错误必须用中文说明 salt 下限: {msg}"
+        );
+        assert!(
+            msg.contains("16 个十六进制字符"),
+            "错误必须给出怎么改（hex 字符数）: {msg}"
+        );
+        assert!(
+            !msg.contains("salt is too short"),
+            "不能让 argon2 的英文底层错误漏给教师: {msg}"
+        );
+        assert!(!dir.join("short.exe").exists(), "被拒绝时不能产出包");
+    }
+
+    /// P2/P3：`--emit-keyfile` / `--emit-pins` 已存在目标必须 `--force`；
+    /// 且不能与输入（manifest / stub / out / 彼此）同路径。
+    #[test]
+    fn sensitive_emit_outputs_require_force_and_must_not_clobber_inputs() {
+        let dir = tmpdir("emit-protect");
+        let keyfile = dir.join("kmanifest.txt");
+        std::fs::write(&keyfile, "PREVIOUS-KEY-CONTENT-DO-NOT-LOSE").unwrap();
+
+        // 1) 已存在 + 不带 --force → 拒绝，且原文件一个字节都不能动。
+        let err = try_build_fixture(
+            &dir,
+            "pkg1.exe",
+            "00112233445566778899aabbccddeeff",
+            &[2021001],
+            false,
+            false,
+            Some(keyfile.clone()),
+            None,
+        )
+        .expect_err("已存在的 emit-keyfile 不带 --force 必须拒绝");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("已存在") && msg.contains("--force"),
+            "错误必须给可行动提示: {msg}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&keyfile).unwrap(),
+            "PREVIOUS-KEY-CONTENT-DO-NOT-LOSE",
+            "被拒绝时不能已经覆盖旧密钥文件"
+        );
+        assert!(!dir.join("pkg1.exe").exists(), "被拒绝时不能产出包");
+
+        // 2) 带 --force → 放行，内容是新 K_manifest（64 hex）。
+        let out = try_build_fixture(
+            &dir,
+            "pkg2.exe",
+            "00112233445566778899aabbccddeeff",
+            &[2021001],
+            false,
+            true,
+            Some(keyfile.clone()),
+            None,
+        )
+        .expect("带 --force 应可覆盖");
+        assert!(out.is_file());
+        assert_eq!(std::fs::read_to_string(&keyfile).unwrap().len(), 64);
+
+        // 3) emit-keyfile 指向 manifest → 拒绝（哪怕带 --force），manifest 不被毁。
+        let manifest_path = dir.join("manifest.json");
+        let manifest_before = std::fs::read(&manifest_path).unwrap();
+        let err = try_build_fixture(
+            &dir,
+            "pkg3.exe",
+            "00112233445566778899aabbccddeeff",
+            &[2021001],
+            false,
+            true,
+            Some(manifest_path.clone()),
+            None,
+        )
+        .expect_err("emit-keyfile 与 manifest 同路径必须拒绝");
+        assert!(
+            format!("{err:#}").contains("manifest"),
+            "错误必须点明与哪个输入冲突: {err:#}"
+        );
+        assert_eq!(
+            std::fs::read(&manifest_path).unwrap(),
+            manifest_before,
+            "manifest 不能被覆盖"
+        );
+
+        // 4) emit-pins 与 emit-keyfile 同路径 → 拒绝（否则互相覆盖）。
+        let same = dir.join("same.txt");
+        let err = try_build_fixture(
+            &dir,
+            "pkg4.exe",
+            "00112233445566778899aabbccddeeff",
+            &[2021001],
+            false,
+            true,
+            Some(same.clone()),
+            Some(same),
+        )
+        .expect_err("emit-pins 与 emit-keyfile 同路径必须拒绝");
+        assert!(
+            format!("{err:#}").contains("--emit-pins"),
+            "错误必须点明冲突的两个开关: {err:#}"
+        );
+    }
+
+    /// P2：`export-pins --out` 与 `--package` 同路径必须拒绝（旧实现把 1251 B 的
+    /// 考试包静默覆盖成 38 B 的 PIN CSV）；已存在目标也要 `--force`。
+    #[test]
+    fn export_pins_protects_package_and_existing_files() {
+        let dir = tmpdir("export-pins");
+        let pins = dir.join("pins.csv");
+        let pkg = try_build_fixture(
+            &dir,
+            "pinpkg.exe",
+            "00112233445566778899aabbccddeeff",
+            &[2021001],
+            true, // pin_login
+            true,
+            None,
+            Some(pins.clone()),
+        )
+        .expect("带 PIN 的包应能构建");
+        assert!(pins.is_file(), "构建时应导出 PIN 表");
+        let pkg_before = std::fs::read(&pkg).unwrap();
+        let master_path = master_keyfile(&dir);
+
+        // 1) --out == --package：必须拒绝，不能把包写成 CSV。
+        let err = export_pins(&pkg, &pkg, true, Some(master_path.clone()))
+            .expect_err("--out 与 --package 同路径必须拒绝");
+        assert!(
+            format!("{err:#}").contains("不能与") && format!("{err:#}").contains("考试包"),
+            "错误必须说明与输入冲突: {err:#}"
+        );
+        assert_eq!(
+            std::fs::read(&pkg).unwrap(),
+            pkg_before,
+            "被拒绝时考试包不能被改写"
+        );
+
+        // 2) 目标已存在 + 不带 --force → 拒绝，旧内容保留。
+        let existing = dir.join("existing-pins.csv");
+        std::fs::write(&existing, "OLD-PIN-TABLE").unwrap();
+        let err = export_pins(&pkg, &existing, false, Some(master_path.clone()))
+            .expect_err("已存在目标不带 --force 必须拒绝");
+        assert!(
+            format!("{err:#}").contains("已存在"),
+            "错误必须给可行动提示: {err:#}"
+        );
+        assert_eq!(std::fs::read_to_string(&existing).unwrap(), "OLD-PIN-TABLE");
+
+        // 3) 带 --force → 正常导出（BOM + 表头 + 一行 PIN）。
+        export_pins(&pkg, &existing, true, Some(master_path)).expect("带 --force 应可导出");
+        let text = std::fs::read_to_string(&existing).unwrap();
+        assert!(text.starts_with("\u{feff}场次,学号,PIN\n"), "{text}");
+        assert!(text.contains("1,2021001,"), "必须导出 PIN 行: {text}");
+    }
+
+    /// P3：`--allow-embedded-stub` 放行时必须显式警告「未校验密钥一致性」，
+    /// 不能静默——否则维护者会以为 builder 已经确认过。
+    #[test]
+    fn allow_embedded_stub_warning_is_explicit() {
+        let dir = tmpdir("embedded-warning");
+        let warning = embedded_stub_allow_warning(&dir.join("stub.exe"));
+        assert!(warning.contains("无法校验"), "必须说明没有校验: {warning}");
+        assert!(
+            warning.contains("K_manifest") && warning.contains("全部学生"),
+            "必须说明后果（全部学生解不开）: {warning}"
+        );
+    }
+
+    /// P3：`write_private` 必须把**已存在**的敏感输出也收紧到 0600。
+    ///
+    /// `OpenOptions::mode(0o600)` 只在创建时生效；旧实现只在 emit-keyfile 分支
+    /// 补了一次 chmod，PIN 表没有。这里在 Unix 上验证「先被建成 0644 的文件，
+    /// write_private 之后变成 0600」（Windows 无 POSIX mode，跳过）。
+    #[cfg(unix)]
+    #[test]
+    fn write_private_tightens_existing_file_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tmpdir("write-private-mode");
+        let path = dir.join("pins.csv");
+        std::fs::write(&path, b"old").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        write_private(&path, b"new").unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "敏感输出必须收紧到 0600，实际 {mode:o}");
+    }
+
     /// 用包内数据重新生成学生的试卷，造一张答题卡。
     fn make_sheet(pkg: &std::path::Path, k_manifest: &[u8; 32]) -> AnswerSheet {
+        sheet_for_student(pkg, k_manifest, 2021001)
+    }
+
+    /// 同 `make_sheet`，但指定学号（多学号包 fixture 用）。
+    fn sheet_for_student(
+        pkg: &std::path::Path,
+        k_manifest: &[u8; 32],
+        student: u64,
+    ) -> AnswerSheet {
         let bytes = std::fs::read(pkg).unwrap();
         let payload = container::extract_payload(&bytes).unwrap();
         let (header, blob) = container::parse_header(payload, k_manifest).unwrap();
         let salt = hex::decode(&header.salt).unwrap();
         let session = &header.sessions[0];
-        let unlocked = container::try_unlock_session(session, &header, blob, 2021001, &salt)
+        let unlocked = container::try_unlock_session(session, &header, blob, student, &salt)
             .unwrap()
             .unwrap();
         let data =
             container::decrypt_data(&unlocked.session_secret, &salt, &unlocked.data_ct).unwrap();
-        let paper = common::picker::generate_paper(2021001, 1, &salt, &data.banks, |e, f| {
+        let paper = common::picker::generate_paper(student, 1, &salt, &data.banks, |e, f| {
             data.pick_for(e, f)
         })
         .unwrap();
-        AnswerSheet::from_paper(&paper, 2021001, 1, 1_700_000_000)
+        AnswerSheet::from_paper(&paper, student, 1, 1_700_000_000)
     }
 
     #[test]
@@ -2777,6 +3532,51 @@ mod tests {
             verify_receipts(&dir, true, Some(&pkg_b), Some(master_keyfile(&dir))).unwrap(),
             2
         );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// P3：`verify-receipts --package` 要读一次包、解一次 header，循环里对每张卡复用。
+    ///
+    /// 这里不给「复杂度」写断言（没法在单测里稳定测 I/O 次数），而是覆盖**多张卡
+    /// 全部走绑定成功**的路径：旧实现每卡都重读包 + 重解 header/PIN 表，这段重构
+    /// 万一破坏复用（例如把 loaded 读成空），多卡绑定校验会立刻红。
+    #[test]
+    fn verify_receipts_binding_succeeds_for_multiple_cards_with_one_loaded_package() {
+        let dir = tmpdir("receipt-binding-ok");
+        let pkg = try_build_fixture(
+            &dir,
+            "pkg.exe",
+            "00112233445566778899aabbccddeeff",
+            &[2021001, 2021002],
+            false,
+            true,
+            None,
+            None,
+        )
+        .expect("双学号包应能构建");
+        let master = crypto::master_from_hex(&master_hex()).unwrap();
+        let k_manifest = container::manifest_key(&master);
+
+        let mut entries = Vec::new();
+        for (idx, student) in [2021001u64, 2021002].into_iter().enumerate() {
+            let mut sheet = sheet_for_student(&pkg, &k_manifest, student);
+            sheet.set_answer(0, Some("B".into()), 1_700_000_100 + idx as u64);
+            sheet.freeze(1_700_000_200 + idx as u64);
+            let bytes = common::answer_sheet::seal(&k_manifest, &sheet).unwrap();
+            let name = format!("answers-{student}-1-binding.eea");
+            write_sheet(&dir, &name, &bytes);
+            entries.push((name, bytes, student, 1u32, 10u64 + idx as u64));
+        }
+        write_receipt_chain(&dir, &entries);
+
+        let audit = audit_receipts(&dir, Some(&pkg), Some(master_keyfile(&dir))).unwrap();
+        assert!(
+            audit.failures.is_empty(),
+            "两张卡都应绑定一致: {:?}",
+            audit.failures
+        );
+        assert_eq!(audit.binding_ok, Some(true));
+        assert_eq!(audit.verified, 2);
         std::fs::remove_dir_all(&dir).ok();
     }
 
